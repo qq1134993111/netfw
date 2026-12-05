@@ -1,0 +1,290 @@
+# netfw — 基于 Asio 的异步 TCP/TLS 客户端·服务器框架
+
+`netfw` 依据 [`asio_tcp设计文档.md`](asio_tcp设计文档.md) 实现，是一个头文件轻量、源码分层的
+C++17 网络框架。它在 [Asio](https://www.asio.dev/)（standalone 或 Boost.Asio）之上封装了
+**io_context 线程池、会话（Session）、解码、重连、心跳、TLS** 等能力，同时提供面向连接的
+`Client` 与面向多连接的 `Server`。
+
+---
+
+## 特性
+
+- **io_context 线程池**：每个 `io_context` 由独立线程驱动，带 work guard，`run()` 不会因暂时无任务而提前退出；服务端 accept 后的会话以轮询（round-robin）方式分散到各线程。
+- **兼容层**：同一套代码可编译到 standalone Asio 或 Boost.Asio（1.62+）；TLS 能力（`NET_HAS_TLS`）在编译期自动探测 OpenSSL，找不到时**优雅降级**为纯 TCP。
+- **统一会话模型**：`Session` 以 `shared_ptr` 管理，线程安全发送队列、`close()`、连接信息 getters、`user_data`。
+- **两种解码模式**（设计文档 3.2 / 3.3）：
+  - **流模式**：底层读到任意数据即触发 `on_data`，由用户通过返回值自行处理粘包/半包。
+  - **包模式**：用户提供匹配函数，匹配到完整包后才触发 `on_data`。
+- **客户端**：`start()/stop()` 可重复循环；断线后按可定制策略自动重连；`stop()` 后不再自动重连；内置心跳与接收超时。
+- **服务端**：accept 轮询分发；`on_accept / on_tls_handshake / on_connect / on_close` 回调；`SessionManager` 提供全局默认配置 + 单会话覆盖。
+- **错误码**：直接使用 Asio 原生 `error_code`，不做二次包装。
+
+---
+
+## 目录结构
+
+```
+include/netfw/
+  compat.hpp            # 兼容层：standalone / boost 别名、NET_HAS_TLS、streambuf_const_iter
+  log.hpp               # 日志接口（set_logger、LogLevel、NETFW_LOG）
+  io_context_pool.hpp   # io_context 线程池
+  socket_options.hpp    # TCP/TLS socket 选项、tls_config
+  detail/transport.hpp  # TCP/TLS 传输抽象（async_read_some / read_until / write / handshake）
+  session.hpp           # 会话
+  session_manager.hpp   # 会话管理器
+  client.hpp            # 客户端
+  server.hpp            # 服务端
+src/                    # 对应实现（*.cpp）
+examples/               # tcp/tls 的 echo server 与 client 示例
+tests/test_main.cpp     # 集成测试（11 个用例）
+tests/test_cert.hpp     # 运行期自签证书生成（供 TLS 测试使用）
+```
+
+---
+
+## 环境要求
+
+- **编译器**：MSVC 2019/2022（本项目在 VS 18 Enterprise 上验证）或兼容 C++17 的编译器。
+- **CMake** ≥ 3.20。
+- **vcpkg**（已安装于 `D:\DEV\vcpkg`），提供 `asio`；TLS 需要 `openssl`。
+- 已安装的 vcpkg 包（triplet `x64-windows`）：`asio`、`openssl`（TLS 时需要）、可选 `boost`。
+
+---
+
+## 构建
+
+### 使用 vcpkg 工具链
+
+```powershell
+# 配置（standalone asio + 自动探测 TLS）
+cmake -S . -B build `
+  -DCMAKE_TOOLCHAIN_FILE=D:/DEV/vcpkg/scripts/buildsystems/vcpkg.cmake `
+  -DVCPKG_TARGET_TRIPLET=x64-windows
+
+# 编译
+cmake --build build --config Release -- /m
+
+# 运行测试
+.\build\Release\netfw_tests.exe
+```
+
+### CMake 选项
+
+| 选项 | 取值 | 说明 |
+| --- | --- | --- |
+| `NETFW_ASIO_BACKEND` | `standalone`（默认）/ `boost` / `boost162` | 选择 Asio 后端。`boost162` 额外定义 `NETFW_BOOST_ASIO_162`（使用 `io_context::work` 而非 `executor_work_guard`）。 |
+| `NETFW_WITH_TLS` | `auto`（默认）/ `on` / `off` | TLS 支持。`auto` = 探测到 OpenSSL 则启用，否则降级为纯 TCP；`on` 找不到 OpenSSL 时报错；`off` 强制纯 TCP。 |
+| `NETFW_BUILD_TESTS` | `ON`（默认）/ `OFF` | 是否构建测试。 |
+| `NETFW_BUILD_EXAMPLES` | `ON`（默认）/ `OFF` | 是否构建示例。 |
+
+使用 Boost 后端时，可通过 `NETFW_ASIO_ROOT` 指定 Boost.Asio 头文件根目录（兼容层会据此建立别名）。
+
+> **说明**：Windows 下以 Debug 配置运行测试需要对应的 OpenSSL **调试版** DLL 在 `PATH` 中；
+> 否则会因缺少调试运行库而无法启动。日常验证请使用 Release 配置。
+
+---
+
+## 快速上手
+
+### Echo 服务端（按行分包）
+
+```cpp
+#include "netfw/io_context_pool.hpp"
+#include "netfw/server.hpp"
+#include "netfw/log.hpp"
+
+netfw::io_context_pool pool(2);
+pool.start();
+
+netfw::Server server(pool);
+
+// 包模式匹配器：遇到 '\n' 认为一个完整包结束
+auto line_matcher =
+    [](netfw::streambuf_const_iter begin, netfw::streambuf_const_iter end) {
+        auto it = begin;
+        while (it != end) {
+            if (*it++ == '\n')
+                return std::make_pair(it, true);
+        }
+        return std::make_pair(end, false);
+    };
+
+server.set_on_accept([&](const netfw::session_ptr& session) {
+    session->set_matcher(line_matcher);
+    session->set_on_data(
+        [&](const netfw::session_ptr& s, const std::uint8_t* data,
+            std::size_t len) -> std::int32_t {
+            s->send(data, len);                       // 原样回显
+            return static_cast<std::int32_t>(len);    // 消费整包
+        });
+});
+
+server.listen("0.0.0.0", 9000);
+```
+
+### Echo 客户端
+
+```cpp
+#include "netfw/client.hpp"
+
+netfw::Client client(pool, "127.0.0.1", 9000);
+
+client.set_on_connected([] { /* 已连接 */ });
+client.set_on_disconnected([](const netfw::error_code& ec, bool will) {
+    /* will == true 表示稍后会自动重连 */
+});
+client.set_on_data([](const std::uint8_t* data, std::size_t len) -> std::int32_t {
+    return static_cast<std::int32_t>(len);
+});
+
+client.set_reconnect(0, 2000);   // 0 = 无限次，每 2s 重试
+client.set_heartbeat(30000, "ping");
+client.start();
+
+client.send("hello\n");
+// ...
+client.stop();   // 停止后不再自动重连
+```
+
+完整可运行示例见 `examples/`（`tcp_echo_server.cpp`、`tcp_echo_client.cpp`、
+`tls_echo_server.cpp`、`tls_echo_client.cpp`）。
+
+---
+
+## 核心概念与 API
+
+### io_context_pool
+
+```cpp
+netfw::io_context_pool pool(4);   // 4 个 io_context / 线程
+pool.start();
+net::io_context& ctx = pool.next();      // 轮询取一个上下文（服务端分发用）
+std::size_t idx = pool.next_index();
+pool.stop();                             // 停止并 join 所有线程
+```
+
+### Client（设计文档 4.3）
+
+| 接口 | 说明 |
+| --- | --- |
+| `set_on_connected()` | TCP 建立（且 TLS 握手成功，若启用）后触发。 |
+| `set_on_connect_failed(ec, will_reconnect)` | 连接尝试失败（超时/拒绝/DNS/TLS 握手失败）。 |
+| `set_on_disconnected(ec, will_reconnect)` | 曾连接成功后链路断开（对端关闭、网络错误、接收超时、本地 `stop()`）。 |
+| `set_on_data(cb)` | 收到数据；返回值遵循会解决码语义（见下）。 |
+| `set_matcher(fn)` | 包模式匹配器；不设则为流模式。 |
+| `set_reconnect(max, interval_ms, fn={})` | 重连策略。`max=0` 表示无限次。`fn(current, max, default_wait_ms) -> (是否重连, 等待毫秒)` 可自定义（如退避）。 |
+| `set_heartbeat(interval_ms, content, fn={})` | 心跳。`fn(void* user_data) -> string` 可动态生成内容。 |
+| `set_recv_timeout(millis)` / `set_connect_timeout(millis)` | 接收 / 连接超时，`0` = 禁用。 |
+| `set_tls_config(cfg)` / `set_socket_options(opts)` / `set_user_data(p)` | TLS、socket 选项、用户数据。 |
+| `start()` / `stop()` | 可重复调用形成循环；`stop()` 触发 `on_disconnected(operation_aborted, false)` 且**不再自动重连**。 |
+| `send(str)` / `send(ptr, len)` | 经当前会话发送（未连接时丢弃）。 |
+
+### Server
+
+| 接口 | 说明 |
+| --- | --- |
+| `set_on_accept(session_ptr)` | 新连接接入（在分发到的线程上调用）。 |
+| `set_on_tls_handshake(...)` | TLS 握手完成。 |
+| `set_on_connect(session_ptr)` | 会话业务就绪（流模式下握手/连接后即触发）。 |
+| `set_on_close(ec, session_ptr)` | 会话关闭。 |
+| `listen(host, port)` | 阻塞直至监听建立（成功返回 `true`）。 |
+| `stop()` | 停止监听并关闭所有会话。 |
+| `sessions_` | 公开的 `SessionManager`，可遍历/关闭会话、设置全局默认与单会话覆盖。 |
+
+### Session
+
+- `set_matcher(fn)` / `set_on_data(cb)`：解码模式与数据回调。服务端回调签名为
+  `(const session_ptr&, const std::uint8_t*, std::size_t) -> std::int32_t`（客户端为
+  `(const std::uint8_t*, std::size_t) -> std::int32_t`，因客户端只有单一会话）。
+- `send(...)`：线程安全入队发送。
+- `close()`：主动关闭（post 到会话 strand，线程安全）。
+- `id()` / `remote_ip()` / `remote_port()` / `user_data()`：连接信息与用户数据。
+- `set_tls_client_role(bool)` / `is_tls()`：TLS 角色与状态。
+
+### 解码模式（设计文档 3.2 / 3.3）
+
+`on_data` 的返回值决定框架如何处理缓冲区：
+
+| 返回值 | 含义 |
+| --- | --- |
+| `> 0` | 已处理 N 字节，框架 `consume(N)`。 |
+| `== 0` | 当前数据不足（半包），框架**不消费**，保留数据等待下次读取。 |
+| `< 0` | 解码错误，关闭会话。 |
+
+- **流模式**（不设 matcher）：底层读到任意数据即触发 `on_data`。框架每次把**当前未消费的完整缓冲区**交给 `on_data`；返回 `0` 保留的数据会在下次读取时与新数据一起再次送达。用户据此自行处理粘包/半包。
+- **包模式**（设 matcher）：匹配器签名
+  `std::pair<streambuf_const_iter, bool>(begin, end)`（对应 Boost.Asio `async_read_until` 的
+  overload 8）。匹配成功（`second == true`）后，`on_data` 收到的即为**完整包**，返回包长即可消费整包。
+
+`streambuf_const_iter` 定义为 `asio::buffers_iterator<asio::streambuf::const_buffers_type>`（设计文档第 76 行）。
+
+### 日志
+
+```cpp
+netfw::set_logger([](netfw::LogLevel level, const std::string& msg) {
+    std::cout << netfw::log_level_name(level) << ": " << msg << std::endl;
+});
+```
+
+`LogLevel` 取值为 PascalCase：`Debug` / `Info` / `Warn` / `Error`（原因见下）。库内使用
+`NETFW_LOG(LogLevel::Info, "..." << x)` 输出。
+
+---
+
+## 与设计文档的对应关系
+
+| 设计文档模块 | 实现文件 |
+| --- | --- |
+| 1.x 兼容层（standalone / Boost.Asio、`NET_HAS_TLS`） | `include/netfw/compat.hpp` |
+| 2.x 日志系统（`set_logger`、级别） | `include/netfw/log.hpp`、`src/log.cpp` |
+| io_context 线程池 | `include/netfw/io_context_pool.hpp`、`src/io_context_pool.cpp` |
+| socket / TLS 选项 | `include/netfw/socket_options.hpp`、`src/socket_options.cpp` |
+| 传输层（TCP/TLS、read_some / read_until / write / handshake） | `include/netfw/detail/transport.hpp`、`src/transport.cpp` |
+| 3.x 会话与解码（流/包模式、streambuf 收缩） | `include/netfw/session.hpp`、`src/session.cpp` |
+| 会话管理（全局默认 + 单会话覆盖） | `include/netfw/session_manager.hpp`、`src/session_manager.cpp` |
+| 4.x 客户端（重连、心跳、超时、回调） | `include/netfw/client.hpp`、`src/client.cpp` |
+| 服务端（accept 分发、回调、TLS 握手流程） | `include/netfw/server.hpp`、`src/server.cpp` |
+
+---
+
+## 与设计文档的差异说明
+
+1. **日志级别命名为 PascalCase（`Debug/Info/Warn/Error`）**：Windows 的 `wingdi.h` 将
+   `ERROR`、`DEBUG` 定义为宏，直接使用会与之冲突，故级别枚举改用 PascalCase 命名。
+2. **`streambuf_const_iter` 的精确定义**：采用 `asio::buffers_iterator<asio::streambuf::const_buffers_type>`，
+   与 Boost.Asio `async_read_until` 匹配器重载（overload 8）的实参类型一致。
+3. **`async_read_some` 的缓冲区处理**：Asio 的 `basic_stream_socket` / `ssl::stream` 的
+   `async_read_some` **没有** `streambuf` 重载，也不会自动 `commit`。框架在会话层用
+   `prepare()` + 手动 `commit(n)` 实现，`n == 0` 视为对端有序关闭（EOF）。
+4. **TLS 自动降级**：`NETFW_WITH_TLS=auto`（默认）下未找到 OpenSSL 时，库仍可编译并以上下文
+   `NETFW_HAS_TLS` 宏关闭 TLS 路径；TLS 相关示例与测试自动跳过。
+5. **异步操作的生命周期**：Asio 不会替异步操作保持其引用的对象存活。框架的读写完成回调捕获
+   `shared_ptr<Session>`，并将会话传输层/缓冲区的销毁推迟到 `~Session`（所有回调排空后），
+   以避免"操作仍在进行时底层 socket / SSL 对象被释放"的 use-after-free。
+
+---
+
+## 测试
+
+`tests/test_main.cpp` 含 11 个集成用例（Release 下运行）：
+
+```
+io_context_pool · 纯 TCP echo（包模式）· 流模式半包 · 解码错误关闭 ·
+接收超时 · 心跳 · 服务端晚启动后的重连 · 重连耗尽（max=2）·
+stop 后不重连 + 重复 start/stop · SessionManager · TLS echo
+```
+
+启用 TLS 时为 64 项断言；`NETFW_WITH_TLS=off` 时 TLS 用例跳过（56 项断言）。运行：
+
+```powershell
+.\build\Release\netfw_tests.exe        # 全部通过时退出码为 0
+```
+
+设置环境变量 `NETFW_VERBOSE=1` 可把框架日志输出到 stderr。
+
+---
+
+## 备注
+
+- 本项目依据设计文档实现并通过全部集成测试；错误码直接使用 Asio 原生类型。
+- 构建产物（`build/`）已在 `.gitignore` 中忽略。
