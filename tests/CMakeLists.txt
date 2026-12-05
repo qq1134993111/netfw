@@ -1,0 +1,21 @@
+function(netfw_add_test name source)
+    add_executable(${name} ${source})
+    target_link_libraries(${name} PRIVATE netfw::netfw)
+    netfw_stage_windows_runtime(${name})
+    target_compile_definitions(${name} PRIVATE
+        NETFW_TEST_CERT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/certs")
+    add_test(NAME ${name} COMMAND ${name})
+    netfw_configure_ctest_runtime(${name} 90)
+endfunction()
+
+netfw_add_test(test_pool_and_compat test_pool_and_compat.cpp)
+netfw_add_test(test_tcp_echo test_tcp_echo.cpp)
+netfw_add_test(test_protocol_and_timers test_protocol_and_timers.cpp)
+netfw_add_test(test_lifecycle_deadlock test_lifecycle_deadlock.cpp)
+netfw_add_test(test_reconnect_and_concurrency test_reconnect_and_concurrency.cpp)
+
+if(NET_HAS_TLS)
+    netfw_add_test(test_tcps_mtls test_tcps_mtls.cpp)
+else()
+    netfw_add_test(test_tls_disabled test_tls_disabled.cpp)
+endif()

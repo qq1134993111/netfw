@@ -1,0 +1,475 @@
+#pragma once
+
+#include "detail/asio_compat.hpp"
+#include "detail/client_core.hpp"
+#include "detail/component_connect.hpp"
+#include "detail/component_socket_config.hpp"
+#include "detail/connection_base.hpp"
+#include "detail/component_tls.hpp"
+#include "io_context_pool.hpp"
+#include "log.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <functional>
+#include <memory>
+#include <string>
+#include <utility>
+
+namespace netfw
+{
+namespace detail
+{
+
+// 客户端“单次连接尝试”对象。每次建连/重连都创建新对象，
+// 使旧尝试的取消 handler 与新尝试完全不共享 socket/队列。
+class TcpClientConnection
+    : public ConnectionBase<TcpClientConnection, netfw::asio::ip::tcp::socket>,
+      public ConnectComponent<TcpClientConnection>,
+      public std::enable_shared_from_this<TcpClientConnection>
+{
+public:
+    using Ptr = std::shared_ptr<TcpClientConnection>;
+    static constexpr bool kHasTls = false;
+
+    TcpClientConnection(
+        IoContextType& io, StrandType strand, std::shared_ptr<LogSink> log_sink,
+        ClientConnectionHooks<TcpClientConnection> hooks,
+        std::uint64_t run_generation, std::string host, std::uint16_t port,
+        const ClientConnectionConfig& config,
+        std::shared_ptr<TlsContextBundle> /*tls_bundle*/)
+        : ConnectionBase(io, std::move(strand),
+                         std::make_unique<netfw::asio::ip::tcp::socket>(io)),
+          ConnectComponent<TcpClientConnection>(io),
+          log_sink_(std::move(log_sink)),
+          hooks_(std::move(hooks)),
+          run_generation_(run_generation),
+          host_(std::move(host)),
+          port_(port)
+    {
+        this->SetSocketOptionsSnapshot(config.socket_options);
+        this->SetMaxSendBytes(config.max_send_bytes);
+        this->SetHeartbeat(config.heartbeat_interval_ms, config.heartbeat_content,
+                           config.heartbeat_fn);
+        this->SetReadTimeout(config.read_timeout_ms);
+        this->SetReadChunk(config.read_chunk_bytes);
+        this->SetMaxReadBufferBytes(config.max_read_buffer_bytes);
+        this->SetMatchCondition(config.match_condition);
+        this->SetShrinkPolicy(config.shrink_threshold, config.shrink_streak);
+    }
+
+    ~TcpClientConnection() = default;
+
+    std::uint64_t RunGeneration() const noexcept
+    {
+        return run_generation_;
+    }
+
+    void StartConnect()
+    {
+        if (connect_started_ || terminal_notified_.load(std::memory_order_acquire))
+        {
+            return;
+        }
+        connect_started_ = true;
+        try
+        {
+            // 与 TLS 版保持一致：setup 与 shared_from_this 也必须在 try 内，
+            // 否则异常被 WorkerLoop 吞掉后 connect_started_ 永远为 true。
+            this->ApplyOptions(this->SnapshotSocketOptions(), GetLogSink());
+            auto self = shared_from_this();
+            this->ResolveAsync(host_, port_,
+                               [self](const ErrorCode& ec, auto results) {
+                                   self->HandleResolved(ec, std::move(results));
+                               });
+        }
+        catch (const std::exception& error)
+        {
+            NETFW_LOG_ERROR(GetLogSink(),
+                            std::string("TCP resolve initiation failed: ") +
+                                error.what());
+            FailOnStrand(MakeErrorCode(netfw::asio::error::fault));
+        }
+        catch (...)
+        {
+            NETFW_LOG_ERROR(GetLogSink(),
+                            "TCP resolve initiation failed: unknown exception");
+            FailOnStrand(MakeErrorCode(netfw::asio::error::fault));
+        }
+    }
+
+    // Core/Stop 在 strand 上调用；force_connect_failure 用于拒绝一个
+    // TCP 已连上但尚未向用户交付 OnConnected 的竞态连接。
+    void AbortOnStrand(const ErrorCode& ec, bool force_connect_failure = false)
+    {
+        if (terminal_notified_.exchange(true, std::memory_order_acq_rel))
+        {
+            return;
+        }
+        const bool as_connected =
+            transport_connected_.load(std::memory_order_acquire) &&
+            !force_connect_failure;
+        this->PrepareForClose();
+        if (as_connected)
+        {
+            if (hooks_.on_disconnected)
+            {
+                hooks_.on_disconnected(shared_from_this(), ec);
+            }
+        }
+        else if (hooks_.on_connect_failed)
+        {
+            hooks_.on_connect_failed(shared_from_this(), ec);
+        }
+    }
+
+    // ---- 组件所需的内部钩子 ----
+    const LogSink* GetLogSink() const noexcept
+    {
+        return log_sink_.get();
+    }
+
+    // 仅连接 strand 调用：用 Core 最新快照更新并应用当前 socket 的选项。
+    void ApplySocketOptionsOnStrand(const SocketOptions& options)
+    {
+        this->SetSocketOptionsSnapshot(options);
+        this->ApplyOptions(options, GetLogSink());
+    }
+
+    void CancelPendingConnect() noexcept
+    {
+        this->CancelResolve();
+    }
+
+    std::int32_t InvokeDataCallback(const std::uint8_t* data, std::size_t len)
+    {
+        if (this->IsClosing() || !this->IsConnected() ||
+            terminal_notified_.load(std::memory_order_acquire))
+        {
+            return -1;
+        }
+        if (!hooks_.on_data)
+        {
+            return -1;
+        }
+        try
+        {
+            return hooks_.on_data(shared_from_this(), data, len);
+        }
+        catch (const std::exception& error)
+        {
+            NETFW_LOG_ERROR(GetLogSink(),
+                            std::string("OnData callback threw: ") + error.what());
+            return -1;
+        }
+        catch (...)
+        {
+            NETFW_LOG_ERROR(GetLogSink(), "OnData callback threw unknown exception");
+            return -1;
+        }
+    }
+
+    void HandleReadError(const ErrorCode& ec)
+    {
+        if (terminal_notified_.load(std::memory_order_acquire) || this->IsClosing())
+        {
+            return;
+        }
+        FailOnStrand(ec);
+    }
+
+    void HandleWriteError(const ErrorCode& ec)
+    {
+        if (terminal_notified_.load(std::memory_order_acquire) || this->IsClosing())
+        {
+            return;
+        }
+        FailOnStrand(ec);
+    }
+
+    void HandleReadTimeout()
+    {
+        if (terminal_notified_.load(std::memory_order_acquire) || this->IsClosing())
+        {
+            return;
+        }
+        NETFW_LOG_WARN(GetLogSink(), "TcpClient read timeout");
+        FailOnStrand(detail::TimedOut());
+    }
+
+private:
+    template <typename Endpoints>
+    void HandleResolved(const ErrorCode& ec, Endpoints endpoints)
+    {
+        if (terminal_notified_.load(std::memory_order_acquire))
+        {
+            return;
+        }
+        if (ec)
+        {
+            FailOnStrand(ec);
+            return;
+        }
+        auto self = shared_from_this();
+        try
+        {
+            this->ConnectAsync(std::move(endpoints),
+                               [self](const ErrorCode& connect_ec, const auto&) {
+                                   self->HandleTcpConnected(connect_ec);
+                               });
+        }
+        catch (const std::exception& error)
+        {
+            NETFW_LOG_ERROR(GetLogSink(),
+                            std::string("TCP connect initiation failed: ") +
+                                error.what());
+            FailOnStrand(MakeErrorCode(netfw::asio::error::fault));
+        }
+        catch (...)
+        {
+            NETFW_LOG_ERROR(GetLogSink(),
+                            "TCP connect initiation failed: unknown exception");
+            FailOnStrand(MakeErrorCode(netfw::asio::error::fault));
+        }
+    }
+
+    void HandleTcpConnected(const ErrorCode& ec)
+    {
+        if (terminal_notified_.load(std::memory_order_acquire))
+        {
+            return;
+        }
+        if (ec)
+        {
+            FailOnStrand(ec);
+            return;
+        }
+        this->MarkConnected();
+        transport_connected_.store(true, std::memory_order_release);
+        if (!hooks_.on_connected)
+        {
+            terminal_notified_.store(true, std::memory_order_release);
+            this->PrepareForClose();
+            return;
+        }
+        const bool accepted = hooks_.on_connected(shared_from_this());
+        if (!accepted || !this->IsConnected())
+        {
+            return;
+        }
+        this->ResetReadTimeout();
+        this->StartHeartbeat();
+        this->StartRead();
+    }
+
+    void FailOnStrand(const ErrorCode& ec)
+    {
+        if (terminal_notified_.exchange(true, std::memory_order_acq_rel))
+        {
+            return;
+        }
+        const bool as_connected =
+            transport_connected_.load(std::memory_order_acquire);
+        this->PrepareForClose();
+        if (as_connected)
+        {
+            if (hooks_.on_disconnected)
+            {
+                hooks_.on_disconnected(shared_from_this(), ec);
+            }
+        }
+        else if (hooks_.on_connect_failed)
+        {
+            hooks_.on_connect_failed(shared_from_this(), ec);
+        }
+    }
+
+    std::shared_ptr<LogSink> log_sink_;
+    ClientConnectionHooks<TcpClientConnection> hooks_;
+    std::uint64_t run_generation_;
+    std::string host_;
+    std::uint16_t port_;
+    bool connect_started_ = false;
+    std::atomic<bool> transport_connected_{false};
+    std::atomic<bool> terminal_notified_{false};
+};
+
+} // namespace detail
+
+class TcpClient : public SocketConfigComponent<TcpClient>
+{
+public:
+    using Core = detail::ClientCore<detail::TcpClientConnection>;
+    using MatchCondition = detail::BuffersMatchCondition;
+    using BackoffDecision = netfw::BackoffDecision;
+    using BackoffFn = Core::BackoffFn;
+    using HeartbeatContentFn = detail::HeartbeatContentFn;
+    using OnConnectedCallback = Core::OnConnectedCallback;
+    using OnConnectFailedCallback = Core::OnConnectFailedCallback;
+    using OnDisconnectedCallback = Core::OnDisconnectedCallback;
+    using OnDataCallback = Core::OnDataCallback;
+
+    explicit TcpClient(IoContextPool& pool)
+        : core_(std::make_shared<Core>(pool))
+    {
+    }
+
+    ~TcpClient()
+    {
+        if (core_)
+        {
+            core_->Stop(true);
+            if (core_->GetState() != LifecycleState::Stopped)
+            {
+                core_->HoldUntilStopped();
+            }
+            core_.reset();
+        }
+    }
+
+    TcpClient(const TcpClient&) = delete;
+    TcpClient& operator=(const TcpClient&) = delete;
+
+    // SocketConfigComponent setter hook: 将最新配置同步到 ClientCore。
+    void OnSocketOptionsChanged()
+    {
+        if (core_)
+        {
+            core_->SetSocketOptions(this->SnapshotSocketOptions());
+        }
+    }
+
+    void SetLogger(LoggerCallback logger)
+    {
+        core_->SetLogger(std::move(logger));
+    }
+
+    void SetOnConnected(OnConnectedCallback callback)
+    {
+        core_->SetOnConnected(std::move(callback));
+    }
+
+    void SetOnConnectFailed(OnConnectFailedCallback callback)
+    {
+        core_->SetOnConnectFailed(std::move(callback));
+    }
+
+    void SetOnDisconnected(OnDisconnectedCallback callback)
+    {
+        core_->SetOnDisconnected(std::move(callback));
+    }
+
+    void SetOnData(OnDataCallback callback)
+    {
+        core_->SetOnData(std::move(callback));
+    }
+
+    void SetReconnect(int max_retries, std::uint32_t default_delay_ms,
+                      BackoffFn fn = {})
+    {
+        core_->SetReconnect(max_retries, default_delay_ms, std::move(fn));
+    }
+
+    void SetHeartbeat(std::uint32_t interval_ms, std::string content = {},
+                      HeartbeatContentFn fn = {})
+    {
+        core_->SetHeartbeat(interval_ms, std::move(content), std::move(fn));
+    }
+
+    void SetReadTimeout(std::uint32_t timeout_ms)
+    {
+        core_->SetReadTimeout(timeout_ms);
+    }
+
+    void SetReadChunk(std::size_t bytes)
+    {
+        core_->SetReadChunk(bytes);
+    }
+
+    void SetMaxSendBytes(std::size_t bytes)
+    {
+        core_->SetMaxSendBytes(bytes);
+    }
+
+    // 读缓冲上限（字节），0 表示不限制；默认 4 MiB。
+    void SetMaxReadBufferBytes(std::size_t bytes)
+    {
+        core_->SetMaxReadBufferBytes(bytes);
+    }
+
+    // 设置包模式匹配条件；参数与返回值语义见 detail::BuffersMatchCondition 注释。
+    void SetMatchCondition(MatchCondition condition)
+    {
+        core_->SetMatchCondition(std::move(condition));
+    }
+
+    void ClearMatchCondition()
+    {
+        core_->ClearMatchCondition();
+    }
+
+    void SetDelimiter(std::string delimiter)
+    {
+        core_->SetDelimiter(std::move(delimiter));
+    }
+
+    void SetShrinkPolicy(std::size_t threshold_bytes, std::size_t streak_count)
+    {
+        core_->SetShrinkPolicy(threshold_bytes, streak_count);
+    }
+
+    // wait=true 只等待首次连接尝试的结果，不等待整个重连过程。
+    // 首次失败但仍有重试额度时返回 Failed；随后后台继续按 SetReconnect 重试，
+    // 后续结果由 OnConnected / OnConnectFailed(ec, will_reconnect=false) 通知。
+    LifecycleResult Start(const std::string& host, std::uint16_t port, bool wait = true)
+    {
+        core_->SetSocketOptions(this->SnapshotSocketOptions());
+        return core_->Start(host, port, wait);
+    }
+
+    LifecycleResult Stop(bool wait = true)
+    {
+        return core_->Stop(wait);
+    }
+
+    LifecycleState GetState() const noexcept
+    {
+        return core_->GetState();
+    }
+
+    bool IsConnected() const
+    {
+        return core_->IsConnected();
+    }
+
+    bool IsRunning() const noexcept
+    {
+        return core_->IsRunning();
+    }
+
+    std::string GetLastError() const
+    {
+        return core_->GetLastError();
+    }
+
+    int Send(const std::uint8_t* data, std::size_t len)
+    {
+        return core_->Send(data, len);
+    }
+
+    int Send(std::string data)
+    {
+        return core_->Send(std::move(data));
+    }
+
+    std::size_t GetPendingSendBytes() const
+    {
+        return core_->GetPendingSendBytes();
+    }
+
+private:
+    std::shared_ptr<Core> core_;
+};
+
+} // namespace netfw
