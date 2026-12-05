@@ -48,14 +48,12 @@ public:
 
     bool is_listening() const;
 
-    SessionManager& sessions() { return sessions_; }
-    void close_session(std::uint64_t id) { sessions_.close_session(id); }
+    SessionManager& sessions();
+    void close_session(std::uint64_t id);
 
 private:
     struct Impl;
     std::shared_ptr<Impl> d_;
-
-    SessionManager sessions_;
 };
 
 } // namespace netfw

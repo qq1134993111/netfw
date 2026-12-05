@@ -26,15 +26,15 @@ std::uint64_t Session::next_id() {
 }
 
 struct Session::Impl {
-    Impl(net::io_context& io, SessionManager* mgr, const socket_options& opts,
-         const tls_config& tls)
+    Impl(net::io_context& io, const std::shared_ptr<SessionManager>& mgr,
+         const socket_options& opts, const tls_config& tls)
         : io(io), strand(io), mgr(mgr), opts(opts), tls(tls), owner_ref(nullptr) {}
 
     net::io_context& io;
     // All internal read/write/timer state mutations are serialized here
     // (design doc 7.1). External callers enter via posted tasks.
     net::io_context::strand strand;
-    SessionManager* mgr; // nullable (client sessions are not registered)
+    std::weak_ptr<SessionManager> mgr; // empty when not managed (client side)
     socket_options opts;
     tls_config tls;
     bool tls_client_role = false; // set via Session::set_tls_client_role
@@ -57,7 +57,10 @@ struct Session::Impl {
     // ---- async send queue (thread-safe entry) ----
     std::mutex send_mutex;
     std::deque<std::string> send_queue;
-    bool writing = false;
+    // Atomic: `writing` is also cleared from do_write paths that run without
+    // holding send_mutex (close-during-write / write-error), while send()
+    // touches it from arbitrary user threads under the mutex.
+    std::atomic<bool> writing{false};
 
     // ---- timers ----
     std::unique_ptr<net::steady_timer> recv_timer;
@@ -90,7 +93,7 @@ struct Session::Impl {
 // Session public API
 // ---------------------------------------------------------------------------
 
-Session::Session(net::io_context& io, SessionManager* mgr,
+Session::Session(net::io_context& io, const std::shared_ptr<SessionManager>& mgr,
                  const socket_options& opts, const tls_config& tls)
     : d_(new Impl(io, mgr, opts, tls)), id_(next_id()) {
     d_->owner_ref = this;
@@ -127,8 +130,8 @@ void Session::attach_socket(net::ip::tcp::socket&& socket) {
     NETFW_LOG(LogLevel::Info, "session " << id_ << " attached (tls="
         << (d_->transport && d_->transport->is_tls() ? "yes" : "no") << ")");
 
-    if (d_->mgr)
-        d_->mgr->add(shared_from_this());
+    if (auto m = d_->mgr.lock())
+        m->add(shared_from_this());
 }
 
 void Session::start() {
@@ -590,8 +593,10 @@ void Session::Impl::notify_closed(const error_code& ec) {
     if (closed_notified)
         return;
     closed_notified = true;
-    if (mgr && owner_ref)
-        mgr->remove(owner_ref->id_);
+    if (owner_ref) {
+        if (auto m = mgr.lock())
+            m->remove(owner_ref->id_);
+    }
     if (on_closed) {
         try {
             on_closed(ec);

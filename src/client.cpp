@@ -9,16 +9,19 @@
 
 namespace netfw {
 
-struct Client::Impl {
+struct Client::Impl : std::enable_shared_from_this<Client::Impl> {
     Impl(io_context_pool& pool, std::string host, std::uint16_t port)
         : pool(pool), host(std::move(host)), port(port) {}
 
     io_context_pool& pool;
     const std::string host; // fixed at construction
     const std::uint16_t port;
-    net::io_context* io = nullptr; // set by start(), used on the io thread
+    std::atomic<net::io_context*> io{nullptr}; // set by start(), read cross-thread
     std::unique_ptr<net::ip::tcp::resolver> resolver;
-    std::shared_ptr<Impl> self; // set right after construction
+    // Weak self-reference: strong captures inside session callbacks would
+    // form an Impl <-> Session cycle (Impl owns `session`, the session would
+    // own Impl back through the callback).
+    std::weak_ptr<Impl> weak_self; // set right after construction
 
     std::atomic<bool> owner_alive{true};
     std::mutex mutex;
@@ -88,7 +91,7 @@ struct Client::Impl {
 Client::Client(io_context_pool& pool, std::string host, std::uint16_t port)
     : d_(std::make_shared<Impl>(pool, std::move(host), port)),
       host_(d_->host), port_(port), pool_(pool) {
-    d_->self = d_;
+    d_->weak_self = d_;
 }
 
 Client::~Client() {
@@ -99,7 +102,7 @@ Client::~Client() {
         d->user_stop = true;
         d->started = false;
     }
-    if (net::io_context* io = d->io)
+    if (net::io_context* io = d->io.load())
         net::post(*io, [d] { d->teardown(); });
 }
 
@@ -199,7 +202,7 @@ void Client::stop() {
         d->started = false;
         d->user_stop = true;
     }
-    if (net::io_context* io = d->io)
+    if (net::io_context* io = d->io.load())
         net::post(*io, [d] { d->do_user_stop(); });
 }
 
@@ -241,11 +244,11 @@ void Client::Impl::connect_flow_start() {
     if (!owner_alive.load())
         return;
     if (!resolver)
-        resolver = std::make_unique<net::ip::tcp::resolver>(*io);
+        resolver = std::make_unique<net::ip::tcp::resolver>(*io.load());
     const std::string port_str = std::to_string(port);
     resolver->async_resolve(
         host, port_str,
-        [d = self](const error_code& ec,
+        [d = shared_from_this()](const error_code& ec,
                    net::ip::tcp::resolver::results_type results) {
             if (!d->owner_alive.load())
                 return;
@@ -273,7 +276,7 @@ void Client::Impl::do_connect(
     session_ptr sess;
     {
         std::lock_guard<std::mutex> lock(mutex);
-        sess = std::make_shared<Session>(*io, nullptr, sock_opts, tls_cfg);
+        sess = std::make_shared<Session>(*io.load(), nullptr, sock_opts, tls_cfg);
         sess->set_tls_client_role(true);
         sess->set_user_data(user_data);
         session = sess;
@@ -284,10 +287,13 @@ void Client::Impl::do_connect(
             sess->set_recv_timeout(recv_timeout_ms);
     }
 
+    // Session-lifetime callbacks capture weak: the session is owned by Impl
+    // (`session` member), so a strong capture here would be a reference cycle.
     sess->set_on_data(
-        [d = self](const session_ptr&, const std::uint8_t* p,
+        [weak = weak_self](const session_ptr&, const std::uint8_t* p,
                    std::size_t n) -> std::int32_t {
-            if (!d->owner_alive.load())
+            auto d = weak.lock();
+            if (!d || !d->owner_alive.load())
                 return 0;
             client_data_callback cb;
             {
@@ -305,8 +311,9 @@ void Client::Impl::do_connect(
                 return -1;
             }
         });
-    sess->set_on_closed([d = self](const error_code& ec) {
-        d->session_closed(ec);
+    sess->set_on_closed([weak = weak_self](const error_code& ec) {
+        if (auto d = weak.lock())
+            d->session_closed(ec);
     });
 
     // Connect timeout.
@@ -316,9 +323,9 @@ void Client::Impl::do_connect(
         connect_timeout = connect_timeout_ms;
     }
     if (connect_timeout > 0) {
-        connect_timer = std::make_unique<net::steady_timer>(*io);
+        connect_timer = std::make_unique<net::steady_timer>(*io.load());
         connect_timer->expires_after(std::chrono::milliseconds(connect_timeout));
-        connect_timer->async_wait([d = self](const error_code& ec) {
+        connect_timer->async_wait([d = shared_from_this()](const error_code& ec) {
             if (ec || !d->owner_alive.load())
                 return;
             d->on_connect_timeout();
@@ -328,7 +335,7 @@ void Client::Impl::do_connect(
     std::vector<net::ip::tcp::endpoint> endpoints(results.begin(),
                                                   results.end());
 
-    auto socket = std::make_unique<net::ip::tcp::socket>(*io);
+    auto socket = std::make_unique<net::ip::tcp::socket>(*io.load());
     error_code open_ec;
     socket->open(endpoints.front().protocol(), open_ec);
     if (open_ec) {
@@ -347,7 +354,7 @@ void Client::Impl::do_connect(
     net::ip::tcp::socket& sock_ref = *socket;
     net::async_connect(
         sock_ref, endpoints,
-        [d = self, sess, socket = std::move(socket)](
+        [d = shared_from_this(), sess, socket = std::move(socket)](
             const error_code& ec, const net::ip::tcp::endpoint&) {
             if (!d->owner_alive.load())
                 return;
@@ -374,7 +381,7 @@ void Client::Impl::do_connect(
                 sess->async_handshake([d, sess](const error_code& hec) {
                     if (!d->owner_alive.load())
                         return;
-                    net::post(*d->io, [d, sess, hec] {
+                    net::post(*d->io.load(), [d, sess, hec] {
                         if (!d->still_current(sess))
                             return;
                         {
@@ -462,9 +469,10 @@ void Client::Impl::handle_error(const error_code& ec) {
 void Client::Impl::session_closed(const error_code& ec) {
     // Called on the session's strand; hop to the client io_context because
     // timers and connection state live there.
-    if (!owner_alive.load() || !io)
+    if (!owner_alive.load())
         return;
-    net::post(*io, [d = self, ec] { d->session_closed_on_io(ec); });
+    net::post(*io.load(),
+              [d = shared_from_this(), ec] { d->session_closed_on_io(ec); });
 }
 
 void Client::Impl::session_closed_on_io(const error_code& ec) {
@@ -552,9 +560,9 @@ void Client::Impl::schedule_reconnect() {
     if (wait < 0)
         wait = reconnect_interval_ms;
     NETFW_LOG(LogLevel::Info, "client will reconnect in " << wait << " ms");
-    reconnect_timer = std::make_unique<net::steady_timer>(*io);
+    reconnect_timer = std::make_unique<net::steady_timer>(*io.load());
     reconnect_timer->expires_after(std::chrono::milliseconds(wait));
-    reconnect_timer->async_wait([d = self](const error_code& ec) {
+    reconnect_timer->async_wait([d = shared_from_this()](const error_code& ec) {
         if (ec || !d->owner_alive.load())
             return;
         bool go = false;
@@ -637,7 +645,6 @@ void Client::Impl::teardown() {
     if (sess)
         sess->close();
     resolver.reset();
-    io = nullptr;
 }
 
 // ---- heartbeat (client level, design doc 4.4) ----
@@ -651,7 +658,7 @@ void Client::Impl::start_hb() {
     if (interval <= 0)
         return;
     if (!hb_timer)
-        hb_timer = std::make_unique<net::steady_timer>(*io);
+        hb_timer = std::make_unique<net::steady_timer>(*io.load());
     hb_tick();
 }
 
@@ -690,7 +697,7 @@ void Client::Impl::hb_tick() {
     if (interval <= 0 || !owner_alive.load() || !hb_timer)
         return;
     hb_timer->expires_after(std::chrono::milliseconds(interval));
-    hb_timer->async_wait([d = self](const error_code& ec) {
+    hb_timer->async_wait([d = shared_from_this()](const error_code& ec) {
         if (ec || !d->owner_alive.load())
             return;
         d->hb_tick();

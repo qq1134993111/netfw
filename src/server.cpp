@@ -9,19 +9,22 @@
 
 namespace netfw {
 
-struct Server::Impl {
-    Impl(io_context_pool& pool, SessionManager& mgr)
-        : pool(pool), mgr(mgr) {}
+struct Server::Impl : std::enable_shared_from_this<Server::Impl> {
+    Impl(io_context_pool& pool)
+        : pool(pool) {}
 
     io_context_pool& pool;
-    SessionManager& mgr;
-    std::shared_ptr<Impl> self; // set right after construction
+    // Owned by Impl (not by Server) so that it outlives every posted
+    // teardown/session notification: ~Server must not destroy the manager
+    // while an async close is still using it. Sessions hold it weakly, so
+    // the manager dies with Impl and never extends a session's lifetime.
+    std::shared_ptr<SessionManager> mgr = std::make_shared<SessionManager>();
 
     std::atomic<bool> alive{true};
     std::atomic<bool> listening{false};
     std::mutex mutex;
 
-    net::io_context* accept_io = nullptr;
+    std::atomic<net::io_context*> accept_io{nullptr};
     std::unique_ptr<net::ip::tcp::acceptor> acceptor; // accept_io thread only
 
     socket_options sock_opts;
@@ -46,15 +49,18 @@ struct Server::Impl {
 // ---------------------------------------------------------------------------
 
 Server::Server(io_context_pool& pool)
-    : d_(std::make_shared<Impl>(pool, sessions_)) {
-    d_->self = d_;
+    : d_(std::make_shared<Impl>(pool)) {
 }
+
+SessionManager& Server::sessions() { return *d_->mgr; }
+
+void Server::close_session(std::uint64_t id) { d_->mgr->close_session(id); }
 
 Server::~Server() {
     std::shared_ptr<Impl> d = d_;
     d->alive.store(false);
     d->listening.store(false);
-    if (net::io_context* io = d->accept_io)
+    if (net::io_context* io = d->accept_io.load())
         net::post(*io, [d] { d->teardown(); });
 }
 
@@ -107,7 +113,7 @@ void Server::stop() {
     bool expected = true;
     if (!d->listening.compare_exchange_strong(expected, false))
         return; // not listening
-    if (net::io_context* io = d->accept_io)
+    if (net::io_context* io = d->accept_io.load())
         net::post(*io, [d] { d->teardown(); });
 }
 
@@ -131,7 +137,7 @@ void Server::Impl::do_listen(const std::string& host, std::uint16_t port,
     }
 
     error_code ec;
-    net::ip::tcp::resolver resolver(*accept_io);
+    net::ip::tcp::resolver resolver(*accept_io.load());
     auto results = resolver.resolve(host, std::to_string(port), ec);
     if (ec || results.empty()) {
         NETFW_LOG(LogLevel::Error, "server resolve/bind-prep failed for "
@@ -141,7 +147,7 @@ void Server::Impl::do_listen(const std::string& host, std::uint16_t port,
         return;
     }
 
-    acceptor = std::make_unique<net::ip::tcp::acceptor>(*accept_io);
+    acceptor = std::make_unique<net::ip::tcp::acceptor>(*accept_io.load());
     acceptor->open(results.begin()->endpoint().protocol(), ec);
     if (!ec)
         acceptor->set_option(net::socket_base::reuse_address(true), ec);
@@ -167,9 +173,9 @@ void Server::Impl::do_accept() {
     if (!alive.load() || !listening.load() || !acceptor)
         return;
 
-    auto socket = std::make_shared<net::ip::tcp::socket>(*accept_io);
+    auto socket = std::make_shared<net::ip::tcp::socket>(*accept_io.load());
     acceptor->async_accept(
-        *socket, [d = self, socket](const error_code& ec) {
+        *socket, [d = shared_from_this(), socket](const error_code& ec) {
             if (!d->alive.load())
                 return;
             if (!ec) {
@@ -212,12 +218,20 @@ void Server::Impl::setup_session(net::ip::tcp::socket&& socket,
         cb_hs = on_tls_handshake;
     }
 
-    auto sess = std::make_shared<Session>(target_io, &mgr, opts, tls);
+    auto sess = std::make_shared<Session>(target_io, mgr, opts, tls);
     std::weak_ptr<Session> weak_sess = sess;
-    sess->set_on_closed([d = self, weak_sess](const error_code& ec) {
-        if (auto s = weak_sess.lock())
-            d->session_gone(s, ec);
-    });
+    // Weak Impl capture: a strong one would form an Impl <-> mgr <-> session
+    // cycle that only teardown() could break -- and teardown is dropped
+    // (never run) when the pool is stopped before the server is destroyed.
+    sess->set_on_closed(
+        [weak = std::weak_ptr<Impl>(shared_from_this()), weak_sess](
+            const error_code& ec) {
+            auto d = weak.lock();
+            if (!d)
+                return;
+            if (auto s = weak_sess.lock())
+                d->session_gone(s, ec);
+        });
 
     sess->attach_socket(std::move(socket));
 
@@ -246,7 +260,7 @@ void Server::Impl::setup_session(net::ip::tcp::socket&& socket,
 #endif
 
     if (tls_mode && sess->is_tls()) {
-        sess->async_handshake([d = self, sess](const error_code& ec) {
+        sess->async_handshake([d = shared_from_this(), sess](const error_code& ec) {
             if (!d->alive.load())
                 return;
             d->finish_handshake(sess, ec);
@@ -332,7 +346,7 @@ void Server::Impl::teardown() {
         acceptor.reset();
     }
     listening.store(false);
-    mgr.close_all();
+    mgr->close_all();
 }
 
 } // namespace netfw

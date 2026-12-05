@@ -40,9 +40,11 @@ using client_data_callback =
 // thread; it enqueues into an async send queue.
 class Session : public std::enable_shared_from_this<Session> {
 public:
-    // `tls` selects the transport; `mgr` (optional) registers the session
-    // for management (server side).
-    Session(net::io_context& io, SessionManager* mgr,
+    // `tls` selects the transport; `mgr` (optional; empty for client
+    // sessions) registers the session for management (server side). The
+    // session holds the manager weakly, so a session never extends the
+    // manager's lifetime and closing one after the server is gone is safe.
+    Session(net::io_context& io, const std::shared_ptr<SessionManager>& mgr,
             const socket_options& opts, const tls_config& tls);
     ~Session();
 

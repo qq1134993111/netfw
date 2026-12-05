@@ -92,6 +92,21 @@ struct Events {
     bool any(const std::string& prefix) const { return count(prefix) > 0; }
 };
 
+// std::error_code is 16 bytes; std::atomic<> over it would require libatomic
+// on x86-64 (no cx16 in the baseline ISA). Mutex-guarded box instead.
+struct ec_box {
+    mutable std::mutex mutex;
+    error_code ec;
+    void store(const error_code& v) {
+        std::lock_guard<std::mutex> lock(mutex);
+        ec = v;
+    }
+    error_code load() const {
+        std::lock_guard<std::mutex> lock(mutex);
+        return ec;
+    }
+};
+
 // ---------------------------------------------------------------------------
 // 1. io_context pool
 // ---------------------------------------------------------------------------
@@ -279,7 +294,7 @@ static void test_decode_error_closes() {
 
     Server server(pool);
     Events server_closed;
-    std::atomic<error_code> close_ec{error_code()};
+    ec_box close_ec;
     server.set_on_connect([&](const session_ptr& s) {
         s->set_on_data([](const session_ptr&, const std::uint8_t*,
                           std::size_t) -> std::int32_t {
@@ -323,7 +338,7 @@ static void test_recv_timeout() {
     Server server(pool);
     server.sessions().set_default_recv_timeout(300);
     Events server_closed;
-    std::atomic<error_code> close_ec{error_code()};
+    ec_box close_ec;
     server.set_on_close([&](const error_code& ec, const session_ptr&) {
         close_ec.store(ec);
         server_closed.push("close");
@@ -505,33 +520,33 @@ static void test_session_manager() {
     io_context_pool pool(2);
     pool.start();
 
-    SessionManager mgr;
-    CHECK(mgr.empty());
+    auto mgr = std::make_shared<SessionManager>();
+    CHECK(mgr->empty());
 
     net::io_context& io = pool.next();
     socket_options opts;
     tls_config tls;
-    auto s1 = std::make_shared<Session>(io, &mgr, opts, tls);
-    auto s2 = std::make_shared<Session>(io, &mgr, opts, tls);
+    auto s1 = std::make_shared<Session>(io, mgr, opts, tls);
+    auto s2 = std::make_shared<Session>(io, mgr, opts, tls);
 
-    mgr.set_default_recv_timeout(1234);
-    mgr.add(s1);
-    mgr.add(s2);
-    CHECK(mgr.size() == 2);
-    CHECK(mgr.find(s1->id()) == s1);
+    mgr->set_default_recv_timeout(1234);
+    mgr->add(s1);
+    mgr->add(s2);
+    CHECK(mgr->size() == 2);
+    CHECK(mgr->find(s1->id()) == s1);
     CHECK(s1->recv_timeout() == 1234); // default applied on add
 
-    mgr.set_session_recv_timeout(s2->id(), 5678);
+    mgr->set_session_recv_timeout(s2->id(), 5678);
     CHECK(wait_until([&] { return s2->recv_timeout() == 5678; }));
 
     std::atomic<int> closed1{0};
     s1->set_on_closed([&](const error_code&) { ++closed1; });
-    mgr.close_session(s1->id());
+    mgr->close_session(s1->id());
     CHECK(wait_until([&] { return closed1.load() == 1; }));
     CHECK(s1->state() == SessionState::Closed);
 
-    mgr.close_all();
-    CHECK(wait_until([&] { return mgr.empty(); }, 2000));
+    mgr->close_all();
+    CHECK(wait_until([&] { return mgr->empty(); }, 2000));
 
     pool.stop();
 }

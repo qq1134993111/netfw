@@ -15,7 +15,12 @@ namespace netfw {
 class SessionManager {
 public:
     SessionManager() = default;
-    ~SessionManager() { close_all(); }
+    // Deliberately NOT calling close_all() here: the manager is typically
+    // destroyed while its io_context is being torn down (together with the
+    // server / pool), and Session::close() would post onto a dying context
+    // (use-after-free). Registered sessions are simply released; call
+    // close_all() explicitly for a graceful close while the pool runs.
+    ~SessionManager() = default;
 
     SessionManager(const SessionManager&) = delete;
     SessionManager& operator=(const SessionManager&) = delete;

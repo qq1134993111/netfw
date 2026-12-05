@@ -189,7 +189,7 @@ pool.stop();                             // 停止并 join 所有线程
 | `set_on_close(ec, session_ptr)` | 会话关闭。 |
 | `listen(host, port)` | 阻塞直至监听建立（成功返回 `true`）。 |
 | `stop()` | 停止监听并关闭所有会话。 |
-| `sessions_` | 公开的 `SessionManager`，可遍历/关闭会话、设置全局默认与单会话覆盖。 |
+| `sessions()` | 返回 `SessionManager&`（由内部 Impl 持有，随 Impl 生命周期），可遍历/关闭会话、设置全局默认与单会话覆盖。 |
 
 ### Session
 
