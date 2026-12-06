@@ -1495,9 +1495,12 @@ int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 
     // 除非明确要求，否则不让框架日志噪音进入测试输出。
+    // 加锁：io 线程与主线程可能同时触发日志，无锁写导致消息交错。
+    static std::mutex log_mutex;
     if (const char* verbose = std::getenv("NETFW_VERBOSE")) {
         (void)verbose;
         netfw::set_logger([](netfw::LogLevel, const std::string& msg) {
+            std::lock_guard<std::mutex> lock(log_mutex);
             std::cerr << msg << std::endl;
         });
     } else {

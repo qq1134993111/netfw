@@ -250,6 +250,23 @@ netfw::set_logger([](netfw::LogLevel lv, const std::string& msg) {
 });
 ```
 
+注册 logger 后可以看到框架输出的三类诊断日志：
+
+- **参数摘要（Debug）**：每次调用 `socket_options::apply` 输出一行 socket 选项
+  （缓冲区大小、nodelay、keepalive 各参数）；每次调用 `tls_config::make_context`
+  输出一行 TLS 配置（`verify_peer`、`pin_tls12`、`server_name`、`ca_file`、
+  `ca_files`、`cert_file`、`key_file`）。默认不装 logger 时调试级别不输出，
+  避免常规运行刷屏。
+- **文件缺失（Warn）**：配置中任一证书/CA 路径非空但文件不存在时，输出
+  `tls_config.<字段>: file does not exist: '<路径>' - <后果说明>`。例如
+  `ca_file` 缺失会说明"校验对端时无信任锚"，`cert_file`/`key_file` 缺失会说明
+  "握手将失败"。路径按进程工作目录解析，用相对路径时请注意启动目录。
+- **加载失败（Error）**：具体的 `load_verify_file` / `use_certificate_chain_file`
+  / `use_private_key_file` 错误，随后 `make_context` 返回 `nullptr`、会话关闭
+  （fail-closed）。
+
+仓库测试可用 `NETFW_VERBOSE=1 ./netfw_tests` 查看完整日志（含 Debug 摘要）。
+
 证书链校验由 OpenSSL 完成，可用 `openssl verify -CAfile ca.crt server.crt`
 独立验证信任链；主机名校验由框架实现，可用 `openssl x509 -in server.crt -noout -text`
 查看 SAN 后与 `server_name` 对照。
