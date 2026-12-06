@@ -16,11 +16,24 @@
 
 namespace testfw {
 
-// 创建 <dir>/test_cert.pem 和 <dir>/test_key.pem（自签名，
-// CN=localhost，CA:TRUE）。san_dns 非空时额外写入 SAN dNSName。
-// 返回 {证书路径, 私钥路径}；失败时返回空。
-inline std::pair<std::string, std::string> generate_selfsigned_cert(
-    const std::string& dir, const std::string& san_dns = {}) {
+// 证书生成参数。默认值与旧 generate_selfsigned_cert(dir) 完全一致：
+// CN=localhost、无 SAN、有效期 1 天、文件名 test_cert.pem / test_key.pem。
+//
+// - cn / san_dns：用于主机名校验矩阵（精确 SAN、通配符、CN 回退）。
+// - valid_days  ：负数生成已过期证书（校验链必须在 notAfter 处拒绝）。
+// - prefix      ：同一目录下生成多组证书时避免文件名互相覆盖。
+// - unrelated_key：把与证书公钥不匹配的私钥写入 key 文件，用于验证
+//                  make_context 的 cert/key 配对检查。
+struct cert_spec {
+    std::string cn = "localhost";
+    std::string san_dns;
+    int valid_days = 1;
+    std::string prefix = "test";
+    bool unrelated_key = false;
+};
+
+inline std::pair<std::string, std::string> generate_cert(
+    const std::string& dir, const cert_spec& spec) {
     EVP_PKEY* pkey = nullptr;
     EVP_PKEY_CTX* pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr);
     if (!pctx || EVP_PKEY_keygen_init(pctx) <= 0 ||
@@ -38,12 +51,14 @@ inline std::pair<std::string, std::string> generate_selfsigned_cert(
     X509_set_version(x509, 2);
     ASN1_INTEGER_set(X509_get_serialNumber(x509), 1);
     X509_gmtime_adj(X509_getm_notBefore(x509), -60);
-    X509_gmtime_adj(X509_getm_notAfter(x509), 60 * 60 * 24);
+    X509_gmtime_adj(X509_getm_notAfter(x509),
+                    static_cast<long>(spec.valid_days) * 60 * 60 * 24);
     X509_set_pubkey(x509, pkey);
 
     X509_NAME* name = X509_get_subject_name(x509);
     X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
-                               reinterpret_cast<const unsigned char*>("localhost"),
+                               reinterpret_cast<const unsigned char*>(
+                                   spec.cn.c_str()),
                                -1, -1, 0);
     X509_set_issuer_name(x509, name);
 
@@ -57,10 +72,10 @@ inline std::pair<std::string, std::string> generate_selfsigned_cert(
         X509_EXTENSION_free(ext);
     }
 
-    // 可选 SAN dNSName（用于主机名校验测试）。用 X509V3_EXT_conf_nid
-    // 构造，与 OpenSSL 命令行 -addext "subjectAltName=DNS:..." 等价。
-    if (!san_dns.empty()) {
-        const std::string san_value = "DNS:" + san_dns;
+    // 可选 SAN dNSName。用 X509V3_EXT_conf_nid 构造，与 OpenSSL 命令行
+    // -addext "subjectAltName=DNS:..." 等价。
+    if (!spec.san_dns.empty()) {
+        const std::string san_value = "DNS:" + spec.san_dns;
         X509_EXTENSION* san_ext = X509V3_EXT_conf_nid(
             nullptr, &ext_ctx, NID_subject_alt_name, san_value.c_str());
         if (san_ext) {
@@ -75,8 +90,25 @@ inline std::pair<std::string, std::string> generate_selfsigned_cert(
         return {};
     }
 
-    const std::string cert_path = dir + "/test_cert.pem";
-    const std::string key_path = dir + "/test_key.pem";
+    const std::string cert_path = dir + "/" + spec.prefix + "_cert.pem";
+    const std::string key_path = dir + "/" + spec.prefix + "_key.pem";
+
+    // unrelated_key：另生成一把 RSA 私钥写入 key 文件（不用于签名）。
+    EVP_PKEY* key_to_write = pkey;
+    EVP_PKEY* other = nullptr;
+    if (spec.unrelated_key) {
+        EVP_PKEY_CTX* octx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr);
+        if (!octx || EVP_PKEY_keygen_init(octx) <= 0 ||
+            EVP_PKEY_CTX_set_rsa_keygen_bits(octx, 2048) <= 0 ||
+            EVP_PKEY_keygen(octx, &other) <= 0) {
+            if (octx) EVP_PKEY_CTX_free(octx);
+            if (other) EVP_PKEY_free(other);
+            X509_free(x509); EVP_PKEY_free(pkey);
+            return {};
+        }
+        EVP_PKEY_CTX_free(octx);
+        key_to_write = other;
+    }
 
     bool ok = true;
     if (BIO* bio = BIO_new_file(cert_path.c_str(), "wb")) {
@@ -87,8 +119,8 @@ inline std::pair<std::string, std::string> generate_selfsigned_cert(
     }
     if (ok) {
         if (BIO* bio = BIO_new_file(key_path.c_str(), "wb")) {
-            ok = PEM_write_bio_PrivateKey(bio, pkey, nullptr, nullptr, 0, 0,
-                                          nullptr) == 1;
+            ok = PEM_write_bio_PrivateKey(bio, key_to_write, nullptr, nullptr,
+                                          0, 0, nullptr) == 1;
             BIO_free(bio);
         } else {
             ok = false;
@@ -97,10 +129,19 @@ inline std::pair<std::string, std::string> generate_selfsigned_cert(
 
     X509_free(x509);
     EVP_PKEY_free(pkey);
+    if (other) EVP_PKEY_free(other);
 
     if (!ok)
         return {};
     return {cert_path, key_path};
+}
+
+// 旧接口保留：默认 CN=localhost、无 SAN、文件名 test_*。
+inline std::pair<std::string, std::string> generate_selfsigned_cert(
+    const std::string& dir, const std::string& san_dns = {}) {
+    cert_spec spec;
+    spec.san_dns = san_dns;
+    return generate_cert(dir, spec);
 }
 
 } // namespace testfw

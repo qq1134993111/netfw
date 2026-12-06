@@ -222,10 +222,19 @@ std::unique_ptr<net::ssl::context> tls_config::make_context(
     auto ctx = std::make_unique<net::ssl::context>(side);
     net::error_code ec;
     try {
-        if (verify_peer)
-            ctx->set_verify_mode(net::ssl::verify_peer, ec);
-        else
+        if (verify_peer) {
+            // 服务端必须同时设置 SSL_VERIFY_FAIL_IF_NO_PEER_CERT：
+            // 只设 SSL_VERIFY_PEER 时 OpenSSL 仅发送 CertificateRequest，
+            // 客户端不提供证书仍会完成握手——mTLS 形同虚设。
+            // 客户端模式下 OpenSSL 会忽略 FAIL_IF_NO_PEER_CERT 位，
+            // 因此统一设置不会改变客户端的校验行为。
+            const auto mode = static_cast<net::ssl::verify_mode>(
+                static_cast<int>(net::ssl::verify_peer) |
+                static_cast<int>(net::ssl::verify_fail_if_no_peer_cert));
+            ctx->set_verify_mode(mode, ec);
+        } else {
             ctx->set_verify_mode(net::ssl::verify_none, ec);
+        }
         if (ec) {
             NETFW_LOG(LogLevel::Error, "ssl set_verify_mode failed: " << ec.message());
             return nullptr;

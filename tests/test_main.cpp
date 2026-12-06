@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -735,12 +736,475 @@ static void test_tls_hostname_verification() {
     std::remove(cert.c_str());
     std::remove(key.c_str());
 }
+// ---------------------------------------------------------------------------
+// 11b. TLS 客户端 / 服务端完整测试矩阵（WSL 重点验证）
+// ---------------------------------------------------------------------------
+
+// 一次 TLS 握手探针：返回是否完成握手，并捕获客户端错误码。
+struct TlsOutcome {
+    bool connected = false;
+    bool failed = false;
+    error_code ec;
+};
+
+static TlsOutcome tls_handshake_probe(io_context_pool& pool, std::uint16_t port,
+                                      const tls_config& cfg,
+                                      int timeout_ms = 4000) {
+    TlsOutcome out;
+    Client client(pool, "127.0.0.1", port);
+    client.set_tls_config(cfg);
+
+    // 关键：回调必须按 shared_ptr 持有状态。Client::stop() 是异步 post，
+    // 探针返回后 io 线程仍可能派发回调；若引用捕获栈上 Events/ec_box，
+    // 会访问已销毁的 mutex（未定义行为，实测会让 pool.stop() 的 join 卡死）。
+    auto connected = std::make_shared<Events>();
+    auto failed = std::make_shared<Events>();
+    auto box = std::make_shared<ec_box>();
+    client.set_on_connected([connected] { connected->push("ok"); });
+    client.set_on_connect_failed([failed, box](const error_code& e, bool) {
+        box->store(e);
+        failed->push("fail");
+    });
+    client.start();
+    wait_until([&] { return connected->any("ok") || failed->any("fail"); },
+               timeout_ms);
+    out.connected = connected->any("ok");
+    out.failed = failed->any("fail");
+    out.ec = box->load();
+    client.stop();
+    return out;
+}
+
+// 测试环境 OpenSSL 禁用 TLS 1.0/1.1，显式钉 TLS 1.2（与现有用例一致）。
+static tls_config tls_client_cfg(const std::string& ca,
+                                 const std::string& server_name,
+                                 bool verify = true) {
+    tls_config c;
+    c.enabled = true;
+    c.ca_file = ca;
+    c.verify_peer = verify;
+    c.server_name = server_name;
+    c.pin_tls12 = true;
+    return c;
+}
+
+static tls_config tls_server_cfg(const std::string& cert,
+                                 const std::string& key,
+                                 bool verify_peer = false,
+                                 const std::string& ca = {}) {
+    tls_config s;
+    s.enabled = true;
+    s.cert_file = cert;
+    s.key_file = key;
+    s.ca_file = ca;
+    s.verify_peer = verify_peer;
+    s.pin_tls12 = true;
+    return s;
+}
+
+// 客户端证书验证矩阵：信任锚 / verify_peer 开关 / 主机名匹配 /
+// 过期证书 / 过宽通配符 / CN 回退。
+static void test_tls_certificate_verification() {
+    std::printf("[test] TLS certificate verification (client side)\n");
+
+    std::vector<std::string> files;
+    auto gen = [&](const std::string& prefix, const std::string& san,
+                   int days = 1, const std::string& cn = "localhost")
+                   -> std::pair<std::string, std::string> {
+        testfw::cert_spec spec;
+        spec.prefix = prefix;
+        spec.cn = cn;
+        spec.san_dns = san;
+        spec.valid_days = days;
+        auto p = testfw::generate_cert(".", spec);
+        CHECK(!p.first.empty());
+        if (!p.first.empty()) {
+            files.push_back(p.first);
+            files.push_back(p.second);
+        }
+        return p;
+    };
+
+    const auto main_cert = gen("main", "localhost");       // 正确服务端证书
+    const auto other_cert = gen("other", "");              // 另一自签 CA（不受信任）
+    const auto expired_cert = gen("expired", "localhost", -1); // 已过期
+    const auto wide_cert = gen("wide", "*.com");           // 过宽通配符
+    const auto cn_cert = gen("cnonly", "");                // 无 SAN，CN=localhost
+    if (main_cert.first.empty() || other_cert.first.empty() ||
+        expired_cert.first.empty() || wide_cert.first.empty() ||
+        cn_cert.first.empty())
+        return; // CHECK 已记录失败
+
+    io_context_pool pool(2);
+    pool.start();
+
+    // --- 正常证书：SAN dNSName = localhost ---
+    {
+        Server server(pool);
+        server.set_tls_config(
+            tls_server_cfg(main_cert.first, main_cert.second));
+        const uint16_t port = free_port();
+        CHECK(server.listen("127.0.0.1", port));
+
+        // ① 正确信任锚 + 精确 SAN 命中 → 成功
+        CHECK(tls_handshake_probe(pool, port,
+              tls_client_cfg(main_cert.first, "localhost")).connected);
+        // ② 不受信任的 CA → 链校验失败
+        CHECK(!tls_handshake_probe(pool, port,
+              tls_client_cfg(other_cert.first, "localhost")).connected);
+        // ③ 无信任锚 + verify_peer=true → 链校验失败
+        CHECK(!tls_handshake_probe(pool, port,
+              tls_client_cfg("", "localhost")).connected);
+        // ④ verify_peer=false → 跳过校验，即使无 CA 也成功
+        CHECK(tls_handshake_probe(pool, port,
+              tls_client_cfg("", "localhost", false)).connected);
+        // ⑤ server_name 为空 → 向后兼容：只做链校验，不做主机名校验
+        CHECK(tls_handshake_probe(pool, port,
+              tls_client_cfg(main_cert.first, "")).connected);
+        // ⑥ 主机名大小写不敏感（RFC 6125）
+        CHECK(tls_handshake_probe(pool, port,
+              tls_client_cfg(main_cert.first, "LOCALHOST")).connected);
+        // ⑦ 主机名不匹配 → 必须拒绝
+        CHECK(!tls_handshake_probe(pool, port,
+              tls_client_cfg(main_cert.first, "evil.example")).connected);
+        server.stop();
+    }
+
+    // --- 过期证书：链校验必须在 notAfter 处拒绝 ---
+    {
+        Server server(pool);
+        server.set_tls_config(
+            tls_server_cfg(expired_cert.first, expired_cert.second));
+        const uint16_t port = free_port();
+        CHECK(server.listen("127.0.0.1", port));
+        CHECK(!tls_handshake_probe(pool, port,
+              tls_client_cfg(expired_cert.first, "localhost")).connected);
+        server.stop();
+    }
+
+    // --- 过宽通配符 *.com：F1 要求 base 含点，必须拒绝 ---
+    {
+        Server server(pool);
+        server.set_tls_config(
+            tls_server_cfg(wide_cert.first, wide_cert.second));
+        const uint16_t port = free_port();
+        CHECK(server.listen("127.0.0.1", port));
+        CHECK(!tls_handshake_probe(pool, port,
+              tls_client_cfg(wide_cert.first, "a.com")).connected);
+        server.stop();
+    }
+
+    // --- 无 SAN 的旧证书：回退 CN=localhost → 成功 ---
+    {
+        Server server(pool);
+        server.set_tls_config(
+            tls_server_cfg(cn_cert.first, cn_cert.second));
+        const uint16_t port = free_port();
+        CHECK(server.listen("127.0.0.1", port));
+        CHECK(tls_handshake_probe(pool, port,
+              tls_client_cfg(cn_cert.first, "localhost")).connected);
+        server.stop();
+    }
+
+    pool.stop();
+    for (const auto& f : files)
+        std::remove(f.c_str());
+}
+
+// 服务端证书验证（mTLS）：服务端 verify_peer=true 时必须校验客户端证书。
+static void test_tls_mutual_auth() {
+    std::printf("[test] TLS mutual authentication (server side)\n");
+
+    std::vector<std::string> files;
+    auto gen = [&](const std::string& prefix, const std::string& cn) {
+        testfw::cert_spec spec;
+        spec.prefix = prefix;
+        spec.cn = cn;
+        auto p = testfw::generate_cert(".", spec);
+        CHECK(!p.first.empty());
+        if (!p.first.empty()) {
+            files.push_back(p.first);
+            files.push_back(p.second);
+        }
+        return p;
+    };
+
+    const auto server_cert = gen("masters", "localhost");
+    const auto client_cert = gen("client", "client-host");
+    const auto rogue_cert = gen("rogue", "rogue-host");
+    if (server_cert.first.empty() || client_cert.first.empty() ||
+        rogue_cert.first.empty())
+        return;
+
+    io_context_pool pool(2);
+    pool.start();
+
+    // 服务端要求客户端证书，信任 client_cert 这把自签 CA。
+    {
+        Server server(pool);
+        server.set_tls_config(tls_server_cfg(server_cert.first,
+                                             server_cert.second,
+                                             true, client_cert.first));
+        auto hs_ok = std::make_shared<Events>();
+        auto hs_fail = std::make_shared<Events>();
+        server.set_on_tls_handshake(
+            [hs_ok, hs_fail](const error_code& ec, const session_ptr&) {
+                (ec ? hs_fail : hs_ok)->push(ec ? "fail" : "ok");
+            });
+        const uint16_t port = free_port();
+        CHECK(server.listen("127.0.0.1", port));
+
+        // ① 客户端提供受信任证书 → 成功
+        auto good = tls_client_cfg(server_cert.first, "localhost");
+        good.cert_file = client_cert.first;
+        good.key_file = client_cert.second;
+        CHECK(tls_handshake_probe(pool, port, good).connected);
+        CHECK(hs_ok->any("ok")); // 服务端也应报告握手成功
+
+        // ② 服务端要求证书但客户端不提供 → 失败
+        CHECK(!tls_handshake_probe(pool, port,
+              tls_client_cfg(server_cert.first, "localhost")).connected);
+        CHECK(hs_fail->any("fail")); // 服务端必须主动拒绝
+
+        // ③ 客户端证书不被服务端信任 → 失败
+        auto rogue = tls_client_cfg(server_cert.first, "localhost");
+        rogue.cert_file = rogue_cert.first;
+        rogue.key_file = rogue_cert.second;
+        CHECK(!tls_handshake_probe(pool, port, rogue).connected);
+        CHECK(hs_fail->count("fail") >= 2);
+        server.stop();
+    }
+
+    // 服务端不校验客户端证书 → 任意客户端证书都能握手（verify_peer=false）。
+    {
+        Server server(pool);
+        server.set_tls_config(
+            tls_server_cfg(server_cert.first, server_cert.second));
+        const uint16_t port = free_port();
+        CHECK(server.listen("127.0.0.1", port));
+        auto rogue = tls_client_cfg(server_cert.first, "localhost");
+        rogue.cert_file = rogue_cert.first;
+        rogue.key_file = rogue_cert.second;
+        CHECK(tls_handshake_probe(pool, port, rogue).connected);
+        server.stop();
+    }
+
+    pool.stop();
+    for (const auto& f : files)
+        std::remove(f.c_str());
+}
+
+// 配置错误必须 fail-closed：make_context 返回 nullptr，握手不可能完成。
+static void test_tls_config_errors() {
+    std::printf("[test] TLS configuration error handling\n");
+
+    testfw::cert_spec spec;
+    spec.prefix = "cfgmain";
+    spec.san_dns = "localhost";
+    const auto main_cert = testfw::generate_cert(".", spec);
+    spec.prefix = "cfgother";
+    spec.san_dns.clear();
+    const auto other_cert = testfw::generate_cert(".", spec);
+    CHECK(!main_cert.first.empty());
+    CHECK(!other_cert.first.empty());
+    if (main_cert.first.empty() || other_cert.first.empty())
+        return;
+
+    io_context_pool pool(2);
+    pool.start();
+
+    // 客户端侧配置错误
+    {
+        Server server(pool);
+        server.set_tls_config(
+            tls_server_cfg(main_cert.first, main_cert.second));
+        const uint16_t port = free_port();
+        CHECK(server.listen("127.0.0.1", port));
+
+        // ① ca_file 不存在 → load_verify_file 失败
+        CHECK(!tls_handshake_probe(pool, port,
+              tls_client_cfg("./no-such-ca.pem", "localhost")).connected);
+        // ② cert/key 只设一个 → LOGIC-023 配对校验
+        auto half = tls_client_cfg(main_cert.first, "localhost");
+        half.cert_file = main_cert.first;
+        CHECK(!tls_handshake_probe(pool, port, half).connected);
+        // ③ 证书与私钥不匹配 → use_private_key_file 失败
+        auto mismatch = tls_client_cfg(main_cert.first, "localhost");
+        mismatch.cert_file = main_cert.first;
+        mismatch.key_file = other_cert.second;
+        CHECK(!tls_handshake_probe(pool, port, mismatch).connected);
+        server.stop();
+    }
+
+    // 服务端侧配置错误
+    {
+        Server server(pool);
+        auto s = tls_server_cfg(main_cert.first, ""); // key 缺失
+        server.set_tls_config(s);
+        const uint16_t port = free_port();
+        CHECK(server.listen("127.0.0.1", port));
+        CHECK(!tls_handshake_probe(pool, port,
+              tls_client_cfg(main_cert.first, "localhost")).connected);
+        server.stop();
+    }
+    {
+        Server server(pool);
+        auto s = tls_server_cfg(main_cert.first, other_cert.second); // 不匹配
+        server.set_tls_config(s);
+        const uint16_t port = free_port();
+        CHECK(server.listen("127.0.0.1", port));
+        CHECK(!tls_handshake_probe(pool, port,
+              tls_client_cfg(main_cert.first, "localhost")).connected);
+        server.stop();
+    }
+
+    pool.stop();
+    std::remove(main_cert.first.c_str());
+    std::remove(main_cert.second.c_str());
+    std::remove(other_cert.first.c_str());
+    std::remove(other_cert.second.c_str());
+}
+// TLS 数据面：大流量双向回显、心跳、握手/关闭回调、is_tls 状态。
+static void test_tls_data_and_heartbeat() {
+    std::printf("[test] TLS data transfer / heartbeat / callbacks\n");
+
+    testfw::cert_spec spec;
+    spec.prefix = "data";
+    spec.san_dns = "localhost";
+    const auto cert = testfw::generate_cert(".", spec);
+    CHECK(!cert.first.empty());
+    if (cert.first.empty())
+        return;
+
+    io_context_pool pool(2);
+    pool.start();
+
+    Server server(pool);
+    server.set_tls_config(tls_server_cfg(cert.first, cert.second));
+    // 回调状态全部用 shared_ptr 持有：session/client 的回调可能在
+    // stop() 之后才由 io 线程派发，栈对象引用捕获会导致悬垂。
+    auto handshake = std::make_shared<Events>();
+    auto server_closed = std::make_shared<Events>();
+    auto client_connected = std::make_shared<Events>();
+    auto server_hb = std::make_shared<std::atomic<int>>(0);
+    server.set_on_tls_handshake(
+        [handshake](const error_code& ec, const session_ptr&) {
+            if (!ec) handshake->push("ok");
+        });
+    server.set_on_connect([server_hb](const session_ptr& s) {
+        s->set_on_data([server_hb](const session_ptr& sess,
+                                   const std::uint8_t* d,
+                                   std::size_t n) -> std::int32_t {
+            if (n == 2 &&
+                std::string(reinterpret_cast<const char*>(d), n) == "HB") {
+                ++*server_hb; // 心跳只计数，不回显，避免污染数据校验
+                return static_cast<std::int32_t>(n);
+            }
+            sess->send(d, n);
+            return static_cast<std::int32_t>(n);
+        });
+    });
+    server.set_on_close([server_closed](const error_code&, const session_ptr&) {
+        server_closed->push("close");
+    });
+
+    const uint16_t port = free_port();
+    CHECK(server.listen("127.0.0.1", port));
+
+    Client client(pool, "127.0.0.1", port);
+    client.set_tls_config(tls_client_cfg(cert.first, "localhost"));
+    client.set_on_connected([client_connected] { client_connected->push("ok"); });
+
+    constexpr int kBlocks = 64;
+    constexpr std::size_t kBlockBytes = 4096;
+    constexpr std::size_t kTotal = kBlocks * kBlockBytes;
+    auto echo_mutex = std::make_shared<std::mutex>();
+    auto echoed = std::make_shared<std::string>();
+    client.set_on_data([echoed, echo_mutex](const std::uint8_t* d,
+                                            std::size_t n) -> std::int32_t {
+        std::lock_guard<std::mutex> lock(*echo_mutex);
+        echoed->append(reinterpret_cast<const char*>(d), n);
+        return static_cast<std::int32_t>(n);
+    });
+
+    client.start();
+    CHECK(wait_until([&] { return client_connected->any("ok"); }, 8000));
+    CHECK(handshake->any("ok"));
+    session_ptr sess = client.session();
+    CHECK(sess && sess->is_tls() && sess->is_open());
+
+    // 64 × 4 KiB，每块前 4 字节编码序号，其余为 'x'，便于逐字节校验。
+    for (int i = 0; i < kBlocks; ++i) {
+        std::string payload(kBlockBytes, 'x');
+        payload[0] = static_cast<char>(i & 0xff);
+        payload[1] = static_cast<char>((i >> 8) & 0xff);
+        payload[2] = static_cast<char>((i >> 16) & 0xff);
+        payload[3] = static_cast<char>((i >> 24) & 0xff);
+        client.send(std::move(payload));
+    }
+    CHECK(wait_until([&] {
+        std::lock_guard<std::mutex> lock(*echo_mutex);
+        return echoed->size() >= kTotal;
+    }, 10000));
+
+    {
+        std::lock_guard<std::mutex> lock(*echo_mutex);
+        CHECK(echoed->size() == kTotal); // 精确回显：无丢失、无重复
+        bool all_ok = true;
+        for (int i = 0; i < kBlocks; ++i) {
+            const char* p = echoed->data() + i * kBlockBytes;
+            const std::uint32_t seq =
+                static_cast<unsigned char>(p[0]) |
+                (static_cast<std::uint32_t>(static_cast<unsigned char>(p[1])) << 8) |
+                (static_cast<std::uint32_t>(static_cast<unsigned char>(p[2])) << 16) |
+                (static_cast<std::uint32_t>(static_cast<unsigned char>(p[3])) << 24);
+            if (seq != static_cast<std::uint32_t>(i))
+                all_ok = false;
+            for (std::size_t j = 4; j < kBlockBytes; ++j) {
+                if (p[j] != 'x') { all_ok = false; break; }
+            }
+        }
+        CHECK(all_ok);
+    }
+
+    // 数据面校验完成后关闭该连接。
+    client.stop();
+    CHECK(wait_until([&] { return server_closed->count("close") >= 1; }));
+
+    // 心跳必须在 start() 之前配置：Client::set_heartbeat 只更新配置，
+    // 定时器在 on_connected_success() -> start_hb() 中启动。
+    Client hb_client(pool, "127.0.0.1", port);
+    hb_client.set_tls_config(tls_client_cfg(cert.first, "localhost"));
+    hb_client.set_heartbeat(80, "HB");
+    hb_client.start();
+    CHECK(wait_until([&] { return server_hb->load() >= 2; }, 5000));
+    hb_client.stop();
+    CHECK(wait_until([&] { return server_closed->count("close") >= 2; }));
+
+    server.stop();
+    pool.stop();
+
+    std::remove(cert.first.c_str());
+    std::remove(cert.second.c_str());
+}
 #else
 static void test_tls_echo() {
     std::printf("[test] TLS echo SKIPPED (build without TLS support)\n");
 }
 static void test_tls_hostname_verification() {
     std::printf("[test] TLS hostname verification SKIPPED (no TLS)\n");
+}
+static void test_tls_certificate_verification() {
+    std::printf("[test] TLS certificate verification SKIPPED (no TLS)\n");
+}
+static void test_tls_mutual_auth() {
+    std::printf("[test] TLS mutual auth SKIPPED (no TLS)\n");
+}
+static void test_tls_config_errors() {
+    std::printf("[test] TLS config errors SKIPPED (no TLS)\n");
+}
+static void test_tls_data_and_heartbeat() {
+    std::printf("[test] TLS data/heartbeat SKIPPED (no TLS)\n");
 }
 #endif
 
@@ -939,6 +1403,10 @@ int main() {
     test_session_manager();
     test_tls_echo();
     test_tls_hostname_verification();
+    test_tls_certificate_verification(); // 客户端信任链/主机名矩阵
+    test_tls_mutual_auth();              // 服务端校验客户端证书
+    test_tls_config_errors();            // 配置错误 fail-closed
+    test_tls_data_and_heartbeat();       // 数据面/心跳/回调
     test_stress_rapid_connect_disconnect();    // 修复 P3-3：新增压力测试
     test_stress_concurrent_on_one_session();   // 第二轮评审：并发压力测试
 

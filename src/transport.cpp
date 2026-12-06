@@ -2,6 +2,10 @@
 #include "netfw/detail/transport.hpp"
 #include "netfw/log.hpp"
 
+#ifdef NETFW_HAS_TLS
+#include <openssl/ssl.h> // SSL_shutdown：单向 close_notify，不等待对端
+#endif
+
 namespace netfw {
 namespace detail {
 
@@ -159,9 +163,14 @@ public:
 
     void shutdown_and_close() override {
         error_code ec;
-        try {
-            stream_->shutdown(ec); // 尽力发送 close_notify
-        } catch (...) {
+        // 不能用 stream_->shutdown(ec)：asio 的同步 shutdown 在阻塞 socket
+        // 上会 poll() 等待对端 close_notify，对端不发就永久挂起。关闭路径
+        // 运行在 io 线程，一旦挂起会让 io_context_pool::stop() 的 join
+        // 永久阻塞（TLS 测试中实测复现）。
+        // 原生 SSL_shutdown() 单次调用只尝试发出本地 close_notify，
+        // 不等待对端回应——正符合"尽力而为"的语义。
+        if (stream_) {
+            SSL_shutdown(stream_->native_handle()); // 返回值忽略：1/0/-1 均可接受
         }
         stream_->next_layer().close(ec);
     }
