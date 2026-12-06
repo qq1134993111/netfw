@@ -1,6 +1,7 @@
 // examples/tls_echo_server.cpp - TLS 回显服务端
 //
-// 用法：tls_echo_server <cert.pem> <key.pem> [端口]   （默认 9443）
+// 用法：tls_echo_server <cert.pem> <key.pem> [端口] [ca_file]  （默认 9443）
+//   提供 ca_file 时启用客户端证书校验（mTLS）。
 // 仅在项目检测到 TLS 库（NETFW_HAS_TLS）时构建。
 #include "netfw/io_context_pool.hpp"
 #include "netfw/log.hpp"
@@ -40,7 +41,20 @@ int main(int argc, char** argv) {
     tls.enabled = true;
     tls.cert_file = cert;
     tls.key_file = key;
-    tls.verify_peer = false; // 设为 true + ca_file 可要求客户端证书
+    // 修复 CRYPTO-001：默认开启对端证书校验（与 tls_config 的默认值
+    // verify_peer=true 一致），避免示例被当作"匿名 TLS"模板复制进产品。
+    // 需要双向 TLS（要求客户端证书）时，追加第三个参数 ca_file：
+    //   tls_echo_server <cert.pem> <key.pem> [port] [ca_file]
+    // 提供 ca_file 后服务端会校验客户端证书链。
+    tls.verify_peer = true;
+    if (argc > 4) {
+        tls.ca_file = argv[4];
+        std::cout << "client certificate verification enabled (ca: "
+                  << tls.ca_file << ")" << std::endl;
+    } else {
+        std::cout << "note: no ca_file given; server does not verify client "
+                     "certificates (pass a 4th arg for mTLS)" << std::endl;
+    }
     server.set_tls_config(tls);
 
     server.set_on_accept([&](const netfw::session_ptr& session) {

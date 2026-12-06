@@ -101,6 +101,8 @@ Client::~Client() {
         d->user_stop = true;
         d->started = false;
     }
+    // 修复 LOGIC-007：析构后不再运行。
+    running_.store(false);
     
     // 修复 P2-1：post teardown 之前检查 io_context 是否仍在运行。
     // 如果池已经停止，post() 的任务永远不会执行。
@@ -195,6 +197,9 @@ void Client::start() {
         d->ever_connected = false;
         d->connecting = false;
     }
+    // 修复 LOGIC-007：running_ 此前没有任何写入点，is_running() 恒返回
+    // false。在 start() 置位、stop()/析构中清除。
+    running_.store(true);
     net::io_context& io = d->pool.next();
     d->io = &io;
     NETFW_LOG(LogLevel::Info, "client starting, connecting to "
@@ -211,6 +216,8 @@ void Client::stop() {
         d->started = false;
         d->user_stop = true;
     }
+    // 修复 LOGIC-007：stop() 后不再运行。
+    running_.store(false);
     if (net::io_context* io = d->io.load())
         net::post(*io, [d] { d->do_user_stop(); });
 }
@@ -354,6 +361,15 @@ void Client::Impl::do_connect(
 
     std::vector<net::ip::tcp::endpoint> endpoints(results.begin(),
                                                   results.end());
+
+    // 修复 LOGIC-008：results 在 connect_flow_start 中已检查非空，但
+    // do_connect 是独立入口，空 results 会在这里对空 vector 调用
+    // front()（UB）。防御性再查一次。
+    if (endpoints.empty()) {
+        NETFW_LOG(LogLevel::Warn, "client resolve returned no endpoints");
+        handle_error(net::error::host_not_found);
+        return;
+    }
 
     auto socket = std::make_unique<net::ip::tcp::socket>(*io.load());
     error_code open_ec;
@@ -565,14 +581,35 @@ bool Client::Impl::decide_reconnect() {
     if (stopped)
         return false;
     if (fn) {
+        // 修复 LOGIC-009：策略 fn 报告 {false, wait} 表示"不再重连"
+        // （例如达到最大尝试次数）。此前无条件返回 result.first，导致
+        // 策略 fn 的上限被忽略、客户端无限重连，且传给用户的
+        // will_reconnect 参数与用户意图不符。现在同时尊重策略结果与
+        // 配置的上限（max_a > 0 时 current < max_a 才允许重连）。
+        bool want = false;
+        int wait = 0;
         try {
             auto result = fn(current, max_a, interval);
-            last_wait_ms = result.second;
-            return result.first;
+            want = result.first;
+            wait = result.second;
         } catch (const std::exception& e) {
             NETFW_LOG(LogLevel::Error, "reconnect policy threw: " << e.what());
             return false;
         }
+        if (!want)
+            return false;
+        if (max_a > 0 && current >= max_a)
+            return false; // 配置的上限优先于策略 fn 的"想重连"
+        // 修复 NULL-001：last_wait_ms 的所有写入都必须在 mutex 保护下
+        // 进行（schedule_reconnect 在锁内读它）。此前在锁外写构成数据竞争。
+        // 修复 LOGIC-010：负值夹紧到 0（0 表示用默认 interval）。
+        if (wait < 0)
+            wait = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            last_wait_ms = wait;
+        }
+        return true;
     }
     if (max_a <= 0)
         return true; // unlimited
@@ -585,8 +622,10 @@ void Client::Impl::schedule_reconnect() {
         std::lock_guard<std::mutex> lock(mutex);
         wait = last_wait_ms > 0 ? last_wait_ms : reconnect_interval_ms;
     }
+    // 修复 LOGIC-010：负 interval（用户配置错误）夹紧到 0，避免把负值
+    // 传给 steady_timer::expires_after（语义未定义）。
     if (wait < 0)
-        wait = reconnect_interval_ms;
+        wait = 0;
     NETFW_LOG(LogLevel::Info, "client will reconnect in " << wait << " ms");
     reconnect_timer = std::make_unique<net::steady_timer>(*io.load());
     reconnect_timer->expires_after(std::chrono::milliseconds(wait));

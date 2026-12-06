@@ -28,6 +28,22 @@ void invoke_read_until(Stream& stream, streambuf& buf, const matcher_fn& matcher
         [handler](const error_code& ec, std::size_t n) { handler(ec, n); });
 }
 
+// 修复 LOGIC-024 / LOGIC-026：异步读启动失败（如 bad_alloc）时，不能
+// 在调用栈上同步执行 completion handler——那会破坏"handler 总是从
+// io_context 运行循环派发"的异步契约（会话级 handler 会在此栈上直接
+// 调用 close_internal，触发重入 close 与从调用方栈上运行用户回调）。
+// 正确做法：把失败 post 回 io_context，让 handler 在正常的派发路径上
+// 运行。stream 参数用于取 executor。
+template <typename Stream>
+void post_read_failure(Stream& stream, Transport::read_handler handler,
+                       const char* what) {
+    NETFW_LOG(LogLevel::Error, what);
+    const error_code ec(static_cast<int>(net::error::basic_errors::no_memory),
+                        net::system_category());
+    net::post(stream.get_executor(),
+              [handler, ec]() { handler(ec, 0); });
+}
+
 } // namespace
 
 class PlainTransport final : public Transport {
@@ -46,9 +62,17 @@ public:
                 buf.prepare(kMaxReadChunk),
                 [handler](const error_code& ec, std::size_t n) { handler(ec, n); });
         } catch (const std::bad_alloc&) {
-            handler(net::error_code(
-                       static_cast<int>(net::error::basic_errors::no_memory),
-                       net::system_category()), 0);
+            // 修复 LOGIC-024：失败时 post 回 io_context，不在本调用栈上
+            // 同步执行 handler（保持异步契约）。
+            post_read_failure(socket_, std::move(handler),
+                              "plain transport read start failed (no_memory)");
+        } catch (const std::exception& e) {
+            const std::string msg =
+                "plain transport read start failed: " + std::string(e.what());
+            post_read_failure(socket_, std::move(handler), msg.c_str());
+        } catch (...) {
+            post_read_failure(socket_, std::move(handler),
+                              "plain transport read start failed (unknown)");
         }
     }
 
@@ -99,9 +123,18 @@ public:
                 buf.prepare(kMaxReadChunk),
                 [handler](const error_code& ec, std::size_t n) { handler(ec, n); });
         } catch (const std::bad_alloc&) {
-            handler(net::error_code(
-                       static_cast<int>(net::error::basic_errors::no_memory),
-                       net::system_category()), 0);
+            // 修复 LOGIC-026：失败时 post 回 io_context，不在本调用栈上
+            // 同步执行 handler（保持异步契约）。TLS 路径同样不能把
+            // no_memory 伪装成 n==0 让会话层误判为对端 EOF。
+            post_read_failure(*stream_, std::move(handler),
+                              "tls transport read start failed (no_memory)");
+        } catch (const std::exception& e) {
+            const std::string msg =
+                "tls transport read start failed: " + std::string(e.what());
+            post_read_failure(*stream_, std::move(handler), msg.c_str());
+        } catch (...) {
+            post_read_failure(*stream_, std::move(handler),
+                              "tls transport read start failed (unknown)");
         }
     }
 

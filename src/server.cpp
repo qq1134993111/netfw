@@ -153,7 +153,16 @@ void Server::Impl::do_listen(const std::string& host, std::uint16_t port,
     }
 
     error_code ec;
-    net::ip::tcp::resolver resolver(*accept_io.load());
+    // 修复 NULL-002：accept_io 在 listen() 中被设置，但 do_listen 也可能
+    // 在 post 之后、accept_io 赋值之前被调用（理论上），或池已停止时
+    // accept_io 为空。解引用前必须检查。
+    net::io_context* accept_io_ptr = accept_io.load();
+    if (!accept_io_ptr) {
+        NETFW_LOG(LogLevel::Error, "server do_listen: accept_io is null");
+        result.set_value(false);
+        return;
+    }
+    net::ip::tcp::resolver resolver(*accept_io_ptr);
     auto results = resolver.resolve(host, std::to_string(port), ec);
     if (ec || results.empty()) {
         NETFW_LOG(LogLevel::Error, "server resolve/bind-prep failed for "
@@ -171,7 +180,7 @@ void Server::Impl::do_listen(const std::string& host, std::uint16_t port,
         backoff_timer.reset();
     }
 
-    acceptor = std::make_unique<net::ip::tcp::acceptor>(*accept_io.load());
+    acceptor = std::make_unique<net::ip::tcp::acceptor>(*accept_io_ptr);
     acceptor->open(results.begin()->endpoint().protocol(), ec);
     if (!ec)
         acceptor->set_option(net::socket_base::reuse_address(true), ec);

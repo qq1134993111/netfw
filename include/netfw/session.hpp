@@ -111,6 +111,10 @@ public:
     int  recv_timeout() const;
 
     // 心跳：每 `millis` 毫秒发送一次 `content`。0 表示禁用。
+    // set_heartbeat 可在任意线程调用（写入被 post 到会话 io 线程，
+    // 与读取串行）。heartbeat_content() 约定只从会话 io 线程调用
+    // （例如 on_data / on_closed 回调内），否则无锁读取与 post 写入
+    // 构成数据竞争。
     void set_heartbeat(int millis, std::string content);
     int  heartbeat_interval() const;
     std::string heartbeat_content() const;

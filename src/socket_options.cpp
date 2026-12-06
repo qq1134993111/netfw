@@ -14,22 +14,37 @@
 #  include <netinet/tcp.h>
 #endif
 
+#ifdef NETFW_HAS_TLS
+#  include <openssl/ssl.h>
+#  include <openssl/x509.h>
+#  include <openssl/x509v3.h>
+#endif
+
 namespace netfw {
 
 namespace {
 
-void set_or_warn(net::ip::tcp::socket& socket, const net::socket_base::receive_buffer_size& so) {
+// 修复 LOGIC-020/021：set_or_warn 此前只记日志不返回结果，apply() 的
+// 文档契约（"某个选项应用失败时返回 false"）对 SO_RCVBUF/SO_SNDBUF 不成立。
+// 现在失败时返回 false，由调用方合并进 ok。
+bool set_or_warn(net::ip::tcp::socket& socket, const net::socket_base::receive_buffer_size& so) {
     net::error_code ec;
     socket.set_option(so, ec);
-    if (ec)
+    if (ec) {
         NETFW_LOG(LogLevel::Warn, "set SO_RCVBUF failed: " << ec.message());
+        return false;
+    }
+    return true;
 }
 
-void set_or_warn(net::ip::tcp::socket& socket, const net::socket_base::send_buffer_size& so) {
+bool set_or_warn(net::ip::tcp::socket& socket, const net::socket_base::send_buffer_size& so) {
     net::error_code ec;
     socket.set_option(so, ec);
-    if (ec)
+    if (ec) {
         NETFW_LOG(LogLevel::Warn, "set SO_SNDBUF failed: " << ec.message());
+        return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -38,10 +53,12 @@ bool socket_options::apply(net::ip::tcp::socket& socket, const socket_options& o
     using net::socket_base;
     bool ok = true;
 
-    if (opts.recv_buffer_size > 0)
-        set_or_warn(socket, socket_base::receive_buffer_size(opts.recv_buffer_size));
-    if (opts.send_buffer_size > 0)
-        set_or_warn(socket, socket_base::send_buffer_size(opts.send_buffer_size));
+    if (opts.recv_buffer_size > 0 &&
+        !set_or_warn(socket, socket_base::receive_buffer_size(opts.recv_buffer_size)))
+        ok = false;
+    if (opts.send_buffer_size > 0 &&
+        !set_or_warn(socket, socket_base::send_buffer_size(opts.send_buffer_size)))
+        ok = false;
 
     if (opts.tcp_nodelay) {
         net::error_code ec;
@@ -103,6 +120,85 @@ bool socket_options::apply(net::ip::tcp::socket& socket, const socket_options& o
 }
 
 #ifdef NETFW_HAS_TLS
+namespace {
+
+// 跨平台 ASCII 大小写无关比较（主机名按 RFC 6125 大小写不敏感）。
+int hostname_icmp(const char* a, const char* b) {
+#ifdef _WIN32
+    return _stricmp(a, b);
+#else
+    return strcasecmp(a, b);
+#endif
+}
+
+// 检查证书是否匹配期望主机名（SAN dNSName 优先，回退 CN）。
+// 通配符证书：仅支持 "*." 前缀匹配单级标签（如 *.example.com 匹配
+// a.example.com，不匹配 a.b.example.com）。
+bool check_cert_hostname(X509* cert, const std::string& expected) {
+    if (expected.empty() || !cert)
+        return false;
+
+    bool matched = false;
+
+    // 1) SAN dNSName（RFC 6125 首选）。
+    GENERAL_NAMES* names = static_cast<GENERAL_NAMES*>(
+        X509_get_ext_d2i(cert, NID_subject_alt_name, nullptr, nullptr));
+    if (names) {
+        for (int i = 0; i < sk_GENERAL_NAME_num(names) && !matched; ++i) {
+            GENERAL_NAME* gen = sk_GENERAL_NAME_value(names, i);
+            if (gen->type != GEN_DNS || !gen->d.dNSName)
+                continue;
+            const unsigned char* ascii =
+                ASN1_STRING_get0_data(gen->d.dNSName);
+            int len = ASN1_STRING_length(gen->d.dNSName);
+            if (!ascii || len <= 0)
+                continue;
+            std::string dns(reinterpret_cast<const char*>(ascii),
+                            static_cast<std::size_t>(len));
+            if (dns.size() == expected.size() &&
+                hostname_icmp(dns.c_str(), expected.c_str()) == 0) {
+                matched = true;
+                break;
+            }
+            // 通配符：*.example.com 匹配单级子域。
+            if (dns.size() > expected.size() && dns[0] == '*' &&
+                dns[1] == '.' &&
+                dns.size() == expected.size() + 1 &&
+                dns.compare(1, dns.size() - 1, expected.substr(1)) == 0 &&
+                expected.find('.') != std::string::npos &&
+                expected.find('.', expected.find('.') + 1) == std::string::npos) {
+                matched = true;
+                break;
+            }
+        }
+        GENERAL_NAMES_free(names);
+    }
+
+    // 2) 回退到 CN（无 SAN 的旧证书）。
+    if (!matched) {
+        X509_NAME* subj = X509_get_subject_name(cert);
+        if (subj) {
+            char cn[256];
+            int n = X509_NAME_get_text_by_NID(subj, NID_commonName, cn,
+                                              static_cast<int>(sizeof(cn)));
+            if (n > 0) {
+                cn[n] = '\0';
+                if (std::string(cn).size() == expected.size() &&
+                    hostname_icmp(cn, expected.c_str()) == 0)
+                    matched = true;
+            }
+        }
+    }
+
+    if (!matched) {
+        NETFW_LOG(LogLevel::Error, "TLS hostname verification failed: peer "
+            "certificate does not match expected hostname '" << expected << "'");
+    }
+    return matched;
+}
+
+} // namespace
+
 std::unique_ptr<net::ssl::context> tls_config::make_context(
     net::ssl::context::method side) const {
     auto ctx = std::make_unique<net::ssl::context>(side);
@@ -125,6 +221,15 @@ std::unique_ptr<net::ssl::context> tls_config::make_context(
             }
         }
         if (!cert_file.empty() || !key_file.empty()) {
+            // 修复 LOGIC-023：cert/key 必须成对设置。此前只设一个时，
+            // 另一路径为空串，报错指向空文件名，难以定位配置错误。
+            if (cert_file.empty() || key_file.empty()) {
+                NETFW_LOG(LogLevel::Error,
+                    "tls_config: cert_file and key_file must be set "
+                    "together (cert_file=" << cert_file << ", key_file="
+                    << key_file << ")");
+                return nullptr;
+            }
             ctx->use_certificate_chain_file(cert_file, ec);
             if (ec) {
                 NETFW_LOG(LogLevel::Error, "use_certificate_chain_file(" << cert_file
@@ -137,6 +242,35 @@ std::unique_ptr<net::ssl::context> tls_config::make_context(
                     << ") failed: " << ec.message());
                 return nullptr;
             }
+        }
+
+        // 修复 CRYPTO-003：主机名校验。verify_peer=true 且配置了
+        // server_name 时，注册回调在链校验之外额外绑定证书身份。
+        // 注意：server_name 为空时不强制主机名校验（保持向后兼容），
+        // 但会记录一次警告，提示部署者显式配置。
+        if (verify_peer && !server_name.empty()) {
+            const std::string expected = server_name;
+            ctx->set_verify_callback(
+                [expected](bool preverified, net::ssl::verify_context& vctx) {
+                    if (!preverified)
+                        return false;
+                    X509_STORE_CTX* store = vctx.native_handle();
+                    X509* cert = X509_STORE_CTX_get0_cert(store);
+                    if (!cert)
+                        return false;
+                    return check_cert_hostname(cert, expected);
+                },
+                ec);
+            if (ec) {
+                NETFW_LOG(LogLevel::Error,
+                    "ssl set_verify_callback failed: " << ec.message());
+                return nullptr;
+            }
+        } else if (verify_peer) {
+            NETFW_LOG(LogLevel::Warn,
+                "tls_config::server_name is empty while verify_peer=true: "
+                "peer certificate identity will NOT be hostname-checked. "
+                "Set server_name to bind the certificate to a host.");
         }
     } catch (const std::exception& e) {
         NETFW_LOG(LogLevel::Error, "tls context setup exception: " << e.what());

@@ -44,8 +44,11 @@
 
     inline log_builder& log_stream() {
         thread_local log_builder builder;
+        // 修复 LOGIC-013：此前还调用 oss.clear()，它会清除 bad/eof/fail 位。
+        // 若某次流格式化（如自定义 operator<< 抛异常或写失败）把流置为
+        // fail 状态，后续所有 NETFW_LOG 会因 bad() 而静默丢弃且不再报错。
+        // str("") 重置内容并清除 failbit 已足够。
         builder.oss.str("");
-        builder.oss.clear();
         return builder;
     }
 

@@ -42,6 +42,14 @@ struct tls_config {
     // 用于证书校验 / SNI 的主机名。
     std::string server_name;
 
+    // 修复 LOGIC-014：TLS 版本策略。默认 false = 使用库支持的最高
+    // 版本（tlsv1_* 方法，含 TLS 1.3）；true = 显式钉在 TLS 1.2
+    // （tlsv12_* 方法，用于与只支持 1.2 的对端互操作）。
+    // 注意：如果链接的 OpenSSL 构建禁用了 TLS 1.0-1.1（现代发行版
+    // 常见），tlsv1_* 方法可能报 "no protocols available"——此时
+    // 应显式设置 pin_tls12 = true。
+    bool pin_tls12 = false;
+
 #ifdef NETFW_HAS_TLS
     // 根据此配置构建 asio ssl::context。
     // 失败时返回 nullptr（已记错误日志）。

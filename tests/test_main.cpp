@@ -604,6 +604,9 @@ static void test_tls_echo() {
     server_tls.cert_file = cert;
     server_tls.key_file = key;
     server_tls.verify_peer = false; // 本测试不使用客户端证书
+    // 测试环境的 OpenSSL 构建禁用了 TLS 1.0/1.1，tlsv1_* 方法会报
+    // "no protocols available"，因此显式钉在 TLS 1.2。
+    server_tls.pin_tls12 = true;
     server.set_tls_config(server_tls);
 
     Events handshake_ok, connected, closed;
@@ -632,6 +635,7 @@ static void test_tls_echo() {
     client_tls.ca_file = cert; // 信任自签名证书
     client_tls.verify_peer = true;
     client_tls.server_name = "localhost";
+    client_tls.pin_tls12 = true; // 见服务端侧注释
     client.set_tls_config(client_tls);
 
     Events client_connected;

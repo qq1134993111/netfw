@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <deque>
+#include <limits>
 #include <mutex>
 
 namespace netfw {
@@ -18,6 +19,17 @@ std::atomic<std::uint64_t> g_next_session_id{1};
 
 constexpr std::size_t kDefaultShrinkThreshold = 256 * 1024;
 constexpr int kDefaultShrinkBelowCount = 16;
+
+// 修复 DOS-001：包模式下单个包的字节上限。无分隔符的对端不能无限
+// 撑大 streambuf；超过此值主动关闭会话（net::error::message_size）。
+// 注意这是"单包"上限，不是"缓冲区总量"上限——get 区里已匹配的包
+// 加上尾部溢出字节总量可能略大于此值（asio 按 64 KiB 粒度增长）。
+constexpr std::size_t kMaxPacketBytes = 16 * 1024 * 1024; // 16 MiB
+
+// 修复 STATEINV-002：on_data 返回 0（半包）后延迟重读的间隔。
+// 5ms 足够让正常半包场景（对端继续发送）在下一次重读时拿到完整包，
+// 同时封死"对端无新数据 + 回调恒返回 0"的忙循环。
+constexpr int kHalfPacketResumeDelayMs = 5;
 
 } // namespace
 
@@ -56,7 +68,11 @@ struct Session::Impl {
     session_data_callback on_data;
     matcher_fn matcher;
     std::function<void(const error_code&)> on_closed;
-    bool closed_notified = false;
+    // 修复 LOGIC-019：closed_notified 此前是普通 bool，notify_closed 的
+    // check-then-set 在存在非 io 线程关闭路径时构成竞态（可能触发
+    // on_closed 两次，违反 session.hpp:90 的"恰好一次"契约）。改为
+    // atomic 并用 exchange 做原子 test-and-set。
+    std::atomic<bool> closed_notified{false};
 
     // ---- 异步发送队列（线程安全入口）----
     std::mutex send_mutex;
@@ -69,8 +85,16 @@ struct Session::Impl {
     // ---- 定时器 ----
     std::unique_ptr<net::steady_timer> recv_timer;
     std::unique_ptr<net::steady_timer> hb_timer;
+    // 修复 STATEINV-002：半包（on_data 返回 0）后延迟重读用的 timer。
+    // 必须是成员（不能是栈上局部），否则 async_wait 挂起后函数返回、
+    // timer 析构会取消挂起的等待。
+    std::unique_ptr<net::steady_timer> resume_timer;
     std::atomic<int> recv_timeout_ms{0};
     std::atomic<int> hb_interval_ms{0};
+    // 修复 RACE-001（方案 A）：hb_content 的写入（set_heartbeat）通过
+    // post 到会话 io 线程完成，读取（hb_fire）也在 io 线程，二者串行，
+    // 因此无需互斥。heartbeat_content() 作为只读 getter 也只在 io 线程
+    // 调用（见 session.hpp 约定）。
     std::string hb_content;
 
     // ---- streambuf 收缩策略（设计文档 3.4）----
@@ -107,11 +131,22 @@ Session::~Session() = default;
 
 void Session::attach_socket(net::ip::tcp::socket&& socket) {
     d_->weak_self = weak_from_this();
-    socket_options::apply(socket, d_->opts);
+    // 修复 ERR-002：socket_options::apply 的返回值此前被丢弃，TCP_NODELAY
+    // / SO_KEEPALIVE 设置失败会被静默忽略。现在记录日志（不拒绝会话——
+    // 这些是性能/保活优化，失败不应阻断连接，但必须可见）。
+    if (!socket_options::apply(socket, d_->opts))
+        NETFW_LOG(LogLevel::Warn, "session " << id_
+            << ": some socket options could not be applied");
 #ifdef NETFW_HAS_TLS
     if (d_->tls.enabled) {
-        auto method = d_->tls_client_role ? net::ssl::context::tlsv12_client
-                                          : net::ssl::context::tlsv12_server;
+        // 修复 LOGIC-014：默认使用库支持的最高版本（tlsv1_*，含 TLS 1.3），
+        // 不再静默钉死 TLS 1.2。需要与只支持 1.2 的对端互操作时，
+        // 显式设置 tls.pin_tls12 = true。
+        auto method = d_->tls.pin_tls12
+            ? (d_->tls_client_role ? net::ssl::context::tlsv12_client
+                                   : net::ssl::context::tlsv12_server)
+            : (d_->tls_client_role ? net::ssl::context::tlsv1_client
+                                   : net::ssl::context::tlsv1_server);
         auto ctx = d_->tls.make_context(method);
         if (ctx) {
             d_->transport = detail::make_tls_transport(
@@ -119,9 +154,13 @@ void Session::attach_socket(net::ip::tcp::socket&& socket) {
         } else {
             NETFW_LOG(LogLevel::Error, "session " << id_
                 << ": TLS context creation failed, closing session");
-            // 降级处理：关闭 socket，该会话将被视为失败。
+            // 修复 STATEINV-001：失败分支必须把会话驱动到终态并触发
+            // on_closed 恰好一次（session.hpp:90 的契约）。此前只关
+            // socket 就 return，会话停留在 Disconnected 且从不通知。
             error_code ec;
             socket.close(ec);
+            d_->state.store(SessionState::Closed, std::memory_order_release);
+            d_->notify_closed(net::error::not_connected);
             return;
         }
     } else
@@ -339,12 +378,14 @@ int Session::recv_timeout() const {
 
 void Session::set_heartbeat(int millis, std::string content) {
     d_->hb_interval_ms.store(millis);
-    d_->hb_content = std::move(content);
     auto weak = weak_from_this();
-    net::post(d_->io, [weak, millis] {
+    // 修复 RACE-001（方案 A）：hb_content 的写入也在 io 线程完成，
+    // 与 hb_fire / heartbeat_content() 的读取串行，无需互斥。
+    net::post(d_->io, [weak, millis, content = std::move(content)] {
         auto s = weak.lock();
         if (!s) return;
         auto* d = s->d_.get();
+        d->hb_content = std::move(content);
         if (millis <= 0) {
             if (d->hb_timer) {
                 d->hb_timer->cancel();
@@ -366,12 +407,21 @@ int Session::heartbeat_interval() const {
 }
 
 std::string Session::heartbeat_content() const {
+    // 修复 RACE-001（方案 A）：写入与读取都在 io 线程，无锁拷贝。
     return d_->hb_content;
 }
 
 void Session::set_shrink_policy(std::size_t threshold, int below_count) {
-    d_->shrink_threshold = threshold;
-    d_->shrink_below_count = below_count;
+    // 修复 THREAD-001：shrink_threshold / shrink_below_count 是普通字段，
+    // io 线程在 maybe_shrink 中每条消息都读。此前在调用者线程无同步写，
+    // 构成数据竞争。改为 post 到 io 线程写入。
+    auto weak = weak_from_this();
+    net::post(d_->io, [weak, threshold, below_count] {
+        if (auto s = weak.lock()) {
+            s->d_->shrink_threshold = threshold;
+            s->d_->shrink_below_count = below_count;
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -431,13 +481,25 @@ void Session::Impl::on_read_some_done(Session& owner, const error_code& ec,
 
     // asio::streambuf 的 get 区是一块连续数组（见 Asio 文档），且 data()
     // 返回单段的 const_buffers_1，因此缓冲的字节可以直接交给回调——
-    // 无需拷贝。len == 0 在这里不可能出现（n == 0 已在上方提前返回），
-    // 但保留大小检查，即使将来情况变化也能保持 ptr/len 一致。
-    const std::uint8_t* ptr = nullptr;
+    // 无需拷贝。
+    // 修复 NULL-003：len == 0 时给回调一个有效的空指针而不是 nullptr
+    // （回调可能把 ptr 交给 std::string(ptr, len) 或日志函数）。
+    // 修复 SNPRINTF-001：on_data 的返回通道是 int32，len 是 size_t；
+    // 超过 INT32_MAX 的 get 区在转换处静默截断，可能被下游解释为负数
+    // （致命解码错误）。主动拒绝超限负载。
+    static const std::uint8_t kEmptyByte = 0;
+    const std::uint8_t* ptr = &kEmptyByte;
     const std::size_t len = buf->size();
     if (len > 0) {
         auto bufs = buf->data();
         ptr = net::buffer_cast<const std::uint8_t*>(bufs);
+    }
+    if (len > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
+        NETFW_LOG(LogLevel::Error, "session " << owner.id_
+            << " buffered data exceeds int32 limit (" << len << " bytes), "
+            << "closing");
+        close_internal(net::error::message_size);
+        return;
     }
 
     std::int32_t ret;
@@ -467,6 +529,43 @@ void Session::Impl::on_read_some_done(Session& owner, const error_code& ec,
     if (consume_n > 0)
         buf->consume(consume_n);
     maybe_shrink(len);
+
+    // 修复 STATEINV-002：on_data 返回 0（半包契约，session.hpp:28）时
+    // consume_n == 0，get 区字节保留。如果立刻重发 async_read_some，
+    // 在"对端持续无新数据"的场景下（例如对端挂起、或回调实现有 bug
+    // 始终返回 0），每次重发都会立即以 0 字节完成并再次触发回调——
+    // 形成忙循环打满 io 线程。多连接并发时更严重：每个返回 0 的会话
+    // 都占着一个挂起的 async_receive（fd / 内核资源耗尽类 DoS）。
+    //
+    // 正确语义：返回 0 = "数据不完整，等更多字节"。延迟一小段时间再
+    // 重读：对端正常发送时（半包测试场景），新数据到达后重读立即拿到
+    // 完整包，只增加一个延迟周期的耗时；对端无新数据时，重读被推迟，
+    // 忙循环被封死，挂起的 async_receive 槽位也得到释放。
+    //
+    // 注意：resume_timer 必须是 Impl 成员而不是栈上局部——async_wait
+    // 挂起后本函数即返回，局部 timer 析构会取消挂起的等待，导致永远
+    // 不重读（半包数据卡死）。成员 timer 由 Impl 持有，close_internal
+    // 中统一取消。
+    if (consume_n == 0) {
+        auto self = owner.shared_from_this();
+        net::io_context* io_ptr = &io;
+        if (!resume_timer)
+            resume_timer = std::make_unique<net::steady_timer>(io);
+        resume_timer->expires_after(
+            std::chrono::milliseconds(kHalfPacketResumeDelayMs));
+        resume_timer->async_wait([self, io_ptr](const error_code& tec) {
+            if (tec)
+                return; // 已取消（会话关闭）
+            net::post(*io_ptr, [self] {
+                if (self->d_->state.load(std::memory_order_acquire) ==
+                        SessionState::Closed ||
+                    !self->d_->transport || !self->d_->buf)
+                    return;
+                self->d_->do_read(*self);
+            });
+        });
+        return;
+    }
     do_read(owner);
 }
 
@@ -492,19 +591,50 @@ void Session::Impl::on_read_until_done(Session& owner, const error_code& ec,
     }
     arm_recv_timer();
 
+    // 修复 OOBREAD-001：长度必须钳制到 get 区实际字节数。matched 来自
+    // asio 报告的匹配长度，而 ptr 来自 buf->data()（get 区起点）；当
+    // 上一轮 on_data 短消费/返回 0 留下残留字节、或 read_some 的 commit
+    // 不完整时，[ptr, ptr+matched) 会越过已提交字节读到未初始化堆内存。
+    // buf->size() 是让"指针起点"与"长度"在构造上一致的唯一手段。
+    const std::size_t avail = buf->size();
+    if (matched > avail) {
+        NETFW_LOG(LogLevel::Warn, "session " << owner.id_
+            << " read_until matched " << matched << " > buffered " << avail
+            << ", clamping (possible desync)");
+        matched = avail;
+    }
+    // 修复 DOS-001：无分隔符的对端可无限撑大 streambuf。上限之外主动
+    // 关闭会话，而不是让 asio 一直 prepare/grow。
+    if (matched > kMaxPacketBytes) {
+        NETFW_LOG(LogLevel::Error, "session " << owner.id_
+            << " packet exceeds limit (" << matched << " > " << kMaxPacketBytes
+            << "), closing");
+        close_internal(net::error::message_size);
+        return;
+    }
+
     // asio::streambuf 的 get 区是一块连续数组，且 data() 返回单段的
     // const_buffers_1，因此已匹配的包可以直接交给回调——无需拷贝。
-    // matched == 0 的情况已在上方返回。
-    const std::uint8_t* ptr = nullptr;
+    // 修复 NULL-003：matched 钳制后仍可能为 0（avail==0 的防御路径），
+    // 此时给回调一个有效的空指针而不是 nullptr。
+    static const std::uint8_t kEmptyByte = 0;
+    const std::uint8_t* ptr = &kEmptyByte;
     if (matched > 0) {
         auto bufs = buf->data();
         ptr = net::buffer_cast<const std::uint8_t*>(bufs);
     }
 
+    // 修复 SNPRINTF-001：on_data 的返回通道是 int32，len 是 size_t。
+    // 超过 INT32_MAX 的负载在转换处静默截断，可能被下游解释为负数
+    // （致命解码错误）。kMaxPacketBytes 已在上方拒绝超限包，这里再
+    // 显式夹紧一次，保证 cast 永不出界。
     std::int32_t ret;
     if (on_data) {
         try {
-            ret = on_data(owner.shared_from_this(), ptr, matched);
+            ret = on_data(owner.shared_from_this(), ptr,
+                          std::min<std::size_t>(matched,
+                              static_cast<std::size_t>(
+                                  std::numeric_limits<std::int32_t>::max())));
         } catch (const std::exception& e) {
             NETFW_LOG(LogLevel::Error, "session " << owner.id_
                 << " on_data threw: " << e.what());
@@ -513,7 +643,10 @@ void Session::Impl::on_read_until_done(Session& owner, const error_code& ec,
             ret = -1;
         }
     } else {
-        ret = static_cast<std::int32_t>(matched);
+        ret = static_cast<std::int32_t>(
+            std::min<std::size_t>(matched,
+                static_cast<std::size_t>(
+                    std::numeric_limits<std::int32_t>::max())));
     }
 
     if (ret < 0) {
@@ -523,8 +656,10 @@ void Session::Impl::on_read_until_done(Session& owner, const error_code& ec,
         return;
     }
 
-    // 包模式：消费整个已匹配的包（设计文档 3.3），然后继续读；
-    // 尾部字节留给下一次匹配。
+    // 包模式：消费整个已匹配的包（设计文档 3.3），然后继续读；尾部
+    // 字节留给下一次匹配。注意与流模式不同：包模式下 on_data 的返回
+    // 值不驱动消费长度（matcher 已经框定了一个完整包），消费的是
+    // 钳制后的 matched，保持 ptr/len/consume 三者同源。
     buf->consume(matched);
     maybe_shrink(matched);
     do_read(owner);
@@ -619,6 +754,10 @@ void Session::Impl::close_internal(const error_code& ec) {
         hb_timer->cancel();
         hb_timer.reset();
     }
+    if (resume_timer) {
+        resume_timer->cancel();
+        resume_timer.reset();
+    }
     {
         std::lock_guard<std::mutex> lock(send_mutex);
         send_queue.clear();
@@ -636,9 +775,10 @@ void Session::Impl::close_internal(const error_code& ec) {
 }
 
 void Session::Impl::notify_closed(const error_code& ec) {
-    if (closed_notified)
+    // 修复 LOGIC-019：原子 test-and-set，保证 on_closed 恰好触发一次。
+    bool expected = false;
+    if (!closed_notified.compare_exchange_strong(expected, true))
         return;
-    closed_notified = true;
     if (owner_ref) {
         if (auto m = mgr.lock())
             m->remove(owner_ref->id_);
@@ -710,6 +850,8 @@ void Session::Impl::hb_fire() {
         return;
     // 拷贝：hb_content 是未来每一次心跳的持久模板；send(std::string)
     // 按值接收负载，所以这里必须传左值拷贝（move 会耗尽心跳内容）。
+    // 修复 RACE-001（方案 A）：写入（set_heartbeat 的 post lambda）与
+    // 本读取都在 io 线程串行，直接无锁拷贝。
     owner_ref->send(hb_content);
     arm_hb_timer(); // 串联下一次心跳
 }

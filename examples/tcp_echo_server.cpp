@@ -12,8 +12,19 @@
 #include <thread>
 
 int main(int argc, char** argv) {
-    const std::uint16_t port =
-        argc > 1 ? static_cast<std::uint16_t>(std::atoi(argv[1])) : 9000;
+    // 修复 ERR-001：用 strtol 严格解析端口，拒绝非法输入与超范围值，
+    // 避免 atoi 的静默截断（"abc"->0、"65536"->0、"9000x"->9000）。
+    std::uint16_t port = 9000;
+    if (argc > 1) {
+        char* end = nullptr;
+        const long v = std::strtol(argv[1], &end, 10);
+        if (end == argv[1] || *end != '\0' || v < 1 || v > 65535) {
+            std::cerr << "invalid port: '" << argv[1]
+                      << "' (expected 1-65535)" << std::endl;
+            return 1;
+        }
+        port = static_cast<std::uint16_t>(v);
+    }
 
     // 把框架日志输出到控制台。
     netfw::set_logger([](netfw::LogLevel level, const std::string& msg) {
