@@ -275,14 +275,14 @@ void Server::Impl::setup_session(net::ip::tcp::socket&& socket,
     tls_config tls;
     std::function<void(const session_ptr&)> cb_accept;
     std::function<void(const session_ptr&)> cb_connect;
-    std::function<void(const error_code&, const session_ptr&)> cb_hs;
     {
         std::lock_guard<std::mutex> lock(mutex);
         opts = sock_opts;
         tls = tls_cfg;
         cb_accept = on_accept;
         cb_connect = on_connect;
-        cb_hs = on_tls_handshake;
+        // 修复 F5：此处的 cb_hs 赋值后从未使用（on_tls_handshake 在
+        // finish_handshake 中单独取用），已删除，省去一次加锁与拷贝。
     }
 
     auto sess = std::make_shared<Session>(target_io, mgr, opts, tls);

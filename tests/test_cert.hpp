@@ -17,9 +17,10 @@
 namespace testfw {
 
 // 创建 <dir>/test_cert.pem 和 <dir>/test_key.pem（自签名，
-// CN=localhost，CA:TRUE）。返回 {证书路径, 私钥路径}；失败时返回空。
+// CN=localhost，CA:TRUE）。san_dns 非空时额外写入 SAN dNSName。
+// 返回 {证书路径, 私钥路径}；失败时返回空。
 inline std::pair<std::string, std::string> generate_selfsigned_cert(
-    const std::string& dir) {
+    const std::string& dir, const std::string& san_dns = {}) {
     EVP_PKEY* pkey = nullptr;
     EVP_PKEY_CTX* pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr);
     if (!pctx || EVP_PKEY_keygen_init(pctx) <= 0 ||
@@ -54,6 +55,18 @@ inline std::pair<std::string, std::string> generate_selfsigned_cert(
     if (ext) {
         X509_add_ext(x509, ext, -1);
         X509_EXTENSION_free(ext);
+    }
+
+    // 可选 SAN dNSName（用于主机名校验测试）。用 X509V3_EXT_conf_nid
+    // 构造，与 OpenSSL 命令行 -addext "subjectAltName=DNS:..." 等价。
+    if (!san_dns.empty()) {
+        const std::string san_value = "DNS:" + san_dns;
+        X509_EXTENSION* san_ext = X509V3_EXT_conf_nid(
+            nullptr, &ext_ctx, NID_subject_alt_name, san_value.c_str());
+        if (san_ext) {
+            X509_add_ext(x509, san_ext, -1);
+            X509_EXTENSION_free(san_ext);
+        }
     }
 
     if (X509_sign(x509, pkey, EVP_get_digestbyname("sha256")) <= 0 &&

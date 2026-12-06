@@ -139,6 +139,7 @@ bool check_cert_hostname(X509* cert, const std::string& expected) {
         return false;
 
     bool matched = false;
+    bool has_san_dns = false; // 证书是否含 dNSName 类型的 SAN
 
     // 1) SAN dNSName（RFC 6125 首选）。
     GENERAL_NAMES* names = static_cast<GENERAL_NAMES*>(
@@ -148,6 +149,7 @@ bool check_cert_hostname(X509* cert, const std::string& expected) {
             GENERAL_NAME* gen = sk_GENERAL_NAME_value(names, i);
             if (gen->type != GEN_DNS || !gen->d.dNSName)
                 continue;
+            has_san_dns = true;
             const unsigned char* ascii =
                 ASN1_STRING_get0_data(gen->d.dNSName);
             int len = ASN1_STRING_length(gen->d.dNSName);
@@ -160,22 +162,38 @@ bool check_cert_hostname(X509* cert, const std::string& expected) {
                 matched = true;
                 break;
             }
-            // 通配符：*.example.com 匹配单级子域。
-            if (dns.size() > expected.size() && dns[0] == '*' &&
-                dns[1] == '.' &&
-                dns.size() == expected.size() + 1 &&
-                dns.compare(1, dns.size() - 1, expected.substr(1)) == 0 &&
-                expected.find('.') != std::string::npos &&
-                expected.find('.', expected.find('.') + 1) == std::string::npos) {
-                matched = true;
-                break;
+            // 修复 F1：通配符匹配单级标签。
+            // RFC 6125：'*' 只能匹配一个完整标签（不能为空、不能跨级），
+            // 且禁止 "*.com" 这类覆盖公共后缀的过宽证书。
+            // 旧实现的 size 条件自相矛盾（dns 比 expected 长 1 且
+            // expected 只有一个点），使 *.example.com 永不匹配。
+            if (dns.size() >= 4 && dns[0] == '*' && dns[1] == '.') {
+                const std::string base = dns.substr(2); // "example.com"
+                // base 必须含点：拒绝 "*.com"。
+                if (!base.empty() && base.find('.') != std::string::npos) {
+                    const std::string suffix = "." + base;
+                    if (expected.size() > suffix.size() &&
+                        expected.compare(expected.size() - suffix.size(),
+                                         suffix.size(), suffix) == 0) {
+                        const std::string label =
+                            expected.substr(0, expected.size() - suffix.size());
+                        if (!label.empty() &&
+                            label.find('.') == std::string::npos) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
             }
         }
         GENERAL_NAMES_free(names);
     }
 
-    // 2) 回退到 CN（无 SAN 的旧证书）。
-    if (!matched) {
+    // 2) 回退到 CN（修复 F4：仅当证书完全没有 dNSName 类型的 SAN 时）。
+    // RFC 6125 规定：存在 SAN dNSName 时只检查 SAN，不得回退 CN。
+    // 旧实现在 SAN 有一堆不匹配项时仍回退 CN，允许 SAN=attacker.com
+    // 但 CN=localhost 的证书伪装成 localhost。
+    if (!matched && !has_san_dns) {
         X509_NAME* subj = X509_get_subject_name(cert);
         if (subj) {
             char cn[256];

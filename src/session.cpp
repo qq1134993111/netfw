@@ -93,9 +93,14 @@ struct Session::Impl {
     std::atomic<int> hb_interval_ms{0};
     // 修复 RACE-001（方案 A）：hb_content 的写入（set_heartbeat）通过
     // post 到会话 io 线程完成，读取（hb_fire）也在 io 线程，二者串行，
-    // 因此无需互斥。heartbeat_content() 作为只读 getter 也只在 io 线程
-    // 调用（见 session.hpp 约定）。
+    // 因此无需互斥。heartbeat_content() 作为任意线程可调的 public
+    // getter，读的是下方受 mutex 保护的快照（修复 F3）。
     std::string hb_content;
+    // 修复 F3：getter 可从任意线程调用，不能无锁读 io 线程独占的
+    // hb_content。写入方（io 线程）在更新 hb_content 后同步刷新此快照；
+    // getter 只读快照，不阻塞 hb_fire 的无锁路径。
+    mutable std::mutex hb_snapshot_mutex;
+    std::string hb_content_snapshot;
 
     // ---- streambuf 收缩策略（设计文档 3.4）----
     std::size_t shrink_threshold = kDefaultShrinkThreshold;
@@ -386,6 +391,12 @@ void Session::set_heartbeat(int millis, std::string content) {
         if (!s) return;
         auto* d = s->d_.get();
         d->hb_content = std::move(content);
+        // 修复 F3：同步刷新快照，使任意线程调用的 getter 读到一致值。
+        // 写入与 getter 都持锁；hb_fire 仍只读 io 线程独占的 hb_content。
+        {
+            std::lock_guard<std::mutex> lock(d->hb_snapshot_mutex);
+            d->hb_content_snapshot = d->hb_content;
+        }
         if (millis <= 0) {
             if (d->hb_timer) {
                 d->hb_timer->cancel();
@@ -407,8 +418,10 @@ int Session::heartbeat_interval() const {
 }
 
 std::string Session::heartbeat_content() const {
-    // 修复 RACE-001（方案 A）：写入与读取都在 io 线程，无锁拷贝。
-    return d_->hb_content;
+    // 修复 F3：读快照（mutex 保护），可从任意线程安全调用。
+    // hb_fire 的热路径仍走无锁的 hb_content，不受此锁影响。
+    std::lock_guard<std::mutex> lock(d_->hb_snapshot_mutex);
+    return d_->hb_content_snapshot;
 }
 
 void Session::set_shrink_policy(std::size_t threshold, int below_count) {

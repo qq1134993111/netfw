@@ -672,9 +672,75 @@ static void test_tls_echo() {
     std::remove(cert.c_str());
     std::remove(key.c_str());
 }
+
+// 修复 F1/F4：主机名校验的端到端测试。
+// 证书 SAN=*.example.com、CN=localhost：
+//   - a.example.com       -> 单级通配符命中，握手成功
+//   - a.b.example.com     -> 跨级，通配符不得命中，握手失败
+//   - localhost           -> SAN 存在但 CN 匹配，不得回退 CN，握手失败
+static void test_tls_hostname_verification() {
+    std::printf("[test] TLS hostname verification (wildcard/SAN)\n");
+
+    std::string cert, key;
+    std::tie(cert, key) =
+        testfw::generate_selfsigned_cert(".", "*.example.com");
+    CHECK(!cert.empty());
+    if (cert.empty())
+        return;
+
+    io_context_pool pool(2);
+    pool.start();
+
+    Server server(pool);
+    tls_config server_tls;
+    server_tls.enabled = true;
+    server_tls.cert_file = cert;
+    server_tls.key_file = key;
+    server_tls.verify_peer = false;
+    server_tls.pin_tls12 = true;
+    server.set_tls_config(server_tls);
+
+    const uint16_t port = free_port();
+    CHECK(server.listen("127.0.0.1", port));
+
+    // 依次用不同 server_name 建连，返回是否握手成功。
+    auto probe = [&](const std::string& name) {
+        Client client(pool, "127.0.0.1", port);
+        tls_config client_tls;
+        client_tls.enabled = true;
+        client_tls.ca_file = cert;
+        client_tls.verify_peer = true;
+        client_tls.server_name = name;
+        client_tls.pin_tls12 = true;
+        client.set_tls_config(client_tls);
+
+        Events connected, failed;
+        client.set_on_connected([&] { connected.push("ok"); });
+        client.set_on_connect_failed(
+            [&](const error_code&, bool) { failed.push("fail"); });
+        client.start();
+        const bool ok = wait_until(
+            [&] { return connected.any("ok") || failed.any("fail"); }, 5000);
+        client.stop();
+        return ok && connected.any("ok");
+    };
+
+    CHECK(probe("a.example.com"));     // F1: 通配符单级匹配
+    CHECK(!probe("a.b.example.com"));  // F1: 不得跨级匹配
+    CHECK(!probe("localhost"));        // F4: 有 SAN 时不得回退 CN
+
+    server.stop();
+    pool.stop();
+
+    std::remove(cert.c_str());
+    std::remove(key.c_str());
+}
 #else
 static void test_tls_echo() {
     std::printf("[test] TLS echo SKIPPED (build without TLS support)\n");
+}
+static void test_tls_hostname_verification() {
+    std::printf("[test] TLS hostname verification SKIPPED (no TLS)\n");
 }
 #endif
 
@@ -872,6 +938,7 @@ int main() {
     test_stop_and_restart();
     test_session_manager();
     test_tls_echo();
+    test_tls_hostname_verification();
     test_stress_rapid_connect_disconnect();    // 修复 P3-3：新增压力测试
     test_stress_concurrent_on_one_session();   // 第二轮评审：并发压力测试
 
