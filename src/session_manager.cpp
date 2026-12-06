@@ -1,4 +1,4 @@
-// netfw/session_manager.cpp
+// netfw/session_manager.cpp - 服务端会话管理实现
 #include "netfw/session_manager.hpp"
 
 #include "netfw/log.hpp"
@@ -13,7 +13,7 @@ std::uint64_t SessionManager::add(const session_ptr& session) {
         std::lock_guard<std::mutex> lock(mutex_);
         sessions_[id] = session;
     }
-    // Apply global defaults to the fresh session (design doc 5.3).
+    // 把全局默认值应用到新会话（设计文档 5.3）。
     if (default_recv_timeout_ > 0)
         session->set_recv_timeout(default_recv_timeout_);
     if (default_heartbeat_ > 0)

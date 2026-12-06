@@ -1,7 +1,7 @@
-// examples/tcp_echo_client.cpp - plain TCP echo client
+// examples/tcp_echo_client.cpp - 纯 TCP 回显客户端
 //
-// Usage: tcp_echo_client [host] [port]   (default 127.0.0.1 9000)
-// Types a line + Enter sends it; received lines are printed.
+// 用法：tcp_echo_client [主机] [端口]   （默认 127.0.0.1 9000）
+// 输入一行并按回车即发送；收到的行会打印出来。
 #include "netfw/client.hpp"
 #include "netfw/io_context_pool.hpp"
 #include "netfw/log.hpp"
@@ -37,7 +37,7 @@ int main(int argc, char** argv) {
                   << (will ? " (reconnecting)" : "") << " ==" << std::endl;
     });
 
-    // Line based packet mode.
+    // 按行的包模式。
     client.set_matcher([](netfw::streambuf_const_iter begin,
                           netfw::streambuf_const_iter end) {
         auto it = begin;
@@ -53,7 +53,7 @@ int main(int argc, char** argv) {
         return static_cast<std::int32_t>(len);
     });
 
-    client.set_reconnect(0, 2000); // unlimited retries every 2s
+    client.set_reconnect(0, 2000); // 每 2 秒无限重试
     client.set_heartbeat(30000, "ping");
     client.start();
 

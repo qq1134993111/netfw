@@ -1,4 +1,4 @@
-// netfw/session.hpp - unified Session model (design doc 2 & 3)
+// netfw/session.hpp - 统一的 Session 模型（设计文档 2 与 3）
 #pragma once
 
 #include "netfw/compat.hpp"
@@ -14,36 +14,36 @@ namespace netfw {
 class SessionManager;
 
 enum class SessionState {
-    Disconnected, // created, not yet established
-    Connecting,   // TCP connect / TLS handshake in progress
-    Connected,    // business-ready
-    Closed        // terminal state
+    Disconnected, // 已创建，尚未建立连接
+    Connecting,   // TCP 连接 / TLS 握手进行中
+    Connected,    // 业务可用
+    Closed        // 终态
 };
 
 class Session;
 using session_ptr = std::shared_ptr<Session>;
 
-// Server-side data callback (design doc 3.1). Return value semantics:
-//   > 0 : processed N bytes, framework consumes N bytes from the streambuf
-//   == 0: incomplete data (half packet), keep buffered, read more
-//   < 0 : fatal error, framework closes this session
+// 服务端数据回调（设计文档 3.1）。返回值语义：
+//   > 0 ：已处理 N 字节，框架从 streambuf 中消费 N 字节
+//   == 0：数据不完整（半包），保留缓冲继续读
+//   < 0 ：致命错误，框架关闭该会话
 using session_data_callback =
     std::function<std::int32_t(const session_ptr&, const std::uint8_t*, std::size_t)>;
 
-// Client-side data callback (same semantics, no session argument).
+// 客户端数据回调（语义相同，无会话参数）。
 using client_data_callback =
     std::function<std::int32_t(const std::uint8_t*, std::size_t)>;
 
-// The single object representing both a client connection and a server
-// session. All internal read/write/timer work is serialized on a strand
-// bound to one io_context (design doc 7.1). send() may be called from any
-// thread; it enqueues into an async send queue.
+// 同时表示客户端连接与服务端会话的统一对象。所有内部读/写/定时器工作
+// 都绑定在同一个 io_context 上（设计文档 7.1）；由于 io_context_pool 每个
+// io_context 只由一个线程运行，asio 的 completion 派发已经串行化了回调
+// ——不使用 strand（见 src/session.cpp 中的串行化说明）。
+// send() 可以从任意线程调用；数据入队到由 send_mutex 保护的异步发送队列。
 class Session : public std::enable_shared_from_this<Session> {
 public:
-    // `tls` selects the transport; `mgr` (optional; empty for client
-    // sessions) registers the session for management (server side). The
-    // session holds the manager weakly, so a session never extends the
-    // manager's lifetime and closing one after the server is gone is safe.
+    // `tls` 选择传输方式；`mgr`（可选；客户端会话传空）把会话注册到管理器
+    // 以便管理（服务端侧）。会话对 manager 持有弱引用，因此会话永远不会
+    // 延长 manager 的生命周期，在服务端已消失后关闭会话也是安全的。
     Session(net::io_context& io, const std::shared_ptr<SessionManager>& mgr,
             const socket_options& opts, const tls_config& tls);
     ~Session();
@@ -51,44 +51,46 @@ public:
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
 
-    // ---- lifecycle -------------------------------------------------------
-    // Attach an already accepted socket (server side) or open+connect is
-    // handled by Client for the client side.
+    // ---- 生命周期 -------------------------------------------------------
+    // 挂接一个已 accept 的 socket（服务端侧）；客户端侧的打开+连接
+    // 由 Client 负责。
     void attach_socket(net::ip::tcp::socket&& socket);
 
-    // Start the receive loop and timers (recv-timeout / heartbeat).
+    // 启动接收循环和定时器（接收超时 / 心跳）。
     void start();
 
-    // Actively close the connection; cancels all pending async operations.
-    // Triggers the on-closed notification exactly once.
+    // 主动关闭连接；取消所有挂起的异步操作。
+    // on-closed 通知恰好触发一次。
     void close();
 
-    // TLS handshake (server side drives this after on_accept; client drives
-    // it after TCP connect). No-op with success callback when not TLS.
+    // TLS 握手（服务端侧在 on_accept 之后驱动；客户端侧在 TCP 连接
+    // 之后驱动）。非 TLS 时为 no-op，直接以成功回调返回。
     void async_handshake(std::function<void(const error_code&)> callback);
 
-    // Mark the session as the TLS client side (context/handshake role).
-    // Must be called before attach_socket() when TLS is enabled. The server
-    // side keeps the default (false).
+    // 把会话标记为 TLS 客户端侧（context/握手角色）。
+    // 启用 TLS 时必须在 attach_socket() 之前调用。服务端保持默认（false）。
     void set_tls_client_role(bool as_client);
 
-    // ---- data ------------------------------------------------------------
-    void send(const std::string& data);
+    // ---- 数据 ------------------------------------------------------------
+    // send() 重载按值接收 `std::string`：当调用方持有右值时（例如
+    // client.send(line + "\n") 本来就会构造临时对象），负载直接 move
+    // 进发送队列而不再拷贝。传左值仍然可用，但会退化为一次拷贝，
+    // 与之前行为完全一致。
+    void send(std::string data);
     void send(const std::uint8_t* data, std::size_t len);
 
-    // Decode callbacks (design doc 3).
-    // Server signature receives the session; client wraps it ignoring the
-    // session argument.
+    // 解码回调（设计文档 3）。
+    // 服务端签名接收会话参数；客户端包装时忽略会话参数。
     void set_on_data(session_data_callback callback);
 
-    // Packet mode: when a matcher is set the framework only delivers data
-    // once the matcher reports a complete packet (design doc 3.3 mode 2).
+    // 包模式：设置 matcher 后，框架只在 matcher 报告完整包时才交付数据
+    // （设计文档 3.3 模式 2）。
     void set_matcher(matcher_fn matcher);
 
-    // Invoked exactly once when the session finally closes (owner hook).
+    // 会话最终关闭时恰好调用一次（属主钩子）。
     void set_on_closed(std::function<void(const error_code&)> callback);
 
-    // ---- info ------------------------------------------------------------
+    // ---- 信息 ------------------------------------------------------------
     std::uint64_t id() const { return id_; }
     SessionState state() const;
     bool is_open() const;
@@ -102,23 +104,23 @@ public:
     void* user_data() const;
     void set_user_data(void* data);
 
-    // ---- per-session tuning (design doc 5.3) ------------------------------
-    // Receive timeout in milliseconds; 0 disables. Fires close with
-    // net::error::timed_out when no data arrives within the window.
+    // ---- 单会话调优（设计文档 5.3）------------------------------
+    // 接收超时（毫秒）；0 表示禁用。窗口内没有数据到达时以
+    // net::error::timed_out 触发关闭。
     void set_recv_timeout(int millis);
     int  recv_timeout() const;
 
-    // Heartbeat: send `content` every `millis` milliseconds. 0 disables.
+    // 心跳：每 `millis` 毫秒发送一次 `content`。0 表示禁用。
     void set_heartbeat(int millis, std::string content);
     int  heartbeat_interval() const;
     std::string heartbeat_content() const;
 
-    // streambuf memory shrink policy (design doc 3.4): after a message of at
-    // least `threshold` bytes was delivered, if `below_count` consecutive
-    // messages stay below the threshold the internal buffer is released.
+    // streambuf 内存收缩策略（设计文档 3.4）：在交付过一条至少
+    // `threshold` 字节的消息之后，若连续 `below_count` 条消息都低于
+    // 该阈值，则释放内部缓冲区。
     void set_shrink_policy(std::size_t threshold, int below_count);
 
-    // Session id used by SessionManager.
+    // SessionManager 使用的会话 id。
     static std::uint64_t next_id();
 
 private:

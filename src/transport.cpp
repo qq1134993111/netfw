@@ -1,4 +1,4 @@
-// netfw/detail/transport.cpp
+// netfw/detail/transport.cpp - 内部 socket/TLS 抽象实现
 #include "netfw/detail/transport.hpp"
 #include "netfw/log.hpp"
 
@@ -9,8 +9,8 @@ namespace {
 
 constexpr std::size_t kMaxReadChunk = 64 * 1024;
 
-// Wrap the user matcher into an asio match-condition function object.
-// is_match_condition<> accepts function objects exposing result_type.
+// 把用户 matcher 包装成 asio 的 match-condition 函数对象。
+// is_match_condition<> 接受暴露 result_type 的函数对象。
 struct matcher_adapter {
     matcher_fn fn;
     using result_type = std::pair<streambuf_const_iter, bool>;
@@ -39,8 +39,8 @@ public:
     bool is_tls() const override { return false; }
 
     void async_read_some(streambuf& buf, read_handler handler) override {
-        // NOTE: basic_stream_socket::async_read_some does NOT commit into a
-        // streambuf; the session-level handler commits the returned count.
+        // 注意：basic_stream_socket::async_read_some 不会自动 commit 到
+        // streambuf；由会话级 handler 负责 commit 返回的字节数。
         try {
             socket_.async_read_some(
                 buf.prepare(kMaxReadChunk),
@@ -92,8 +92,8 @@ public:
     bool is_tls() const override { return true; }
 
     void async_read_some(streambuf& buf, read_handler handler) override {
-        // ssl::stream only accepts mutable buffer sequences; committing into
-        // the streambuf is done by the session-level handler.
+        // ssl::stream 只接受可变缓冲区序列；commit 到 streambuf 由
+        // 会话级 handler 完成。
         try {
             stream_->async_read_some(
                 buf.prepare(kMaxReadChunk),
@@ -127,15 +127,15 @@ public:
     void shutdown_and_close() override {
         error_code ec;
         try {
-            stream_->shutdown(ec); // best effort close_notify
+            stream_->shutdown(ec); // 尽力发送 close_notify
         } catch (...) {
         }
         stream_->next_layer().close(ec);
     }
 
 private:
-    // context_ MUST be declared before stream_: destruction order is reverse
-    // of declaration, so the stream dies first and never outlives its context.
+    // context_ 必须在 stream_ 之前声明：析构顺序与声明顺序相反，因此
+    // stream 先销毁，绝不会比它的 context 活得久。
     std::unique_ptr<net::ssl::context> context_;
     std::unique_ptr<net::ssl::stream<net::ip::tcp::socket>> stream_;
     bool as_client_;

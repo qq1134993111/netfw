@@ -1,5 +1,5 @@
-// tests/test_cert.hpp - generate a self-signed certificate at runtime
-// (used by TLS integration tests; only compiled when NETFW_HAS_TLS).
+// tests/test_cert.hpp - 运行时生成自签名证书
+// （TLS 集成测试使用；仅在 NETFW_HAS_TLS 时编译）。
 #pragma once
 
 #include <openssl/asn1.h>
@@ -16,8 +16,8 @@
 
 namespace testfw {
 
-// Creates <dir>/test_cert.pem and <dir>/test_key.pem (self-signed,
-// CN=localhost, CA:TRUE). Returns {cert_path, key_path}; empty on failure.
+// 创建 <dir>/test_cert.pem 和 <dir>/test_key.pem（自签名，
+// CN=localhost，CA:TRUE）。返回 {证书路径, 私钥路径}；失败时返回空。
 inline std::pair<std::string, std::string> generate_selfsigned_cert(
     const std::string& dir) {
     EVP_PKEY* pkey = nullptr;
@@ -46,7 +46,7 @@ inline std::pair<std::string, std::string> generate_selfsigned_cert(
                                -1, -1, 0);
     X509_set_issuer_name(x509, name);
 
-    // basicConstraints = CA:TRUE so it can act as its own trust anchor.
+    // basicConstraints = CA:TRUE，使其可以充当自己的信任锚。
     X509V3_CTX ext_ctx;
     X509V3_set_ctx(&ext_ctx, x509, x509, nullptr, nullptr, 0);
     X509_EXTENSION* ext = X509V3_EXT_conf_nid(

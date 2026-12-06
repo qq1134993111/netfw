@@ -1,4 +1,4 @@
-// netfw/server.cpp - server implementation (design doc 5)
+// netfw/server.cpp - 服务端实现（设计文档 5）
 #include "netfw/server.hpp"
 
 #include "netfw/io_context_pool.hpp"
@@ -14,10 +14,10 @@ struct Server::Impl : std::enable_shared_from_this<Server::Impl> {
         : pool(pool) {}
 
     io_context_pool& pool;
-    // Owned by Impl (not by Server) so that it outlives every posted
-    // teardown/session notification: ~Server must not destroy the manager
-    // while an async close is still using it. Sessions hold it weakly, so
-    // the manager dies with Impl and never extends a session's lifetime.
+    // 由 Impl（而非 Server）拥有，以便比所有 post 出去的
+    // teardown/会话通知活得更久：~Server 不能在异步关闭仍在使用 manager
+    // 时销毁它。会话对 manager 持有弱引用，因此 manager 随 Impl 一起
+    // 消亡，永远不会延长会话的生命周期。
     std::shared_ptr<SessionManager> mgr = std::make_shared<SessionManager>();
 
     std::atomic<bool> alive{true};
@@ -25,7 +25,7 @@ struct Server::Impl : std::enable_shared_from_this<Server::Impl> {
     std::mutex mutex;
 
     std::atomic<net::io_context*> accept_io{nullptr};
-    std::unique_ptr<net::ip::tcp::acceptor> acceptor; // accept_io thread only
+    std::unique_ptr<net::ip::tcp::acceptor> acceptor; // 仅 accept_io 线程访问
 
     socket_options sock_opts;
     tls_config tls_cfg;
@@ -34,6 +34,16 @@ struct Server::Impl : std::enable_shared_from_this<Server::Impl> {
     std::function<void(const error_code&, const session_ptr&)> on_tls_handshake;
     std::function<void(const session_ptr&)> on_connect;
     std::function<void(const error_code&, const session_ptr&)> on_close;
+
+    // 修复 P1-3：增加 accept 错误退避，防止持续性错误导致忙循环
+    std::atomic<int> consecutive_accept_errors{0};
+    // 修复 MAJOR（第二轮评审）：退避 timer 现在是 Impl 成员，由
+    // teardown() 取消，而不是被 async_wait handler 捕获的栈上局部
+    // shared_ptr。这保证 timer 不会比 server 活得久，也不会在
+    // stop/重新 listen 的循环中累积。
+    std::unique_ptr<net::steady_timer> backoff_timer; // 仅 accept_io 线程访问
+    static constexpr int kMaxConsecutiveErrors = 100;
+    static constexpr int kBackoffDelayMs = 100;
 
     void do_listen(const std::string& host, std::uint16_t port,
                    std::promise<bool>& result);
@@ -45,7 +55,7 @@ struct Server::Impl : std::enable_shared_from_this<Server::Impl> {
 };
 
 // ---------------------------------------------------------------------------
-// Server public API
+// Server 公共 API
 // ---------------------------------------------------------------------------
 
 Server::Server(io_context_pool& pool)
@@ -60,6 +70,12 @@ Server::~Server() {
     std::shared_ptr<Impl> d = d_;
     d->alive.store(false);
     d->listening.store(false);
+    
+    // 修复 P2-1：在 accept 的 io_context 上 post teardown。如果池已经
+    // 停止，post 的任务不会运行；这是可以接受的：Impl 在这里被销毁，
+    // 随之销毁 SessionManager，而每个会话的 on_closed 回调都捕获指向
+    // Impl 的 weak_ptr，因此任何迟到的通知都会安全地变成 no-op，
+    // 而不是访问已释放的状态。
     if (net::io_context* io = d->accept_io.load())
         net::post(*io, [d] { d->teardown(); });
 }
@@ -112,7 +128,7 @@ void Server::stop() {
     std::shared_ptr<Impl> d = d_;
     bool expected = true;
     if (!d->listening.compare_exchange_strong(expected, false))
-        return; // not listening
+        return; // 未在监听
     if (net::io_context* io = d->accept_io.load())
         net::post(*io, [d] { d->teardown(); });
 }
@@ -122,7 +138,7 @@ bool Server::is_listening() const {
 }
 
 // ---------------------------------------------------------------------------
-// Server::Impl
+// Server::Impl 实现
 // ---------------------------------------------------------------------------
 
 void Server::Impl::do_listen(const std::string& host, std::uint16_t port,
@@ -145,6 +161,14 @@ void Server::Impl::do_listen(const std::string& host, std::uint16_t port,
             << (ec ? ec.message() : std::string("no results")));
         result.set_value(false);
         return;
+    }
+
+    // 上一轮监听阶段遗留的挂起退避已过时；丢弃它，使其既不会触发到
+    // 本阶段，也不会在各轮之间累积。
+    if (backoff_timer) {
+        error_code tec;
+        backoff_timer->cancel(tec);
+        backoff_timer.reset();
     }
 
     acceptor = std::make_unique<net::ip::tcp::acceptor>(*accept_io.load());
@@ -179,9 +203,11 @@ void Server::Impl::do_accept() {
             if (!d->alive.load())
                 return;
             if (!ec) {
+                // 修复 P1-3：accept 成功时重置错误计数
+                d->consecutive_accept_errors.store(0);
                 if (d->listening.load()) {
-                    // Dispatch the new connection to a pool io_context
-                    // (round robin, design doc 5.1).
+                    // 把新连接分发到池中的某个 io_context
+                    // （轮询，设计文档 5.1）。
                     const std::size_t idx = d->pool.next_index();
                     net::post(d->pool.at(idx), [d, socket, idx] {
                         d->setup_session(std::move(*socket), d->pool.at(idx));
@@ -191,9 +217,41 @@ void Server::Impl::do_accept() {
                 if (!d->listening.load() ||
                     ec == net::error::operation_aborted)
                     return;
+                
+                // 修复 P1-3：为持续性 accept 错误实现退避。
+                // 计数器饱和封顶：长期运行的 server 不能让它无限增长
+                // （进而溢出）。
+                int errors = d->consecutive_accept_errors.fetch_add(1) + 1;
+                if (errors >= d->kMaxConsecutiveErrors) {
+                    d->consecutive_accept_errors.store(
+                        d->kMaxConsecutiveErrors);
+                    NETFW_LOG(LogLevel::Warn, "server accept error (count="
+                        << d->kMaxConsecutiveErrors << "): " << ec.message()
+                        << ", backing off for " << d->kBackoffDelayMs << "ms");
+
+                    // 用成员 timer 延迟重试，而不是忙循环。timer 由
+                    // Impl 拥有，并被 teardown()/do_listen() 取消，
+                    // 因此不可能比 server 活得久。
+                    if (!d->backoff_timer)
+                        d->backoff_timer = std::make_unique<
+                            net::steady_timer>(*d->accept_io.load());
+                    d->backoff_timer->expires_after(
+                        std::chrono::milliseconds(d->kBackoffDelayMs));
+                    d->backoff_timer->async_wait(
+                        [d](const error_code& tec) {
+                            if (tec || !d->alive.load())
+                                return;
+                            // 退避后重置计数；下一轮错误流重新获得
+                            // 100 次错误的预算。
+                            d->consecutive_accept_errors.store(0);
+                            d->do_accept();
+                        });
+                    return;
+                }
+                
                 NETFW_LOG(LogLevel::Warn, "server accept error: "
                     << ec.message());
-                // Transient accept errors: keep accepting.
+                // 瞬时 accept 错误：可能带退避地继续接受连接
             }
             d->do_accept();
         });
@@ -220,9 +278,9 @@ void Server::Impl::setup_session(net::ip::tcp::socket&& socket,
 
     auto sess = std::make_shared<Session>(target_io, mgr, opts, tls);
     std::weak_ptr<Session> weak_sess = sess;
-    // Weak Impl capture: a strong one would form an Impl <-> mgr <-> session
-    // cycle that only teardown() could break -- and teardown is dropped
-    // (never run) when the pool is stopped before the server is destroyed.
+    // Impl 用弱引用捕获：强捕获会形成 Impl <-> mgr <-> session 循环，
+    // 只有 teardown() 才能打破它——而如果池在 server 销毁之前已停止，
+    // teardown 会被丢弃（永远不会运行）。
     sess->set_on_closed(
         [weak = std::weak_ptr<Impl>(shared_from_this()), weak_sess](
             const error_code& ec) {
@@ -235,16 +293,16 @@ void Server::Impl::setup_session(net::ip::tcp::socket&& socket,
 
     sess->attach_socket(std::move(socket));
 
-    // TLS context creation failure leaves the session without transport.
+    // TLS context 创建失败会使会话没有 transport。
     if (!sess->is_open() && sess->state() != SessionState::Connecting) {
         NETFW_LOG(LogLevel::Error, "server session " << sess->id()
             << " setup failed, closing");
-        sess->close(); // fires on_close through the session hook
+        sess->close(); // 通过会话钩子触发 on_close
         return;
     }
 
-    // on_accept: TCP accept succeeded (design doc 5.2 #1). For TLS the
-    // handshake has not started yet.
+    // on_accept：TCP accept 成功（设计文档 5.2 #1）。TLS 模式下握手
+    // 尚未开始。
     if (cb_accept) {
         try {
             cb_accept(sess);
@@ -266,7 +324,7 @@ void Server::Impl::setup_session(net::ip::tcp::socket&& socket,
             d->finish_handshake(sess, ec);
         });
     } else {
-        // Plain TCP: business-ready right after accept.
+        // 纯 TCP：accept 之后立即可用。
         if (cb_connect) {
             try {
                 cb_connect(sess);
@@ -299,7 +357,7 @@ void Server::Impl::finish_handshake(const session_ptr& sess,
     if (ec) {
         NETFW_LOG(LogLevel::Warn, "server TLS handshake failed for session "
             << sess->id() << ": " << ec.message());
-        sess->close(); // fires on_close
+        sess->close(); // 触发 on_close
         return;
     }
 
@@ -340,6 +398,14 @@ void Server::Impl::session_gone(const session_ptr& sess, const error_code& ec) {
 }
 
 void Server::Impl::teardown() {
+    // 修复 MAJOR（第二轮评审）：先取消任何挂起的 accept 错误退避
+    // timer，使其绝不可能在 teardown 之后触发（或在 stop() + listen()
+    // 之后触发到后续的监听阶段）。
+    if (backoff_timer) {
+        error_code tec;
+        backoff_timer->cancel(tec);
+        backoff_timer.reset();
+    }
     if (acceptor) {
         error_code ec;
         acceptor->close(ec);

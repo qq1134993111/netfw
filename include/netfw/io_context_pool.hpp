@@ -1,4 +1,4 @@
-// netfw/io_context_pool.hpp - io_context thread pool (design doc 1.1)
+// netfw/io_context_pool.hpp - IO 上下文线程池（设计文档 1.1）
 #pragma once
 
 #include "netfw/compat.hpp"
@@ -11,8 +11,15 @@
 
 namespace netfw {
 
-// A pool of io_context, one worker thread per context. Client/server network
-// IO is spread over the pool (round robin) to reuse threads and balance load.
+// io_context 池，每个 io_context 配一个工作线程。客户端/服务端网络 IO 以
+// 轮询（round robin）方式分散到池中，复用线程并均衡负载。
+//
+// 不变量：每个 io_context 在其整个生命周期内只被恰好一个工作线程 run()。
+// Session 依赖这一点：会话的所有异步工作都绑定在同一个 io_context 上，
+// asio 在运行线程上派发 completion handler，从而在没有 strand 的情况下
+// 串行化了会话的内部状态。如果将来从多个线程 run 同一个 io_context
+// （或添加第二次 run() 调用），Session 的无锁状态假设就会被打破——
+// 届时必须重新引入会话级串行化（strand 或 mutex）。
 class io_context_pool {
 public:
     explicit io_context_pool(std::size_t threads = 0); // 0 -> hardware_concurrency
@@ -21,26 +28,33 @@ public:
     io_context_pool(const io_context_pool&) = delete;
     io_context_pool& operator=(const io_context_pool&) = delete;
 
-    // Start all worker threads (no-op if already running).
+    // 启动全部工作线程（已在运行则不做任何事）。
     void start();
 
-    // Stop all io_contexts and join threads. start() may be called again.
+    // 停止全部 io_context 并 join 线程。可以再次调用 start()。
     void stop();
 
     bool running() const { return running_.load(); }
 
     std::size_t size() const { return contexts_.size(); }
 
-    // Round-robin pick of the next io_context.
+    // 轮询选取下一个 io_context。
     net::io_context& next();
     std::size_t next_index();
 
     net::io_context& at(std::size_t index);
 
 private:
+    // 在调用方（工作线程）上运行一个 io_context。asio 通常会把异常拦在
+    // completion handler 内部（io_context::catch_and_dispatch 会在 run()
+    // 调用点重新抛出），因此 run() 在这里可能抛异常。捕获并记录日志，
+    // 避免单个坏 handler 终止整个进程，然后继续运行——除非在展开栈期间
+    // 池已被停止。
+    void run_context(net::io_context& ctx);
+
     std::vector<std::unique_ptr<net::io_context>> contexts_;
-    // Work guards keep each io_context alive (run() would otherwise return
-    // immediately when no task is pending, killing the worker thread).
+    // work guard 保持每个 io_context 存活（否则没有待处理任务时 run()
+    // 会立即返回，工作线程随之退出）。
 #if defined(NETFW_BOOST_ASIO_162)
     std::vector<std::unique_ptr<net::io_context::work>> guards_;
 #else

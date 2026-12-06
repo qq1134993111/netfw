@@ -71,8 +71,11 @@ if(WIN32)
     target_link_libraries(netfw PUBLIC ws2_32 mswsock)
 endif()
 
+# /utf-8 必须对 netfw 自身及其所有下游目标生效（PUBLIC）：源码注释含
+# UTF-8 中文，若消费方（examples/tests）缺少该选项，MSVC 会按代码页
+# 936 解码并报 C4819/C2059 错误。
 if(MSVC)
-    target_compile_options(netfw PRIVATE /W4 /utf-8)
+    target_compile_options(netfw PUBLIC /W4 /utf-8)
 else()
     target_compile_options(netfw PRIVATE -Wall -Wextra)
 endif()

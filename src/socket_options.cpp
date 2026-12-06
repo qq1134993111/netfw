@@ -1,4 +1,4 @@
-// netfw/socket_options.cpp
+// netfw/socket_options.cpp - socket 选项与 TLS 配置实现
 #include "netfw/socket_options.hpp"
 #include "netfw/log.hpp"
 
@@ -78,6 +78,13 @@ bool socket_options::apply(net::ip::tcp::socket& socket, const socket_options& o
         }
     }
 #else
+    // 修复 P2-3 / 第二轮评审（MINOR）：断言消息现在解释了约束存在的
+    // 原因——setsockopt() 接收 int 描述符，将来 Asio 若改变
+    // native_handle() 的返回类型，绝不能悄悄截断。
+    static_assert(sizeof(decltype(socket.native_handle())) <= sizeof(int),
+                  "asio socket native_handle must fit in int: "
+                  "setsockopt() takes an int descriptor");
+
     int raw = static_cast<int>(socket.native_handle());
     auto set_int = [&](int level, int optname, std::uint32_t value, const char* name) {
         if (value == 0) return;

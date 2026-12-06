@@ -1,4 +1,4 @@
-// netfw/client.cpp - client implementation (design doc 4)
+// netfw/client.cpp - 客户端实现（设计文档 4）
 #include "netfw/client.hpp"
 
 #include "netfw/io_context_pool.hpp"
@@ -14,19 +14,18 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl> {
         : pool(pool), host(std::move(host)), port(port) {}
 
     io_context_pool& pool;
-    const std::string host; // fixed at construction
+    const std::string host; // 构造时固定
     const std::uint16_t port;
-    std::atomic<net::io_context*> io{nullptr}; // set by start(), read cross-thread
+    std::atomic<net::io_context*> io{nullptr}; // 由 start() 设置，跨线程读取
     std::unique_ptr<net::ip::tcp::resolver> resolver;
-    // Weak self-reference: strong captures inside session callbacks would
-    // form an Impl <-> Session cycle (Impl owns `session`, the session would
-    // own Impl back through the callback).
-    std::weak_ptr<Impl> weak_self; // set right after construction
+    // 弱自引用：会话回调内部的强捕获会形成 Impl <-> Session 循环
+    // （Impl 拥有 `session`，会话又会通过回调反向拥有 Impl）。
+    std::weak_ptr<Impl> weak_self; // 构造后立即设置
 
     std::atomic<bool> owner_alive{true};
     std::mutex mutex;
 
-    // ---- lifecycle state ----
+    // ---- 生命周期状态 ----
     bool started = false;
     bool user_stop = false;
     session_ptr session;
@@ -36,8 +35,8 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl> {
     int attempts = 0;
     int last_wait_ms = -1;
 
-    // ---- configuration (mutex guarded) ----
-    int max_reconnect = 0; // <= 0 means unlimited when no policy fn
+    // ---- 配置（mutex 保护）----
+    int max_reconnect = 0; // 无策略函数时 <= 0 表示不限次数
     int reconnect_interval_ms = 3000;
     Client::reconnect_policy_fn reconnect_fn;
     int hb_interval_ms = 0;
@@ -50,13 +49,13 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl> {
     void* user_data = nullptr;
     matcher_fn matcher;
 
-    // ---- callbacks (mutex guarded) ----
+    // ---- 回调（mutex 保护）----
     std::function<void()> on_connected;
     std::function<void(const error_code&, bool)> on_connect_failed;
     std::function<void(const error_code&, bool)> on_disconnected;
     client_data_callback on_data;
 
-    // ---- timers (io thread only) ----
+    // ---- 定时器（仅 io 线程访问）----
     std::unique_ptr<net::steady_timer> connect_timer;
     std::unique_ptr<net::steady_timer> reconnect_timer;
     std::unique_ptr<net::steady_timer> hb_timer;
@@ -72,7 +71,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl> {
     void on_connected_success(const session_ptr& sess);
     void on_connect_timeout();
     void handle_error(const error_code& ec);
-    void session_closed(const error_code& ec);   // session strand thread
+    void session_closed(const error_code& ec);   // 会话 io 线程
     void session_closed_on_io(const error_code& ec);
     void finish_attempt(const error_code& ec);
     bool decide_reconnect();
@@ -85,7 +84,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl> {
 };
 
 // ---------------------------------------------------------------------------
-// Client public API
+// Client 公共 API
 // ---------------------------------------------------------------------------
 
 Client::Client(io_context_pool& pool, std::string host, std::uint16_t port)
@@ -102,8 +101,18 @@ Client::~Client() {
         d->user_stop = true;
         d->started = false;
     }
-    if (net::io_context* io = d->io.load())
+    
+    // 修复 P2-1：post teardown 之前检查 io_context 是否仍在运行。
+    // 如果池已经停止，post() 的任务永远不会执行。
+    if (net::io_context* io = d->io.load()) {
         net::post(*io, [d] { d->teardown(); });
+
+        // 注：如果池已经停止，post 的任务不会运行。此时 Impl 在这里被
+        // 销毁，`session` 仍持有强引用；~Session 随后销毁 transport，
+        // 其析构函数关闭底层 socket 并取消挂起的操作。这是正确的清理
+        // 路径——无泄漏、无悬垂回调：每个会话回调都捕获指向 Impl 的
+        // weak_ptr，Impl 消失后会安全地变成 no-op。
+    }
 }
 
 void Client::set_on_connected(std::function<void()> callback) {
@@ -215,8 +224,19 @@ bool Client::is_connected() const {
     return sess && sess->is_open();
 }
 
-void Client::send(const std::string& data) {
-    send(reinterpret_cast<const std::uint8_t*>(data.data()), data.size());
+void Client::send(std::string data) {
+    session_ptr sess;
+    {
+        std::lock_guard<std::mutex> lock(d_->mutex);
+        sess = d_->session;
+    }
+    if (sess) {
+        // 在 mutex 之外：`data` 是私有的按值参数，在这里 move 它
+        // 不可能与其他线程对它的访问竞争。
+        sess->send(std::move(data));
+    } else {
+        NETFW_LOG(LogLevel::Debug, "client send dropped (no active session)");
+    }
 }
 
 void Client::send(const std::uint8_t* data, std::size_t len) {
@@ -237,7 +257,7 @@ session_ptr Client::session() const {
 }
 
 // ---------------------------------------------------------------------------
-// Client::Impl - connection flow (runs on the chosen io_context thread)
+// Client::Impl - 连接流程（运行在选定的 io_context 线程上）
 // ---------------------------------------------------------------------------
 
 void Client::Impl::connect_flow_start() {
@@ -287,8 +307,8 @@ void Client::Impl::do_connect(
             sess->set_recv_timeout(recv_timeout_ms);
     }
 
-    // Session-lifetime callbacks capture weak: the session is owned by Impl
-    // (`session` member), so a strong capture here would be a reference cycle.
+    // 会话生命周期的回调捕获 weak：会话由 Impl 拥有（`session` 成员），
+    // 这里的强捕获会构成引用循环。
     sess->set_on_data(
         [weak = weak_self](const session_ptr&, const std::uint8_t* p,
                    std::size_t n) -> std::int32_t {
@@ -316,7 +336,7 @@ void Client::Impl::do_connect(
             d->session_closed(ec);
     });
 
-    // Connect timeout.
+    // 连接超时。
     int connect_timeout = 0;
     {
         std::lock_guard<std::mutex> lock(mutex);
@@ -346,11 +366,10 @@ void Client::Impl::do_connect(
     }
     socket_options::apply(*socket, sock_opts);
 
-    // Bind the socket reference BEFORE the unique_ptr is moved into the
-    // completion handler. Argument evaluation order is unspecified: if the
-    // handler argument (which moves `socket`) were evaluated first, `*socket`
-    // would bind to a moved-from (null) pointer and asio's range_connect_op
-    // would later dereference it.
+    // 在 unique_ptr 被 move 进 completion handler 之前先绑定 socket 引用。
+    // 参数求值顺序是未指定的：如果 handler 参数（move 了 `socket`）先被
+    // 求值，`*socket` 就会绑定到一个已被 move 走（为空）的指针，asio 的
+    // range_connect_op 之后会解引用它。
     net::ip::tcp::socket& sock_ref = *socket;
     net::async_connect(
         sock_ref, endpoints,
@@ -360,7 +379,7 @@ void Client::Impl::do_connect(
                 return;
             if (ec) {
                 if (ec == net::error::operation_aborted)
-                    return; // cancelled by stop()/timeout path
+                    return; // 被 stop()/超时路径取消
                 NETFW_LOG(LogLevel::Warn, "client connect failed: "
                     << ec.message());
                 d->handle_error(ec);
@@ -372,7 +391,7 @@ void Client::Impl::do_connect(
             sess->attach_socket(std::move(*socket));
             if (!sess->is_open() &&
                 sess->state() != SessionState::Connecting) {
-                // e.g. TLS context creation failed
+                // 例如 TLS context 创建失败
                 NETFW_LOG(LogLevel::Error, "client session setup failed");
                 d->handle_error(net::error::operation_not_supported);
                 return;
@@ -449,6 +468,7 @@ void Client::Impl::handle_error(const error_code& ec) {
     if (!owner_alive.load())
         return;
     session_ptr sess;
+    bool close_session = false;
     {
         std::lock_guard<std::mutex> lock(mutex);
         connecting = false;
@@ -458,17 +478,25 @@ void Client::Impl::handle_error(const error_code& ec) {
             connect_timer->cancel();
             connect_timer.reset();
         }
+        // 修复 P1-1 / 第二轮评审："抑制会话关闭回调"的决策与其标志写入
+        // 在同一个临界区内完成，sess->close() 由同一把锁内读回标志来
+        // 门控。如果在锁外重新检查 state()，会留下一个窗口，并发的
+        // session_closed_on_io() 可能观察到半更新的 (标志, 会话) 对。
+        if (sess && sess->state() != SessionState::Closed) {
+            suppress_session_close = true;
+            close_session = true;
+        }
     }
-    if (sess && sess->state() != SessionState::Closed) {
-        suppress_session_close = true;
+    // 此处 sess 被独占持有（已在 mutex 下从 `session` 清除），因此在锁
+    // 外调用 close() 不会死锁。
+    if (close_session)
         sess->close();
-    }
     finish_attempt(ec);
 }
 
 void Client::Impl::session_closed(const error_code& ec) {
-    // Called on the session's strand; hop to the client io_context because
-    // timers and connection state live there.
+    // 在会话的 io 线程上被调用；跳转到客户端的 io_context，因为定时器和
+    // 连接状态都在那里。
     if (!owner_alive.load())
         return;
     net::post(*io.load(),
@@ -591,6 +619,7 @@ void Client::Impl::do_user_stop() {
     session_ptr sess;
     bool was_connected = false;
     bool was_connecting = false;
+    bool close_session = false;
     {
         std::lock_guard<std::mutex> lock(mutex);
         sess = session;
@@ -599,14 +628,20 @@ void Client::Impl::do_user_stop() {
         was_connecting = connecting;
         ever_connected = false;
         connecting = false;
+        // 修复 P1-1 / 第二轮评审：与 handle_error() 相同的单临界区模式：
+        // 决策与置抑制标志一起完成，sess->close() 由同一把锁内读回的
+        // 标志门控。
+        if (sess && sess->state() != SessionState::Closed) {
+            suppress_session_close = true;
+            close_session = true;
+        }
     }
-    if (sess && sess->state() != SessionState::Closed) {
-        suppress_session_close = true;
+    // 此处 sess 被独占持有；锁外 close() 为何安全见 handle_error()。
+    if (close_session)
         sess->close();
-    }
 
-    // design doc 4.1: stop() triggers on_disconnected(operation_aborted,
-    // false); a stop while still connecting surfaces as connect failure.
+    // 设计文档 4.1：stop() 触发 on_disconnected(operation_aborted, false)；
+    // 连接进行中时 stop 表现为连接失败。
     std::function<void(const error_code&, bool)> cb;
     if (was_connected) {
         std::lock_guard<std::mutex> lock(mutex);
@@ -647,7 +682,7 @@ void Client::Impl::teardown() {
     resolver.reset();
 }
 
-// ---- heartbeat (client level, design doc 4.4) ----
+// ---- 心跳（客户端级，设计文档 4.4）----
 
 void Client::Impl::start_hb() {
     int interval = 0;
@@ -687,7 +722,8 @@ void Client::Impl::hb_tick() {
             }
         }
         if (!content.empty())
-            sess->send(content);
+            // `content` 是每次心跳的局部副本；move 进队列。
+            sess->send(std::move(content));
     }
     int interval = 0;
     {

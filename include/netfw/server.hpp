@@ -1,4 +1,4 @@
-// netfw/server.hpp - TCP/TLS server (design doc 5)
+// netfw/server.hpp - TCP/TLS 服务端（设计文档 5）
 #pragma once
 
 #include "netfw/compat.hpp"
@@ -23,27 +23,26 @@ public:
     Server(const Server&) = delete;
     Server& operator=(const Server&) = delete;
 
-    // TCP accept succeeded (TLS handshake not started yet for TLS mode).
+    // TCP accept 成功（TLS 模式下握手尚未开始）。
     void set_on_accept(std::function<void(const session_ptr&)> callback);
-    // TLS handshake result. Only fires in TLS mode.
+    // TLS 握手结果。仅在 TLS 模式下触发。
     void set_on_tls_handshake(
         std::function<void(const error_code&, const session_ptr&)> callback);
-    // Connection finally usable: plain TCP right after accept, TLS after a
-    // successful handshake.
+    // 连接最终可用：纯 TCP 在 accept 之后立即可用，TLS 在握手成功之后。
     void set_on_connect(std::function<void(const session_ptr&)> callback);
-    // Connection fully closed (any reason).
+    // 连接完全关闭（任何原因）。
     void set_on_close(std::function<void(const error_code&, const session_ptr&)> callback);
 
-    // Global socket options applied to every accepted session.
+    // 应用到每个已接受会话的全局 socket 选项。
     void set_socket_options(socket_options opts);
-    // TLS configuration (server certificate etc.). Must be set before
-    // listen(); ignored with a warning when the build lacks TLS support.
+    // TLS 配置（服务端证书等）。必须在 listen() 之前设置；构建不支持
+    // TLS 时忽略并记录警告。
     void set_tls_config(tls_config config);
 
-    // Resolve, bind, listen and start accepting. May be called again after
-    // stop() (rebind).
+    // 解析、绑定、监听并开始接受连接。stop() 之后可以再次调用
+    // （重新绑定）。
     bool listen(const std::string& host, std::uint16_t port);
-    // Close acceptor and all sessions; keeps configuration.
+    // 关闭 acceptor 和所有会话；保留配置。
     void stop();
 
     bool is_listening() const;

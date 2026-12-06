@@ -1,4 +1,4 @@
-// netfw/session_manager.hpp - server side session management (design doc 2 & 5.3)
+// netfw/session_manager.hpp - 服务端会话管理（设计文档 2 与 5.3）
 #pragma once
 
 #include "netfw/session.hpp"
@@ -9,17 +9,15 @@
 
 namespace netfw {
 
-// Thread-safe registry of server sessions. Holds strong references, so a
-// session stays alive until it is removed (which happens automatically via
-// the on-closed hook) or the manager is cleared.
+// 服务端会话的线程安全注册表。持有强引用，因此会话会一直存活到被移除
+// （通过 on-closed 钩子自动发生）或 manager 被清空为止。
 class SessionManager {
 public:
     SessionManager() = default;
-    // Deliberately NOT calling close_all() here: the manager is typically
-    // destroyed while its io_context is being torn down (together with the
-    // server / pool), and Session::close() would post onto a dying context
-    // (use-after-free). Registered sessions are simply released; call
-    // close_all() explicitly for a graceful close while the pool runs.
+    // 刻意不在这里调用 close_all()：manager 通常在 io_context 正在销毁时
+    // （随 server / pool 一起）被析构，此时 Session::close() 会 post 到
+    // 垂死的上下文上（use-after-free）。已注册的会话直接释放即可；
+    // 若要在池运行时优雅关闭，请显式调用 close_all()。
     ~SessionManager() = default;
 
     SessionManager(const SessionManager&) = delete;
@@ -33,10 +31,10 @@ public:
     std::size_t size() const;
     bool empty() const;
 
-    // Request close on every registered session (does not wait).
+    // 请求关闭所有已注册的会话（不等待）。
     void close_all();
 
-    // ---- global defaults applied to every newly added session -------------
+    // ---- 应用到每个新增会话的全局默认值 ------------------
     void set_default_recv_timeout(int millis);
     int  default_recv_timeout() const;
 
@@ -44,14 +42,14 @@ public:
     int  default_heartbeat_interval() const;
     std::string default_heartbeat_content() const;
 
-    // ---- per-session overrides --------------------------------------------
+    // ---- 单个会话的覆盖设置 --------------------------------
     void set_session_recv_timeout(std::uint64_t id, int millis);
     void set_session_heartbeat(std::uint64_t id, int millis, std::string content);
 
-    // Global streambuf shrink policy defaults (design doc 3.4).
+    // streambuf 收缩策略的全局默认值（设计文档 3.4）。
     void set_default_shrink_policy(std::size_t threshold, int below_count);
 
-    // Actively close one session.
+    // 主动关闭一个会话。
     void close_session(std::uint64_t id);
 
 private:
@@ -61,7 +59,7 @@ private:
     int  default_recv_timeout_ = 0;
     int  default_heartbeat_ = 0;
     std::string default_heartbeat_content_;
-    std::size_t default_shrink_threshold_ = 0; // 0 = keep session default
+    std::size_t default_shrink_threshold_ = 0; // 0 = 沿用会话默认值
     int default_shrink_below_count_ = 0;
 };
 

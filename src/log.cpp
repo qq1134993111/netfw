@@ -1,4 +1,4 @@
-// netfw/log.cpp
+// netfw/log.cpp - 日志系统实现
 #include "netfw/log.hpp"
 
 #include <iostream>
@@ -45,7 +45,7 @@ namespace detail {
 bool log_enabled(LogLevel level) {
     std::lock_guard<std::mutex> guard(logger_mutex());
     if (!logger_slot()) {
-        // Default: emit INFO and above to stderr.
+        // 默认行为：INFO 及以上级别输出到 stderr。
         return level >= LogLevel::Info;
     }
     return true;

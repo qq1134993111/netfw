@@ -1,7 +1,7 @@
-// examples/tls_echo_client.cpp - TLS echo client
+// examples/tls_echo_client.cpp - TLS 回显客户端
 //
-// Usage: tls_echo_client <ca.pem> [host] [port]   (default 127.0.0.1 9443)
-// Only built when the project detected a TLS library (NETFW_HAS_TLS).
+// 用法：tls_echo_client <ca.pem> [主机] [端口]   （默认 127.0.0.1 9443）
+// 仅在项目检测到 TLS 库（NETFW_HAS_TLS）时构建。
 #include "netfw/client.hpp"
 #include "netfw/io_context_pool.hpp"
 #include "netfw/log.hpp"

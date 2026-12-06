@@ -1,15 +1,13 @@
-// netfw/compat.hpp - Asio compatibility layer (design doc 1.2)
+// netfw/compat.hpp - Asio 兼容层（设计文档 1.2）
 //
-// Supports:
+// 支持：
 //   * standalone Asio        (asio::)         -> NETFW_USE_STANDALONE_ASIO
-//   * Boost.Asio (new)       (boost::asio::)  -> NETFW_USE_BOOST_ASIO
+//   * Boost.Asio（新版）     (boost::asio::)  -> NETFW_USE_BOOST_ASIO
 //   * Boost.Asio 1.62        (boost::asio::)  -> NETFW_USE_BOOST_ASIO + NETFW_BOOST_ASIO_162
 //
-// TLS capability is controlled by the capability macro NETFW_HAS_TLS (set by
-// the build system when a TLS library was detected). It is NOT mutually
-// exclusive with plain TCP support: both are compiled together when TLS is
-// available; when it is not, TLS APIs degrade to "not supported" at runtime
-// without any change to user code.
+// TLS 能力由能力宏 NETFW_HAS_TLS 控制（构建系统检测到 TLS 库时设置）。
+// 它与纯 TCP 支持并不互斥：有 TLS 时两者一起编译；没有时 TLS API 在运行时
+// 降级为"不支持"，用户代码无需任何改动。
 #pragma once
 
 #if defined(NETFW_USE_BOOST_ASIO)
@@ -37,22 +35,22 @@
 
 namespace netfw {
 
-// Unified namespace aliases屏蔽底层差异
+// 统一的命名空间别名，屏蔽底层差异
 namespace net = NETFW_ASIO_ROOT;
 
 using error_code = net::error_code;
 using streambuf  = net::streambuf;
 
-// Iterator type used by the user provided match condition (design doc 3.3).
-// Must match exactly what asio::async_read_until's match-condition overload
-// passes to the matcher: buffers_iterator<const_buffers_type>.
+// 用户提供的匹配条件所使用的迭代器类型（设计文档 3.3）。
+// 必须与 asio::async_read_until 的 match-condition 重载传给 matcher 的
+// 类型完全一致：buffers_iterator<const_buffers_type>。
 using streambuf_const_iter =
     net::buffers_iterator<net::streambuf::const_buffers_type>;
 
-// User provided packet matcher:
-//   scans [begin, end) of the streambuf contents and returns
-//   {iterator to end of the matched packet, true} on success,
-//   or {begin, false} when no complete packet is available yet.
+// 用户提供的包匹配器：
+//   扫描 streambuf 内容区间 [begin, end)，成功时返回
+//   {指向已匹配包末尾的迭代器, true}，
+//   尚无完整包时返回 {begin, false}。
 using matcher_fn = std::function<std::pair<streambuf_const_iter, bool>(
     streambuf_const_iter, streambuf_const_iter)>;
 

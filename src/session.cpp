@@ -1,4 +1,4 @@
-// netfw/session.cpp - Session implementation (design doc 2 & 3)
+// netfw/session.cpp - Session 实现（设计文档 2 与 3）
 #include "netfw/session.hpp"
 
 #include "netfw/detail/transport.hpp"
@@ -28,48 +28,52 @@ std::uint64_t Session::next_id() {
 struct Session::Impl {
     Impl(net::io_context& io, const std::shared_ptr<SessionManager>& mgr,
          const socket_options& opts, const tls_config& tls)
-        : io(io), strand(io), mgr(mgr), opts(opts), tls(tls), owner_ref(nullptr) {}
+        : io(io), mgr(mgr), opts(opts), tls(tls), owner_ref(nullptr) {}
 
     net::io_context& io;
-    // All internal read/write/timer state mutations are serialized here
-    // (design doc 7.1). External callers enter via posted tasks.
-    net::io_context::strand strand;
-    std::weak_ptr<SessionManager> mgr; // empty when not managed (client side)
+    // 串行化说明（替代原先的每会话 strand）：
+    // Session 的每个异步操作都绑定在这一个 io_context 上，而
+    // io_context_pool 保证每个 io_context 只由一个工作线程运行
+    // （见 io_context_pool.hpp 的 INVARIANT）。asio 在运行 io_context
+    // 的线程上派发 completion handler，因此一个会话的所有读/写/定时器
+    // 回调本来就在那一个线程上串行执行——把它们 post 回 `io` 仍然在
+    // 同一线程，不需要 strand。切勿在多个线程上 run 同一个 io_context，
+    // 除非在这里重新引入 strand（或等效的串行化机制）。
+    std::weak_ptr<SessionManager> mgr; // 未被管理时为空（客户端侧）
     socket_options opts;
     tls_config tls;
-    bool tls_client_role = false; // set via Session::set_tls_client_role
-    Session* owner_ref; // back pointer, set once by Session ctor path
+    bool tls_client_role = false; // 通过 Session::set_tls_client_role 设置
+    Session* owner_ref; // 回指指针，由 Session 构造路径设置一次
 
     std::unique_ptr<detail::Transport> transport;
     std::unique_ptr<streambuf> buf;
-    std::string deliver_scratch;
 
     std::atomic<SessionState> state{SessionState::Disconnected};
     std::atomic<void*> user_data{nullptr};
     std::atomic<bool> reading{false};
-    std::weak_ptr<Session> weak_self; // set by attach_socket()/start()
+    std::weak_ptr<Session> weak_self; // 由 attach_socket()/start() 设置
 
     session_data_callback on_data;
     matcher_fn matcher;
     std::function<void(const error_code&)> on_closed;
     bool closed_notified = false;
 
-    // ---- async send queue (thread-safe entry) ----
+    // ---- 异步发送队列（线程安全入口）----
     std::mutex send_mutex;
     std::deque<std::string> send_queue;
-    // Atomic: `writing` is also cleared from do_write paths that run without
-    // holding send_mutex (close-during-write / write-error), while send()
-    // touches it from arbitrary user threads under the mutex.
+    // 用 atomic：`writing` 也会被不持有 send_mutex 的 do_write 路径清除
+    // （写期间关闭 / 写错误），而 send() 在 mutex 保护下从任意用户线程
+    // 访问它。
     std::atomic<bool> writing{false};
 
-    // ---- timers ----
+    // ---- 定时器 ----
     std::unique_ptr<net::steady_timer> recv_timer;
     std::unique_ptr<net::steady_timer> hb_timer;
     std::atomic<int> recv_timeout_ms{0};
     std::atomic<int> hb_interval_ms{0};
     std::string hb_content;
 
-    // ---- streambuf shrink policy (design doc 3.4) ----
+    // ---- streambuf 收缩策略（设计文档 3.4）----
     std::size_t shrink_threshold = kDefaultShrinkThreshold;
     int shrink_below_count = kDefaultShrinkBelowCount;
     bool saw_big_message = false;
@@ -90,7 +94,7 @@ struct Session::Impl {
 };
 
 // ---------------------------------------------------------------------------
-// Session public API
+// Session 公共 API
 // ---------------------------------------------------------------------------
 
 Session::Session(net::io_context& io, const std::shared_ptr<SessionManager>& mgr,
@@ -115,7 +119,7 @@ void Session::attach_socket(net::ip::tcp::socket&& socket) {
         } else {
             NETFW_LOG(LogLevel::Error, "session " << id_
                 << ": TLS context creation failed, closing session");
-            // Degrade: close the socket, session will be treated as failed.
+            // 降级处理：关闭 socket，该会话将被视为失败。
             error_code ec;
             socket.close(ec);
             return;
@@ -137,13 +141,13 @@ void Session::attach_socket(net::ip::tcp::socket&& socket) {
 void Session::start() {
     d_->weak_self = weak_from_this();
     auto weak = weak_from_this();
-    net::post(d_->strand, [weak] {
+    net::post(d_->io, [weak] {
         auto s = weak.lock();
         if (!s) return;
         auto* d = s->d_.get();
         bool expected = false;
         if (!d->reading.compare_exchange_strong(expected, true))
-            return; // already started
+            return; // 已经启动过
         if (d->state.load(std::memory_order_acquire) == SessionState::Closed ||
             !d->transport) {
             d->reading.store(false);
@@ -162,7 +166,7 @@ void Session::start() {
 
 void Session::close() {
     auto weak = weak_from_this();
-    net::post(d_->strand, [weak] {
+    net::post(d_->io, [weak] {
         if (auto s = weak.lock())
             s->d_->close_internal(net::error::operation_aborted);
     });
@@ -180,8 +184,35 @@ void Session::set_tls_client_role(bool as_client) {
     d_->tls_client_role = as_client;
 }
 
-void Session::send(const std::string& data) {
-    send(reinterpret_cast<const std::uint8_t*>(data.data()), data.size());
+void Session::send(std::string data) {
+    auto* d = d_.get();
+    if (d->state.load(std::memory_order_acquire) != SessionState::Connected ||
+        !d->transport || data.empty()) {
+        if (!data.empty())
+            NETFW_LOG(LogLevel::Debug, "session " << id_
+                << " send dropped (not connected)");
+        return;
+    }
+    bool kick = false;
+    {
+        std::lock_guard<std::mutex> lock(d->send_mutex);
+        // 把调用方的负载 move 进队列（右值调用方少一次拷贝；
+        // 左值调用方的 `data` 本来就已经是一次拷贝）。
+        d->send_queue.emplace_back(std::move(data));
+        if (!d->writing) {
+            d->writing = true;
+            kick = true;
+        }
+    }
+    if (kick) {
+        // 与 buffer 重载相同的 weak_ptr 模式：post 出去的任务可能比
+        // Session 活得久，绝不从其中持有强引用。
+        auto weak = weak_from_this();
+        net::post(d->io, [weak] {
+            if (auto s = weak.lock())
+                s->d_->do_write(*s);
+        });
+    }
 }
 
 void Session::send(const std::uint8_t* data, std::size_t len) {
@@ -204,7 +235,7 @@ void Session::send(const std::uint8_t* data, std::size_t len) {
     }
     if (kick) {
         auto weak = weak_from_this();
-        net::post(d->strand, [weak] {
+        net::post(d->io, [weak] {
             if (auto s = weak.lock())
                 s->d_->do_write(*s);
         });
@@ -282,7 +313,7 @@ void Session::set_user_data(void* data) {
 void Session::set_recv_timeout(int millis) {
     d_->recv_timeout_ms.store(millis);
     auto weak = weak_from_this();
-    net::post(d_->strand, [weak, millis] {
+    net::post(d_->io, [weak, millis] {
         auto s = weak.lock();
         if (!s) return;
         auto* d = s->d_.get();
@@ -310,7 +341,7 @@ void Session::set_heartbeat(int millis, std::string content) {
     d_->hb_interval_ms.store(millis);
     d_->hb_content = std::move(content);
     auto weak = weak_from_this();
-    net::post(d_->strand, [weak, millis] {
+    net::post(d_->io, [weak, millis] {
         auto s = weak.lock();
         if (!s) return;
         auto* d = s->d_.get();
@@ -344,33 +375,34 @@ void Session::set_shrink_policy(std::size_t threshold, int below_count) {
 }
 
 // ---------------------------------------------------------------------------
-// Impl
+// Impl 实现
 // ---------------------------------------------------------------------------
 
 void Session::Impl::do_read(Session& owner) {
     if (state.load(std::memory_order_acquire) == SessionState::Closed ||
         !transport || !buf)
         return;
-    // The pending async operation does NOT keep the Session alive on its own:
-    // asio stores the completion handler but owns no reference to the object
-    // that owns the stream/streambuf. Capture a shared_ptr so the Session
-    // (and therefore its transport, ssl::stream and SSL object) stays alive
-    // for the whole lifetime of the operation. Destroying the Session while a
-    // read is still in flight would make the IOCP completion run SSL_read on a
-    // freed SSL object (use-after-free / access violation).
+    // 挂起的异步操作本身不会让 Session 保持存活：asio 会存储 completion
+    // handler，但对拥有 stream/streambuf 的对象不持有任何引用。因此捕获
+    // 一个 shared_ptr，使 Session（连同其 transport、ssl::stream 和 SSL
+    // 对象）在整个操作期间保持存活。如果在读还在进行时销毁 Session，
+    // IOCP 的完成回调会对已释放的 SSL 对象执行 SSL_read（use-after-free /
+    // 访问违规）。
     auto self = owner.shared_from_this();
-    auto strand_copy = strand; // safe: refers to the io_context, not Impl
+    // 捕获 io_context 指针（稳定：由池拥有，比任何 Session 都长寿），
+    // 而不是 strand 副本或 `this`。
+    net::io_context* io_ptr = &io;
     if (matcher) {
         transport->async_read_until(*buf, matcher,
-            [self, strand_copy](const error_code& ec, std::size_t n) {
-                net::post(strand_copy, [self, ec, n] {
+            [self, io_ptr](const error_code& ec, std::size_t n) {
+                net::post(*io_ptr, [self, ec, n] {
                     self->d_->on_read_until_done(*self, ec, n);
                 });
             });
     } else {
         transport->async_read_some(*buf,
-            [self, strand_copy](const error_code& ec, std::size_t n) {
-                net::post(strand_copy, [self, ec, n] {
+            [self, io_ptr](const error_code& ec, std::size_t n) {
+                net::post(*io_ptr, [self, ec, n] {
                     self->d_->on_read_some_done(*self, ec, n);
                 });
             });
@@ -381,42 +413,31 @@ void Session::Impl::on_read_some_done(Session& owner, const error_code& ec,
                                       std::size_t n) {
     if (ec) {
         if (ec == net::error::operation_aborted)
-            return; // cancelled while closing
+            return; // 关闭过程中被取消
         NETFW_LOG(LogLevel::Warn, "session " << owner.id_ << " read error: "
             << ec.message());
         close_internal(ec);
         return;
     }
     if (n == 0) {
-        // Peer performed an ordered shutdown / EOF.
+        // 对端执行了有序关闭 / EOF。
         close_internal(net::error::eof);
         return;
     }
-    // async_read_some does not commit; move the freshly read bytes into the
-    // get area so they become visible via buf->data().
+    // async_read_some 不会自动 commit；把刚读到的字节移入 get 区，
+    // 使其通过 buf->data() 可见。
     buf->commit(n);
     arm_recv_timer();
 
-    // Build a contiguous view of the buffered data for the callback.
+    // asio::streambuf 的 get 区是一块连续数组（见 Asio 文档），且 data()
+    // 返回单段的 const_buffers_1，因此缓冲的字节可以直接交给回调——
+    // 无需拷贝。len == 0 在这里不可能出现（n == 0 已在上方提前返回），
+    // 但保留大小检查，即使将来情况变化也能保持 ptr/len 一致。
     const std::uint8_t* ptr = nullptr;
     const std::size_t len = buf->size();
-    {
+    if (len > 0) {
         auto bufs = buf->data();
-        auto it = bufs.begin();
-        if (it != bufs.end()) {
-            ptr = net::buffer_cast<const std::uint8_t*>(*it);
-            if (net::buffer_size(*it) != len) {
-                // Multiple segments: snapshot into scratch buffer.
-                deliver_scratch.clear();
-                deliver_scratch.reserve(len);
-                for (; it != bufs.end(); ++it)
-                    deliver_scratch.append(
-                        net::buffer_cast<const char*>(*it),
-                        net::buffer_size(*it));
-                ptr = reinterpret_cast<const std::uint8_t*>(
-                    deliver_scratch.data());
-            }
-        }
+        ptr = net::buffer_cast<const std::uint8_t*>(bufs);
     }
 
     std::int32_t ret;
@@ -471,27 +492,19 @@ void Session::Impl::on_read_until_done(Session& owner, const error_code& ec,
     }
     arm_recv_timer();
 
-    // Copy out the matched packet (contiguous delivery to the callback).
-    deliver_scratch.clear();
-    deliver_scratch.reserve(matched);
-    std::size_t remaining = matched;
-    for (auto segment : buf->data()) {
-        const std::size_t seg = net::buffer_size(segment);
-        const std::size_t take = std::min(seg, remaining);
-        deliver_scratch.append(
-            net::buffer_cast<const char*>(segment), take);
-        remaining -= take;
-        if (remaining == 0)
-            break;
+    // asio::streambuf 的 get 区是一块连续数组，且 data() 返回单段的
+    // const_buffers_1，因此已匹配的包可以直接交给回调——无需拷贝。
+    // matched == 0 的情况已在上方返回。
+    const std::uint8_t* ptr = nullptr;
+    if (matched > 0) {
+        auto bufs = buf->data();
+        ptr = net::buffer_cast<const std::uint8_t*>(bufs);
     }
 
     std::int32_t ret;
     if (on_data) {
         try {
-            ret = on_data(owner.shared_from_this(),
-                          reinterpret_cast<const std::uint8_t*>(
-                              deliver_scratch.data()),
-                          deliver_scratch.size());
+            ret = on_data(owner.shared_from_this(), ptr, matched);
         } catch (const std::exception& e) {
             NETFW_LOG(LogLevel::Error, "session " << owner.id_
                 << " on_data threw: " << e.what());
@@ -500,7 +513,7 @@ void Session::Impl::on_read_until_done(Session& owner, const error_code& ec,
             ret = -1;
         }
     } else {
-        ret = static_cast<std::int32_t>(deliver_scratch.size());
+        ret = static_cast<std::int32_t>(matched);
     }
 
     if (ret < 0) {
@@ -510,8 +523,8 @@ void Session::Impl::on_read_until_done(Session& owner, const error_code& ec,
         return;
     }
 
-    // Packet mode: consume the whole matched packet (design doc 3.3),
-    // then keep reading; any trailing bytes stay for the next match.
+    // 包模式：消费整个已匹配的包（设计文档 3.3），然后继续读；
+    // 尾部字节留给下一次匹配。
     buf->consume(matched);
     maybe_shrink(matched);
     do_read(owner);
@@ -523,10 +536,10 @@ void Session::Impl::do_write(Session& owner) {
         writing = false;
         return;
     }
-    // The message must outlive the async write. asio does NOT keep the buffer
-    // alive, so heap-allocate it via shared_ptr and capture that in the
-    // completion handler (a plain local + std::move would dangle for SSO-sized
-    // payloads once this function returns).
+    // 消息必须比异步写活得更久。asio 不会保持缓冲区存活，因此用
+    // shared_ptr 在堆上分配，并在 completion handler 中捕获它
+    // （对于 SSO 大小的负载，普通局部变量 + std::move 在本函数返回后
+    // 就会悬垂）。
     std::shared_ptr<std::string> msg;
     {
         std::lock_guard<std::mutex> lock(send_mutex);
@@ -538,25 +551,59 @@ void Session::Impl::do_write(Session& owner) {
         send_queue.pop_front();
     }
 
-    // Keep the Session alive for the whole write (see do_read for rationale),
-    // and keep `msg` alive too: asio references the buffer during the write.
+    // 让整个写操作期间 Session 保持存活（理由见 do_read），同时让 `msg`
+    // 也保持存活：asio 在写期间会引用该缓冲区。
     auto self = owner.shared_from_this();
-    auto strand_copy = strand;
-    transport->async_write(
-        net::const_buffer(msg->data(), msg->size()),
-        [self, strand_copy, msg](const error_code& ec) {
-            net::post(strand_copy, [self, ec] {
-                auto* d = self->d_.get();
-                if (ec && ec != net::error::operation_aborted) {
-                    NETFW_LOG(LogLevel::Warn, "session " << self->id_
-                        << " write error: " << ec.message());
-                    d->writing = false;
-                    d->close_internal(ec);
-                    return;
-                }
-                d->do_write(*self);
-            });
+
+    // 修复 CRITICAL（第二轮评审）：如果*启动*写操作时抛异常（asio 内部
+    // 可能分配内存，例如 bad_alloc），completion handler 永远不会运行，
+    // `writing` 将永远保持 true，悄悄卡住之后所有的 send()。这里重置
+    // 标志并重新安排队列排空。
+    //
+    // - `writing` 是 atomic，与写期间关闭 / 写错误路径一样，清除时不
+    //   持有 send_mutex。该失败路径完全不碰 mutex，因此不存在锁序问题。
+    // - 已出队的消息被丢弃并记日志：在内存压力下重新入队可能在
+    //   抛出/重试循环中空转。
+    // - do_write 通过重新 post 而不是递归调用：持续失败不能增长调用栈。
+    //   do_write() 自己处理空队列的情况，所以无条件重新 post 是安全的。
+    // 为 completion handler 捕获 io_context 指针：写完成由 socket 操作
+    // 派发，Session 通过 `self` 保活，但通过稳定指针 post 可以避免
+    // handler 内部对 Impl 生命周期的任何依赖。
+    net::io_context* io_ptr = &io;
+    auto on_write_start_failure = [this, &owner, self, io_ptr](const char* what) {
+        NETFW_LOG(LogLevel::Error, "session " << owner.id_
+            << " failed to start write: " << what
+            << ", message dropped, resetting write state");
+        writing = false;
+        // `self` 是强 shared_ptr：post 出去的排空任务会让 Session 保持
+        // 存活直到运行。这里这样做是安全的，因为该任务本来就运行在会话
+        // 的 io 线程上——Impl 的属主是 Session，所以强捕获不会形成
+        // do_read()/send() 中 weak 捕获所要防止的 Impl <-> Session 循环。
+        net::post(*io_ptr, [self] {
+            self->d_->do_write(*self);
         });
+    };
+    try {
+        transport->async_write(
+            net::const_buffer(msg->data(), msg->size()),
+            [self, msg, io_ptr](const error_code& ec) {
+                net::post(*io_ptr, [self, ec] {
+                    auto* d = self->d_.get();
+                    if (ec && ec != net::error::operation_aborted) {
+                        NETFW_LOG(LogLevel::Warn, "session " << self->id_
+                            << " write error: " << ec.message());
+                        d->writing = false;
+                        d->close_internal(ec);
+                        return;
+                    }
+                    d->do_write(*self);
+                });
+            });
+    } catch (const std::exception& e) {
+        on_write_start_failure(e.what());
+    } catch (...) {
+        on_write_start_failure("unknown exception");
+    }
 }
 
 void Session::Impl::close_internal(const error_code& ec) {
@@ -578,14 +625,13 @@ void Session::Impl::close_internal(const error_code& ec) {
         writing = false;
     }
     if (transport) {
-        // Close the socket to stop I/O and cancel pending operations, but do
-        // NOT destroy the transport / streambuf here. A pending async read or
-        // write may still reference them, and its completion handler (which
-        // holds a shared_ptr to this Session) is what keeps them alive. They
-        // are destroyed in ~Impl, which runs once every handler has drained.
+        // 关闭 socket 以停止 IO 并取消挂起的操作，但不要在这里销毁
+        // transport / streambuf。挂起的异步读或写可能仍引用它们，而
+        // 其 completion handler（持有本 Session 的 shared_ptr）正是让
+        // 它们保持存活的依据。它们在 ~Impl 中销毁——届时所有 handler
+        // 都已排空完毕。
         transport->shutdown_and_close();
     }
-    deliver_scratch.clear();
     notify_closed(ec);
 }
 
@@ -612,14 +658,18 @@ void Session::Impl::arm_recv_timer() {
         return;
     if (!recv_timer)
         recv_timer = std::make_unique<net::steady_timer>(io);
-    recv_timer->cancel(); // drop the previous pending wait, if any
+    recv_timer->cancel(); // 丢弃之前的挂起等待（如果有）
     recv_timer->expires_after(std::chrono::milliseconds(ms));
     auto weak = weak_self;
-    auto strand_copy = strand;
-    recv_timer->async_wait([weak, strand_copy](const error_code& ec) {
+    // 捕获 io_context 指针，而不是 `this`：已取消的 timer 仍会派发其
+    // handler（带 operation_aborted），该派发可能与 ~Impl 竞争。
+    // io_context 比任何 Session 都长寿（由池拥有），内部的 weak_self
+    // 守卫使迟到的触发成为 no-op。
+    net::io_context* io_ptr = &io;
+    recv_timer->async_wait([weak, io_ptr](const error_code& ec) {
         if (ec)
-            return; // cancelled / closed
-        net::post(strand_copy, [weak] {
+            return; // 已取消 / 已关闭
+        net::post(*io_ptr, [weak] {
             if (auto s = weak.lock())
                 s->d_->on_recv_timeout();
         });
@@ -641,11 +691,12 @@ void Session::Impl::arm_hb_timer() {
         hb_timer = std::make_unique<net::steady_timer>(io);
     hb_timer->expires_after(std::chrono::milliseconds(ms));
     auto weak = weak_self;
-    auto strand_copy = strand;
-    hb_timer->async_wait([weak, strand_copy](const error_code& ec) {
+    // 捕获 io_context 指针而非 `this`——见 arm_recv_timer()。
+    net::io_context* io_ptr = &io;
+    hb_timer->async_wait([weak, io_ptr](const error_code& ec) {
         if (ec)
             return;
-        net::post(strand_copy, [weak] {
+        net::post(*io_ptr, [weak] {
             if (auto s = weak.lock())
                 s->d_->hb_fire();
         });
@@ -657,8 +708,10 @@ void Session::Impl::hb_fire() {
         return;
     if (hb_interval_ms.load() <= 0 || !owner_ref)
         return;
+    // 拷贝：hb_content 是未来每一次心跳的持久模板；send(std::string)
+    // 按值接收负载，所以这里必须传左值拷贝（move 会耗尽心跳内容）。
     owner_ref->send(hb_content);
-    arm_hb_timer(); // chain the next beat
+    arm_hb_timer(); // 串联下一次心跳
 }
 
 void Session::Impl::maybe_shrink(std::size_t delivered) {
@@ -676,7 +729,7 @@ void Session::Impl::maybe_shrink(std::size_t delivered) {
     below_streak = 0;
     saw_big_message = false;
     if (!buf || buf->size() != 0)
-        return; // leftover data present; keep the allocation
+        return; // 还有残留数据；保留分配
     buf = std::make_unique<streambuf>();
     NETFW_LOG(LogLevel::Info, "session streambuf shrunk after "
         << shrink_below_count << " small messages");

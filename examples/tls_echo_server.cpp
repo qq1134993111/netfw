@@ -1,7 +1,7 @@
-// examples/tls_echo_server.cpp - TLS echo server
+// examples/tls_echo_server.cpp - TLS 回显服务端
 //
-// Usage: tls_echo_server <cert.pem> <key.pem> [port]   (default 9443)
-// Only built when the project detected a TLS library (NETFW_HAS_TLS).
+// 用法：tls_echo_server <cert.pem> <key.pem> [端口]   （默认 9443）
+// 仅在项目检测到 TLS 库（NETFW_HAS_TLS）时构建。
 #include "netfw/io_context_pool.hpp"
 #include "netfw/log.hpp"
 #include "netfw/server.hpp"
@@ -40,7 +40,7 @@ int main(int argc, char** argv) {
     tls.enabled = true;
     tls.cert_file = cert;
     tls.key_file = key;
-    tls.verify_peer = false; // set true + ca_file to require client certs
+    tls.verify_peer = false; // 设为 true + ca_file 可要求客户端证书
     server.set_tls_config(tls);
 
     server.set_on_accept([&](const netfw::session_ptr& session) {
@@ -57,7 +57,7 @@ int main(int argc, char** argv) {
         s->set_on_data(
             [](const netfw::session_ptr& sess, const std::uint8_t* data,
                std::size_t len) -> std::int32_t {
-                sess->send(data, len); // echo
+                sess->send(data, len); // 回显
                 return static_cast<std::int32_t>(len);
             });
     });

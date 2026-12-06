@@ -1,7 +1,10 @@
-// netfw/io_context_pool.cpp
+// netfw/io_context_pool.cpp - io_context 线程池实现
 #include "netfw/io_context_pool.hpp"
 
+#include "netfw/log.hpp"
+
 #include <algorithm>
+#include <exception>
 
 namespace netfw {
 
@@ -22,7 +25,7 @@ io_context_pool::~io_context_pool() {
 void io_context_pool::start() {
     std::lock_guard<std::mutex> guard(mutex_);
     if (running_.exchange(true))
-        return; // already running
+        return; // 已在运行
     workers_.clear();
     guards_.clear();
     guards_.reserve(contexts_.size());
@@ -36,7 +39,7 @@ void io_context_pool::start() {
     }
     for (std::size_t i = 0; i < contexts_.size(); ++i) {
         net::io_context* ctx = contexts_[i].get();
-        workers_.emplace_back([ctx] { ctx->run(); });
+        workers_.emplace_back([this, ctx] { run_context(*ctx); });
     }
 }
 
@@ -52,7 +55,30 @@ void io_context_pool::stop() {
         if (worker.joinable())
             worker.join();
     workers_.clear();
-    guards_.clear(); // release the work after threads have joined
+    guards_.clear(); // 线程 join 之后再释放 work
+}
+
+void io_context_pool::run_context(net::io_context& ctx) {
+    while (running_.load()) {
+        try {
+            ctx.run();
+            break; // io_context 已请求停止或已排空：不要空转
+        } catch (const std::exception& e) {
+            NETFW_LOG(LogLevel::Error, "io_context worker caught exception: "
+                << e.what()
+                << (running_.load() ? ", resuming io_context" : ", pool stopped"));
+            if (!running_.load())
+                break; // stop() 与异常竞争：此时应展开栈退出而非恢复运行
+            // 恢复 io_context：继续处理剩余 handler 以及之后 post 的任务。
+            continue;
+        } catch (...) {
+            NETFW_LOG(LogLevel::Error, "io_context worker caught unknown exception"
+                << (running_.load() ? ", resuming io_context" : ", pool stopped"));
+            if (!running_.load())
+                break;
+            continue;
+        }
+    }
 }
 
 net::io_context& io_context_pool::next() {
