@@ -239,13 +239,26 @@ std::unique_ptr<net::ssl::context> tls_config::make_context(
             NETFW_LOG(LogLevel::Error, "ssl set_verify_mode failed: " << ec.message());
             return nullptr;
         }
-        if (!ca_file.empty()) {
-            ctx->load_verify_file(ca_file, ec);
+        // 信任锚加载：ca_file（单值，向后兼容）+ ca_files（多值）。
+        // SSL_CTX_load_verify_locations 每次调用把文件中的证书追加到
+        // X509_STORE，多次调用累积，等价于一个含所有 CA 的 bundle。
+        // 空路径跳过；任一文件失败即 fail-closed（不静默降级信任集）。
+        auto load_ca_file = [&](const std::string& path) -> bool {
+            if (path.empty())
+                return true;
+            ctx->load_verify_file(path, ec);
             if (ec) {
-                NETFW_LOG(LogLevel::Error, "load_verify_file(" << ca_file
+                NETFW_LOG(LogLevel::Error, "load_verify_file(" << path
                     << ") failed: " << ec.message());
-                return nullptr;
+                return false;
             }
+            return true;
+        };
+        if (!load_ca_file(ca_file))
+            return nullptr;
+        for (const auto& extra : ca_files) {
+            if (!load_ca_file(extra))
+                return nullptr;
         }
         if (!cert_file.empty() || !key_file.empty()) {
             // 修复 LOGIC-023：cert/key 必须成对设置。此前只设一个时，

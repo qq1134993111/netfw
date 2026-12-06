@@ -994,6 +994,117 @@ static void test_tls_mutual_auth() {
         std::remove(f.c_str());
 }
 
+// 服务端信任多把 CA：ca_files 字段。
+// 每把自签证书既是身份也是自己的信任锚；服务端 ca_files 列出 ca1/ca2，
+// 两把 CA 各自的客户端都应握手成功；第三把 CA 签发的客户端被拒绝。
+static void test_tls_multiple_ca_files() {
+    std::printf("[test] TLS server trusts multiple CA files (ca_files)\n");
+
+    std::vector<std::string> files;
+    auto gen = [&](const std::string& prefix, const std::string& cn) {
+        testfw::cert_spec spec;
+        spec.prefix = prefix;
+        spec.cn = cn;
+        auto p = testfw::generate_cert(".", spec);
+        CHECK(!p.first.empty());
+        if (!p.first.empty()) {
+            files.push_back(p.first);
+            files.push_back(p.second);
+        }
+        return p;
+    };
+
+    const auto server_cert = gen("mcasrv", "localhost");
+    const auto client_a = gen("mcaclientA", "client-a");
+    const auto client_b = gen("mcaclientB", "client-b");
+    const auto rogue = gen("mcarogue", "rogue");
+    if (server_cert.first.empty() || client_a.first.empty() ||
+        client_b.first.empty() || rogue.first.empty())
+        return;
+
+    io_context_pool pool(2);
+    pool.start();
+
+    // 服务端：不设 ca_file，只通过 ca_files 信任两把 CA。
+    // 故意在列表中放一个空字符串，验证空元素被跳过而非报错。
+    {
+        Server server(pool);
+        auto s = tls_server_cfg(server_cert.first, server_cert.second, true);
+        s.ca_files = {"", client_a.first, client_b.first, ""};
+        server.set_tls_config(s);
+
+        const uint16_t port = free_port();
+        CHECK(server.listen("127.0.0.1", port));
+
+        // ① ca_files 中第一把 CA 签发的客户端 → 成功
+        auto a = tls_client_cfg(server_cert.first, "localhost");
+        a.cert_file = client_a.first;
+        a.key_file = client_a.second;
+        CHECK(tls_handshake_probe(pool, port, a).connected);
+
+        // ② ca_files 中第二把 CA 签发的客户端 → 成功
+        auto b = tls_client_cfg(server_cert.first, "localhost");
+        b.cert_file = client_b.first;
+        b.key_file = client_b.second;
+        CHECK(tls_handshake_probe(pool, port, b).connected);
+
+        // ③ 不在 ca_files 中的第三把 CA → 拒绝（fail-closed）
+        auto r = tls_client_cfg(server_cert.first, "localhost");
+        r.cert_file = rogue.first;
+        r.key_file = rogue.second;
+        CHECK(!tls_handshake_probe(pool, port, r).connected);
+
+        server.stop();
+    }
+
+    // ca_file 与 ca_files 共存：ca_file 里放 rogue，ca_files 里放 client_a，
+    // 两者都应被信任（验证是累加而非互相覆盖）。
+    {
+        Server server(pool);
+        auto s = tls_server_cfg(server_cert.first, server_cert.second,
+                                true, rogue.first);
+        s.ca_files = {client_a.first};
+        server.set_tls_config(s);
+
+        const uint16_t port = free_port();
+        CHECK(server.listen("127.0.0.1", port));
+
+        auto a = tls_client_cfg(server_cert.first, "localhost");
+        a.cert_file = client_a.first;
+        a.key_file = client_a.second;
+        CHECK(tls_handshake_probe(pool, port, a).connected);
+
+        auto r = tls_client_cfg(server_cert.first, "localhost");
+        r.cert_file = rogue.first;
+        r.key_file = rogue.second;
+        CHECK(tls_handshake_probe(pool, port, r).connected);
+
+        server.stop();
+    }
+
+    // 列表中含不存在的 CA 文件 → fail-closed，所有客户端都握手失败。
+    {
+        Server server(pool);
+        auto s = tls_server_cfg(server_cert.first, server_cert.second, true);
+        s.ca_files = {client_a.first, "./no-such-ca.pem"};
+        server.set_tls_config(s);
+
+        const uint16_t port = free_port();
+        CHECK(server.listen("127.0.0.1", port));
+
+        auto a = tls_client_cfg(server_cert.first, "localhost");
+        a.cert_file = client_a.first;
+        a.key_file = client_a.second;
+        CHECK(!tls_handshake_probe(pool, port, a).connected);
+
+        server.stop();
+    }
+
+    pool.stop();
+    for (const auto& f : files)
+        std::remove(f.c_str());
+}
+
 // 配置错误必须 fail-closed：make_context 返回 nullptr，握手不可能完成。
 static void test_tls_config_errors() {
     std::printf("[test] TLS configuration error handling\n");
@@ -1200,6 +1311,9 @@ static void test_tls_certificate_verification() {
 static void test_tls_mutual_auth() {
     std::printf("[test] TLS mutual auth SKIPPED (no TLS)\n");
 }
+static void test_tls_multiple_ca_files() {
+    std::printf("[test] TLS multiple CA files SKIPPED (no TLS)\n");
+}
 static void test_tls_config_errors() {
     std::printf("[test] TLS config errors SKIPPED (no TLS)\n");
 }
@@ -1405,6 +1519,7 @@ int main() {
     test_tls_hostname_verification();
     test_tls_certificate_verification(); // 客户端信任链/主机名矩阵
     test_tls_mutual_auth();              // 服务端校验客户端证书
+    test_tls_multiple_ca_files();        // ca_files 多 CA 信任
     test_tls_config_errors();            // 配置错误 fail-closed
     test_tls_data_and_heartbeat();       // 数据面/心跳/回调
     test_stress_rapid_connect_disconnect();    // 修复 P3-3：新增压力测试

@@ -17,6 +17,7 @@
 |---|---|---|---|
 | `enabled` | `false` | 必须为 `true` 才启用 TLS | 同左 |
 | `ca_file` | 空 | **信任锚**：用于校验证书链的 CA 证书（PEM） | mTLS 时用于校验客户端证书的 CA；留空则不要求客户端证书 |
+| `ca_files` | 空 | 额外的信任锚列表（PEM），与 `ca_file` **累加** | 信任多把 CA 签发的客户端证书，见 §4.1 |
 | `cert_file` | 空 | mTLS 时提供给服务端的客户端证书（链） | 服务端证书（可含中间链） |
 | `key_file` | 空 | mTLS 时客户端证书对应的私钥 | 服务端证书对应的私钥 |
 | `verify_peer` | `true` | 是否校验服务端证书链（并校验主机名，见 §5） | 是否要求并校验客户端证书链（见 §4 警告） |
@@ -151,6 +152,36 @@ client.set_tls_config(ct);
 > - 若开启 mTLS，必须同时配好 `ca_file`，否则没有信任锚，任何客户端证书都会被拒绝。
 > - `examples/tls_echo_server.cpp` 在无 `ca_file` 参数时仍设置 `verify_peer=true`，
 >   与其注释"server does not verify client certificates"不符；按本节方式配置即可。
+
+### 4.1 信任多把 CA（`ca_files`）
+
+当客户端证书由多把不同 CA 签发时，用 `ca_files` 列出所有信任锚。
+它与 `ca_file` 是**累加**关系（底层多次调用 `SSL_CTX_load_verify_locations`，
+等价于把多个 PEM 拼成一个 bundle），两者可同时设置：
+
+```cpp
+netfw::tls_config st;
+st.enabled     = true;
+st.cert_file   = "server.crt";
+st.key_file    = "server.key";
+st.verify_peer = true;
+st.ca_files    = {"ca-a.pem", "ca-b.pem", "ca-c.pem"};  // 三把 CA 都信任
+// 也可以混用：st.ca_file = "ca-extra.pem";  // 同样会被加载
+server.set_tls_config(st);
+```
+
+语义约定：
+
+- **空字符串元素会被跳过**（不算错误），方便按条件拼列表；
+- **任一文件加载失败**（路径不存在、格式错误）→ 构建 context 返回 `nullptr`，
+  会话被关闭（fail-closed），错误日志带具体路径——不会静默缩小信任集；
+- **重复文件幂等**（OpenSSL 的 `X509_STORE` 对同一证书去重）；
+- `ca_files` 只回答"证书是否由可信 CA 签发"，**不区分具体客户端**。
+  要按客户端限权，需在业务层依据对端证书的 CN/SAN 做授权。
+
+详见 `tests/test_main.cpp` 的 `test_tls_multiple_ca_files()`：两把 CA 各自的客户端
+都握手成功、第三把 CA 的客户端被拒绝、`ca_file` 与 `ca_files` 混用累加、
+列表中含坏文件则 fail-closed。
 
 ---
 

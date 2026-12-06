@@ -4,6 +4,7 @@
 #include "netfw/compat.hpp"
 
 #include <string>
+#include <vector>
 
 namespace netfw {
 
@@ -33,6 +34,25 @@ struct tls_config {
 
     // 客户端侧：用于校验服务端证书的信任锚。
     std::string ca_file;
+
+    // 额外的信任锚（PEM 文件），用于"服务端信任多把 CA 签发的客户端证书"
+    // 或"客户端信任多把 CA 签发的服务端证书"的场景。
+    // 与 ca_file 的关系：两者都会加载，且是累加关系（OpenSSL 的
+    // SSL_CTX_load_verify_locations 每次调用把证书追加到信任库），
+    // 等价于把这些文件里的 CA 证书拼成一个 bundle 文件后交给 ca_file。
+    // 保留 ca_file 单值字段是为了向后兼容；只信任一把 CA 时仍用它即可，
+    // 需要多把 CA 时填本字段（两者可同时设置）。
+    //
+    // 语义约定：
+    //   - 空字符串元素会被跳过（不视为错误）；
+    //   - 任一文件加载失败（路径不存在 / 格式错误）→ make_context 返回
+    //     nullptr（fail-closed），错误日志中带具体路径；
+    //   - 重复文件是幂等的（X509_STORE 对同一证书去重），无需手动去重；
+    //   - 证书链中任一 CA 命中本列表即视为链可信；若还需按客户端身份
+    //     限制访问，应在业务层依据对端证书的 CN/SAN 做授权（本字段只
+    //     回答"证书是否由可信 CA 签发"，不回答"是否为特定客户端"）。
+    std::vector<std::string> ca_files;
+
     // 身份（服务端侧，或双向 TLS 的客户端侧）。
     std::string cert_file;
     std::string key_file;
