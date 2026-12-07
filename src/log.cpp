@@ -3,6 +3,7 @@
 
 #include <iostream>
 #include <mutex>
+#include <utility>
 
 namespace netfw {
 
@@ -12,56 +13,103 @@ const char* log_level_name(LogLevel level) {
         case LogLevel::Info:  return "INFO";
         case LogLevel::Warn:  return "WARN";
         case LogLevel::Error: return "ERROR";
+        case LogLevel::Off:   return "OFF";
     }
     return "?";
 }
 
 namespace {
 
-std::mutex& logger_mutex() {
-    static std::mutex m;
-    return m;
+using logger_ptr = detail::logger_ptr;
+
+std::atomic<int>& log_level_slot() {
+    static std::atomic<int> level{static_cast<int>(LogLevel::Info)};
+    return level;
 }
 
-std::function<void(LogLevel, const std::string&)>& logger_slot() {
-    static std::function<void(LogLevel, const std::string&)> logger;
+// 项目按 C++17 构建：shared_ptr 的原子自由函数保证读写同一 slot 线程安全；
+// 若升级到 C++20，可换成 std::atomic<std::shared_ptr<...>>。
+logger_ptr& logger_slot() {
+    static logger_ptr slot;
+    return slot;
+}
+
+// 默认输出只取文件名，不打印完整路径。
+const char* file_basename(const char* path) {
+    if (!path || !*path)
+        return "";
+    const char* last = path;
+    for (const char* p = path; *p; ++p) {
+        if (*p == '/' || *p == '\\')
+            last = p + 1;
+    }
+    return last;
+}
+
+// 唯一的加锁点：只有默认 stderr 输出需要串行化。自定义 logger 不经过这里。
+const logger_ptr& default_logger() {
+    static const logger_ptr logger = std::make_shared<const detail::logger_type>(
+        [](LogLevel level, const std::string& msg, const char* filename,
+           const char* func, uint32_t line) {
+            static std::mutex stderr_mutex;
+            std::lock_guard<std::mutex> guard(stderr_mutex);
+            std::cerr << "[netfw][" << log_level_name(level) << "] "
+                      << file_basename(filename) << ':' << line
+                      << " (" << (func ? func : "") << "): " << msg << std::endl;
+        });
     return logger;
-}
-
-void default_logger(LogLevel level, const std::string& msg) {
-    std::lock_guard<std::mutex> guard(logger_mutex());
-    std::cerr << "[netfw][" << log_level_name(level) << "] " << msg << std::endl;
 }
 
 } // namespace
 
-void set_logger(std::function<void(LogLevel level, const std::string& msg)> logger) {
-    std::lock_guard<std::mutex> guard(logger_mutex());
-    logger_slot() = std::move(logger);
+void set_log_level(LogLevel level) {
+    log_level_slot().store(static_cast<int>(level), std::memory_order_release);
+}
+
+LogLevel log_level() {
+    return static_cast<LogLevel>(log_level_slot().load(std::memory_order_acquire));
+}
+
+void set_logger(std::function<void(LogLevel level, const std::string& msg,
+                                   const char* filename, const char* func,
+                                   uint32_t line)> logger) {
+    logger_ptr value;
+    if (logger)
+        value = std::make_shared<const detail::logger_type>(std::move(logger));
+    std::atomic_store_explicit(&logger_slot(), std::move(value),
+                               std::memory_order_release);
+    // 旧值由共享指针快照保活：正在输出的线程不会访问到已释放的 logger。
 }
 
 namespace detail {
 
+logger_ptr acquire_logger(LogLevel level) {
+    const LogLevel threshold = netfw::log_level();
+    if (threshold == LogLevel::Off || level == LogLevel::Off ||
+        level < threshold)
+        return {};
+    logger_ptr logger =
+        std::atomic_load_explicit(&logger_slot(), std::memory_order_acquire);
+    return logger ? logger : default_logger();
+}
+
+void emit(const logger_ptr& logger, LogLevel level, log_location location,
+          const std::string& msg) {
+    if (logger)
+        (*logger)(level, msg, location.file, location.function, location.line);
+}
+
 bool log_enabled(LogLevel level) {
-    std::lock_guard<std::mutex> guard(logger_mutex());
-    if (!logger_slot()) {
-        // 默认行为：INFO 及以上级别输出到 stderr。
-        return level >= LogLevel::Info;
-    }
-    return true;
+    return static_cast<bool>(acquire_logger(level));
 }
 
 void log(LogLevel level, const std::string& msg) {
-    std::function<void(LogLevel, const std::string&)> fn;
-    {
-        std::lock_guard<std::mutex> guard(logger_mutex());
-        fn = logger_slot();
-    }
-    if (fn) {
-        fn(level, msg);
-    } else {
-        default_logger(level, msg);
-    }
+    log(level, log_location{nullptr, nullptr, 0}, msg);
+}
+
+void log(LogLevel level, log_location location, const std::string& msg) {
+    logger_ptr logger = acquire_logger(level);
+    emit(logger, level, location, msg);
 }
 
 } // namespace detail

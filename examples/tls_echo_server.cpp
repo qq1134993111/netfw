@@ -27,9 +27,12 @@ int main(int argc, char** argv) {
     const std::uint16_t port =
         argc > 3 ? static_cast<std::uint16_t>(std::atoi(argv[3])) : 9443;
 
-    netfw::set_logger([](netfw::LogLevel level, const std::string& msg) {
-        std::cout << "[" << netfw::log_level_name(level) << "] " << msg
-                  << std::endl;
+    netfw::set_logger([](netfw::LogLevel level, const std::string& msg,
+                         const char* filename, const char* func,
+                         uint32_t line) {
+        std::cout << "[" << netfw::log_level_name(level) << "] "
+                  << filename << ':' << line << " (" << func << "): "
+                  << msg << std::endl;
     });
 
     netfw::io_context_pool pool(2);

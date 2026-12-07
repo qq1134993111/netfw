@@ -108,6 +108,50 @@ struct ec_box {
 };
 
 // ---------------------------------------------------------------------------
+// 0. 日志：set_logger 回调拿到文件名/函数名/行号
+// ---------------------------------------------------------------------------
+
+#ifndef NETFW_DISABLE_LOG
+static void test_log_location() {
+    std::printf("[test] log location\n");
+
+    std::string msg;
+    std::string file;
+    std::string func;
+    uint32_t line = 0;
+    set_logger([&](LogLevel, const std::string& m, const char* f,
+                   const char* fn, uint32_t l) {
+        msg = m;
+        file = f ? f : "";
+        func = fn ? fn : "";
+        line = l;
+    });
+    NETFW_LOG(LogLevel::Warn, "location probe");
+
+    CHECK(msg == "location probe");
+    CHECK(file.find("test_main.cpp") != std::string::npos);
+    CHECK(func.find("test_log_location") != std::string::npos);
+    CHECK(line > 0);
+
+    // 运行时日志级别：Off 关闭后连 logger 都不调用。
+    CHECK(log_level() == LogLevel::Info);
+    set_log_level(LogLevel::Off);
+    CHECK(log_level() == LogLevel::Off);
+    msg.clear();
+    NETFW_LOG(LogLevel::Error, "suppressed");
+    CHECK(msg.empty());
+    set_log_level(LogLevel::Debug);
+    NETFW_LOG(LogLevel::Debug, "resumed");
+    CHECK(msg == "resumed");
+    set_log_level(LogLevel::Info); // 恢复默认
+
+    // 主线程里恢复静默 logger，避免后续用例输出噪音。
+    set_logger([](LogLevel, const std::string&, const char*, const char*,
+                  uint32_t) {});
+}
+#endif
+
+// ---------------------------------------------------------------------------
 // 1. io_context pool
 // ---------------------------------------------------------------------------
 
@@ -1499,14 +1543,21 @@ int main() {
     static std::mutex log_mutex;
     if (const char* verbose = std::getenv("NETFW_VERBOSE")) {
         (void)verbose;
-        netfw::set_logger([](netfw::LogLevel, const std::string& msg) {
+        netfw::set_logger([](netfw::LogLevel, const std::string& msg,
+                             const char* filename, const char* func,
+                             uint32_t line) {
             std::lock_guard<std::mutex> lock(log_mutex);
-            std::cerr << msg << std::endl;
+            std::cerr << filename << ':' << line << " (" << func << "): "
+                      << msg << std::endl;
         });
     } else {
-        netfw::set_logger([](netfw::LogLevel, const std::string&) {});
+        netfw::set_logger([](netfw::LogLevel, const std::string&, const char*,
+                             const char*, uint32_t) {});
     }
 
+#ifndef NETFW_DISABLE_LOG
+    test_log_location();
+#endif
     test_io_context_pool();
     test_pool_survives_handler_exception();
     test_plain_echo();

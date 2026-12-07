@@ -27,9 +27,12 @@ int main(int argc, char** argv) {
     }
 
     // 把框架日志输出到控制台。
-    netfw::set_logger([](netfw::LogLevel level, const std::string& msg) {
-        std::cout << "[" << netfw::log_level_name(level) << "] " << msg
-                  << std::endl;
+    netfw::set_logger([](netfw::LogLevel level, const std::string& msg,
+                         const char* filename, const char* func,
+                         uint32_t line) {
+        std::cout << "[" << netfw::log_level_name(level) << "] "
+                  << filename << ':' << line << " (" << func << "): "
+                  << msg << std::endl;
     });
 
     netfw::io_context_pool pool(2);

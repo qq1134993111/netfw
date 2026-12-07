@@ -221,13 +221,29 @@ pool.stop();                             // 停止并 join 所有线程
 ### 日志
 
 ```cpp
-netfw::set_logger([](netfw::LogLevel level, const std::string& msg) {
-    std::cout << netfw::log_level_name(level) << ": " << msg << std::endl;
+netfw::set_logger([](netfw::LogLevel level, const std::string& msg,
+                     const char* filename, const char* func, uint32_t line) {
+    std::cout << "[" << netfw::log_level_name(level) << "] "
+              << filename << ':' << line << " (" << func << "): "
+              << msg << std::endl;
 });
 ```
 
+`filename` / `func` 是 `NETFW_LOG` 调用点的编译期字符串字面量，`line` 是行号。
 `LogLevel` 取值为 PascalCase：`Debug` / `Info` / `Warn` / `Error`（原因见下）。库内使用
-`NETFW_LOG(LogLevel::Info, "..." << x)` 输出。
+`NETFW_LOG(LogLevel::Info, "..." << x)` 输出。日志热路径只有一次原子读、没有 mutex；
+默认 stderr 输出自行串行化，自定义 logger 在锁外调用（若它写共享流需自行同步）。
+
+运行时日志级别（默认 `Info`），设为 `Off` 后所有日志直接跳过，连消息都不格式化：
+
+```cpp
+netfw::set_log_level(netfw::LogLevel::Off);  // 关闭所有日志
+netfw::set_log_level(netfw::LogLevel::Info); // 恢复默认
+netfw::set_log_level(netfw::LogLevel::Debug);// 输出调试日志
+```
+
+`LogLevel` 新增 `Off`，其余级别同时作为最低输出阈值（低于它的日志不投递）。
+编译期彻底移除日志仍用 `NETFW_DISABLE_LOG`。
 
 ---
 

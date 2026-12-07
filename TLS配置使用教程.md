@@ -245,8 +245,11 @@ server.set_tls_config(st);
 排查时建议注册日志输出：
 
 ```cpp
-netfw::set_logger([](netfw::LogLevel lv, const std::string& msg) {
-    std::cerr << "[" << netfw::log_level_name(lv) << "] " << msg << "\n";
+netfw::set_logger([](netfw::LogLevel lv, const std::string& msg,
+                     const char* filename, const char* func, uint32_t line) {
+    std::cerr << "[" << netfw::log_level_name(lv) << "] "
+              << filename << ':' << line << " (" << func << "): "
+              << msg << "\n";
 });
 ```
 

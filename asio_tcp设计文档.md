@@ -29,7 +29,9 @@
       - 提供全局或实例级别的日志回调接口：
         ```cpp
         enum class LogLevel { DEBUG, INFO, WARN, ERROR };
-        void set_logger(std::function<void(LogLevel level, const std::string& msg)> logger);
+        void set_logger(std::function<void(LogLevel level, const std::string& msg,
+                                           const char* filename, const char* func,
+                                           uint32_t line)> logger);
         ```
       - 框架内部的连接状态、错误、心跳、超时、内存收缩等关键节点需输出日志。
 
