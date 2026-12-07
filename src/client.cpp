@@ -29,6 +29,8 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl> {
     // ---- 生命周期状态 ----
     bool started = false;
     bool user_stop = false;
+    // 由 atomic_load/store/exchange 自由函数访问（C++17）；用户线程读
+    // （send/is_connected/session()）与 io 线程写并发，禁止普通赋值。
     session_ptr session;
     bool ever_connected = false;
     bool connecting = false;
@@ -63,8 +65,13 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl> {
 
     // ------------------------------------------------------------------
     bool still_current(const session_ptr& sess) {
+        // session 走原子快照；user_stop 仍受 mutex 保护。
+        session_ptr cur =
+            std::atomic_load_explicit(&session, std::memory_order_acquire);
+        if (cur != sess)
+            return false;
         std::lock_guard<std::mutex> lock(mutex);
-        return owner_alive.load() && !user_stop && session == sess;
+        return owner_alive.load() && !user_stop;
     }
 
     void connect_flow_start();
@@ -119,35 +126,29 @@ Client::~Client() {
 }
 
 void Client::set_on_connected(std::function<void()> callback) {
-    std::lock_guard<std::mutex> lock(d_->mutex);
     d_->on_connected = std::move(callback);
 }
 
 void Client::set_on_connect_failed(
     std::function<void(const error_code&, bool will_reconnect)> callback) {
-    std::lock_guard<std::mutex> lock(d_->mutex);
     d_->on_connect_failed = std::move(callback);
 }
 
 void Client::set_on_disconnected(
     std::function<void(const error_code&, bool will_reconnect)> callback) {
-    std::lock_guard<std::mutex> lock(d_->mutex);
     d_->on_disconnected = std::move(callback);
 }
 
 void Client::set_on_data(client_data_callback callback) {
-    std::lock_guard<std::mutex> lock(d_->mutex);
     d_->on_data = std::move(callback);
 }
 
 void Client::set_matcher(matcher_fn matcher) {
-    std::lock_guard<std::mutex> lock(d_->mutex);
     d_->matcher = std::move(matcher);
 }
 
 void Client::set_reconnect(int max_attempts, int interval_ms,
                            reconnect_policy_fn fn) {
-    std::lock_guard<std::mutex> lock(d_->mutex);
     d_->max_reconnect = max_attempts;
     d_->reconnect_interval_ms = interval_ms;
     d_->reconnect_fn = std::move(fn);
@@ -155,34 +156,28 @@ void Client::set_reconnect(int max_attempts, int interval_ms,
 
 void Client::set_heartbeat(int interval_ms, std::string content,
                            heartbeat_content_fn fn) {
-    std::lock_guard<std::mutex> lock(d_->mutex);
     d_->hb_interval_ms = interval_ms;
     d_->hb_content = std::move(content);
     d_->hb_fn = std::move(fn);
 }
 
 void Client::set_recv_timeout(int millis) {
-    std::lock_guard<std::mutex> lock(d_->mutex);
     d_->recv_timeout_ms = millis;
 }
 
 void Client::set_connect_timeout(int millis) {
-    std::lock_guard<std::mutex> lock(d_->mutex);
     d_->connect_timeout_ms = millis;
 }
 
 void Client::set_socket_options(socket_options opts) {
-    std::lock_guard<std::mutex> lock(d_->mutex);
     d_->sock_opts = std::move(opts);
 }
 
 void Client::set_tls_config(tls_config config) {
-    std::lock_guard<std::mutex> lock(d_->mutex);
     d_->tls_cfg = std::move(config);
 }
 
 void Client::set_user_data(void* data) {
-    std::lock_guard<std::mutex> lock(d_->mutex);
     d_->user_data = data;
 }
 
@@ -224,23 +219,19 @@ void Client::stop() {
 }
 
 bool Client::is_connected() const {
-    session_ptr sess;
-    {
-        std::lock_guard<std::mutex> lock(d_->mutex);
-        sess = d_->session;
-    }
+    session_ptr sess = std::atomic_load_explicit(&d_->session,
+                                                std::memory_order_acquire);
     return sess && sess->is_open();
 }
 
 void Client::send(std::string data) {
-    session_ptr sess;
-    {
-        std::lock_guard<std::mutex> lock(d_->mutex);
-        sess = d_->session;
-    }
+    // 原子快照：拿到 shared_ptr 后，即便 io 线程同时摘除 session，
+    // 这份强引用也会让它活到本次 send 结束。
+    session_ptr sess = std::atomic_load_explicit(&d_->session,
+                                                std::memory_order_acquire);
     if (sess) {
-        // 在 mutex 之外：`data` 是私有的按值参数，在这里 move 它
-        // 不可能与其他线程对它的访问竞争。
+        // `data` 是私有的按值参数，在这里 move 它不可能与其他线程
+        // 对它的访问竞争。
         sess->send(std::move(data));
     } else {
         NETFW_LOG(LogLevel::Debug, "client send dropped (no active session)");
@@ -248,11 +239,8 @@ void Client::send(std::string data) {
 }
 
 void Client::send(const std::uint8_t* data, std::size_t len) {
-    session_ptr sess;
-    {
-        std::lock_guard<std::mutex> lock(d_->mutex);
-        sess = d_->session;
-    }
+    session_ptr sess = std::atomic_load_explicit(&d_->session,
+                                                std::memory_order_acquire);
     if (sess)
         sess->send(data, len);
     else
@@ -260,8 +248,7 @@ void Client::send(const std::uint8_t* data, std::size_t len) {
 }
 
 session_ptr Client::session() const {
-    std::lock_guard<std::mutex> lock(d_->mutex);
-    return d_->session;
+    return std::atomic_load_explicit(&d_->session, std::memory_order_acquire);
 }
 
 // ---------------------------------------------------------------------------
@@ -301,18 +288,20 @@ void Client::Impl::do_connect(
     if (!owner_alive.load())
         return;
 
-    session_ptr sess;
+    // 配置/回调在 start() 前已固定，io 线程直接读，不需要 mutex。
+    session_ptr sess = std::make_shared<Session>(*io.load(), nullptr,
+                                                  sock_opts, tls_cfg);
+    sess->set_tls_client_role(true);
+    sess->set_user_data(user_data);
+    if (matcher)
+        sess->set_matcher(matcher);
+    if (recv_timeout_ms > 0)
+        sess->set_recv_timeout(recv_timeout_ms);
+    // connecting 受 mutex 保护；session 走原子快照发布给用户线程。
     {
         std::lock_guard<std::mutex> lock(mutex);
-        sess = std::make_shared<Session>(*io.load(), nullptr, sock_opts, tls_cfg);
-        sess->set_tls_client_role(true);
-        sess->set_user_data(user_data);
-        session = sess;
+        std::atomic_store_explicit(&session, sess, std::memory_order_release);
         connecting = true;
-        if (matcher)
-            sess->set_matcher(matcher);
-        if (recv_timeout_ms > 0)
-            sess->set_recv_timeout(recv_timeout_ms);
     }
 
     // 会话生命周期的回调捕获 weak：会话由 Impl 拥有（`session` 成员），
@@ -344,11 +333,7 @@ void Client::Impl::do_connect(
     });
 
     // 连接超时。
-    int connect_timeout = 0;
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        connect_timeout = connect_timeout_ms;
-    }
+    const int connect_timeout = connect_timeout_ms;
     if (connect_timeout > 0) {
         connect_timer = detail::make_timer(*io.load());
         if (connect_timer)
@@ -451,11 +436,7 @@ void Client::Impl::on_connected_success(const session_ptr& sess) {
         attempts = 0;
     }
     NETFW_LOG(LogLevel::Info, "client connected to " << host << ":" << port);
-    std::function<void()> cb;
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        cb = on_connected;
-    }
+    std::function<void()> cb = on_connected;
     if (cb) {
         try {
             cb();
@@ -489,8 +470,8 @@ void Client::Impl::handle_error(const error_code& ec) {
     {
         std::lock_guard<std::mutex> lock(mutex);
         connecting = false;
-        sess = session;
-        session.reset();
+        sess = std::atomic_exchange_explicit(&session, session_ptr{},
+                                             std::memory_order_acq_rel);
         detail::cancel_timer(connect_timer);
         // 修复 P1-1 / 第二轮评审："抑制会话关闭回调"的决策与其标志写入
         // 在同一个临界区内完成，sess->close() 由同一把锁内读回标志来
@@ -521,14 +502,14 @@ void Client::Impl::session_closed(const error_code& ec) {
 void Client::Impl::session_closed_on_io(const error_code& ec) {
     if (!owner_alive.load())
         return;
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (suppress_session_close) {
-            suppress_session_close = false;
-            return;
-        }
-        session.reset();
+    // suppress_session_close 的写（handle_error / do_user_stop）和读都发生在
+    // 会话的 io 线程上，串行执行，不需要 mutex。session 走原子快照清空。
+    if (suppress_session_close) {
+        suppress_session_close = false;
+        return;
     }
+    std::atomic_store_explicit(&session, session_ptr{},
+                               std::memory_order_release);
     finish_attempt(ec);
 }
 
@@ -543,14 +524,13 @@ void Client::Impl::finish_attempt(const error_code& ec) {
     const bool will = decide_reconnect();
 
     bool was_connected = false;
-    std::function<void(const error_code&, bool)> cb;
     {
         std::lock_guard<std::mutex> lock(mutex);
         was_connected = ever_connected;
         ever_connected = false;
         connecting = false;
-        cb = was_connected ? on_disconnected : on_connect_failed;
     }
+    const auto cb = was_connected ? on_disconnected : on_connect_failed;
     if (cb) {
         try {
             cb(ec, will);
@@ -563,20 +543,18 @@ void Client::Impl::finish_attempt(const error_code& ec) {
 }
 
 bool Client::Impl::decide_reconnect() {
-    int max_a = 0;
-    int interval = 0;
-    Client::reconnect_policy_fn fn;
+    // 重连配置在 start() 前固定；user_stop / attempts 是跨线程状态。
+    const int max_a = max_reconnect;
+    const int interval = reconnect_interval_ms;
+    const Client::reconnect_policy_fn fn = reconnect_fn;
     bool stopped = false;
     int current = 0;
     {
         std::lock_guard<std::mutex> lock(mutex);
         stopped = user_stop;
-        max_a = max_reconnect;
-        interval = reconnect_interval_ms;
-        fn = reconnect_fn;
         current = attempts;
-        last_wait_ms = -1;
     }
+    last_wait_ms = -1; // io 线程独占
     if (stopped)
         return false;
     if (fn) {
@@ -599,15 +577,12 @@ bool Client::Impl::decide_reconnect() {
             return false;
         if (max_a > 0 && current >= max_a)
             return false; // 配置的上限优先于策略 fn 的"想重连"
-        // 修复 NULL-001：last_wait_ms 的所有写入都必须在 mutex 保护下
-        // 进行（schedule_reconnect 在锁内读它）。此前在锁外写构成数据竞争。
+        // decide_reconnect / schedule_reconnect 都在同一个 io 线程上运行，
+        // last_wait_ms 是 io 独占状态，不需要 mutex。
         // 修复 LOGIC-010：负值夹紧到 0（0 表示用默认 interval）。
         if (wait < 0)
             wait = 0;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            last_wait_ms = wait;
-        }
+        last_wait_ms = wait;
         return true;
     }
     if (max_a <= 0)
@@ -616,11 +591,8 @@ bool Client::Impl::decide_reconnect() {
 }
 
 void Client::Impl::schedule_reconnect() {
-    int wait = 0;
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        wait = last_wait_ms > 0 ? last_wait_ms : reconnect_interval_ms;
-    }
+    // 两者都由 io 线程独占访问（配置在 start() 前固定），不需要 mutex。
+    int wait = last_wait_ms > 0 ? last_wait_ms : reconnect_interval_ms;
     // 修复 LOGIC-010：负 interval（用户配置错误）夹紧到 0，避免把负值
     // 传给 steady_timer::expires_after（语义未定义）。
     if (wait < 0)
@@ -661,8 +633,8 @@ void Client::Impl::do_user_stop() {
     bool close_session = false;
     {
         std::lock_guard<std::mutex> lock(mutex);
-        sess = session;
-        session.reset();
+        sess = std::atomic_exchange_explicit(&session, session_ptr{},
+                                             std::memory_order_acq_rel);
         was_connected = ever_connected;
         was_connecting = connecting;
         ever_connected = false;
@@ -682,13 +654,10 @@ void Client::Impl::do_user_stop() {
     // 设计文档 4.1：stop() 触发 on_disconnected(operation_aborted, false)；
     // 连接进行中时 stop 表现为连接失败。
     std::function<void(const error_code&, bool)> cb;
-    if (was_connected) {
-        std::lock_guard<std::mutex> lock(mutex);
+    if (was_connected)
         cb = on_disconnected;
-    } else if (was_connecting) {
-        std::lock_guard<std::mutex> lock(mutex);
+    else if (was_connecting)
         cb = on_connect_failed;
-    }
     if (cb) {
         try {
             cb(net::error::operation_aborted, false);
@@ -704,12 +673,8 @@ void Client::Impl::teardown() {
     detail::cancel_timer(connect_timer);
     detail::cancel_timer(reconnect_timer);
     stop_hb();
-    session_ptr sess;
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        sess = session;
-        session.reset();
-    }
+    session_ptr sess = std::atomic_exchange_explicit(
+        &session, session_ptr{}, std::memory_order_acq_rel);
     if (sess)
         sess->close();
     resolver.reset();
@@ -718,11 +683,7 @@ void Client::Impl::teardown() {
 // ---- 心跳（客户端级，设计文档 4.4）----
 
 void Client::Impl::start_hb() {
-    int interval = 0;
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        interval = hb_interval_ms;
-    }
+    const int interval = hb_interval_ms;
     if (interval <= 0)
         return;
     if (!hb_timer) {
@@ -736,19 +697,11 @@ void Client::Impl::start_hb() {
 void Client::Impl::hb_tick() {
     if (!owner_alive.load())
         return;
-    session_ptr sess;
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        sess = session;
-    }
+    session_ptr sess = std::atomic_load_explicit(&session,
+                                                std::memory_order_acquire);
     if (sess && sess->is_open()) {
-        std::string content;
-        Client::heartbeat_content_fn fn;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            fn = hb_fn;
-            content = hb_content;
-        }
+        std::string content = hb_content;
+        const Client::heartbeat_content_fn fn = hb_fn;
         if (fn) {
             try {
                 content = fn(sess->user_data());
@@ -761,11 +714,7 @@ void Client::Impl::hb_tick() {
             // `content` 是每次心跳的局部副本；move 进队列。
             sess->send(std::move(content));
     }
-    int interval = 0;
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        interval = hb_interval_ms;
-    }
+    const int interval = hb_interval_ms;
     if (interval <= 0 || !owner_alive.load() || !hb_timer)
         return;
     detail::arm_timer(*hb_timer, interval,

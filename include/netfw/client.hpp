@@ -45,7 +45,9 @@ public:
     // 包模式 matcher（设计文档 3.3 模式 2）。为空 = 流模式。
     void set_matcher(matcher_fn matcher);
 
-    // ---- 配置（必须在 start() 之前设置；任何时候调用都安全）----
+    // ---- 配置与回调（必须在 start() 之前设置一次，之后只读）----
+    // io 线程直接读取这些字段、不加锁；因此上面的约束是正确性要求，
+    // start() 之后调用 setter 会构成数据竞争。
     void set_reconnect(int max_attempts, int interval_ms,
                        reconnect_policy_fn fn = {});
     void set_heartbeat(int interval_ms, std::string content,
