@@ -1,6 +1,7 @@
 // netfw/session.cpp - Session 实现（设计文档 2 与 3）
 #include "netfw/session.hpp"
 
+#include "netfw/detail/timer.hpp"
 #include "netfw/detail/transport.hpp"
 #include "netfw/log.hpp"
 #include "netfw/session_manager.hpp"
@@ -383,17 +384,12 @@ void Session::set_recv_timeout(int millis) {
         if (!s) return;
         auto* d = s->d_.get();
         if (millis <= 0) {
-            if (d->recv_timer) {
-                d->recv_timer->cancel();
-                d->recv_timer.reset();
-            }
+            detail::cancel_timer(d->recv_timer);
             return;
         }
         if (d->state.load(std::memory_order_acquire) == SessionState::Connected &&
             d->reading.load()) {
-            if (!d->recv_timer)
-                d->recv_timer = std::make_unique<net::steady_timer>(d->io);
-            d->arm_recv_timer();
+            d->arm_recv_timer(); // 定时器由 arm_recv_timer 按需创建
         }
     });
 }
@@ -420,17 +416,12 @@ void Session::set_heartbeat(int millis, std::string content) {
             d->hb_content_snapshot = d->hb_content;
         }
         if (millis <= 0) {
-            if (d->hb_timer) {
-                d->hb_timer->cancel();
-                d->hb_timer.reset();
-            }
+            detail::cancel_timer(d->hb_timer);
             return;
         }
         if (d->state.load(std::memory_order_acquire) == SessionState::Connected &&
             d->reading.load()) {
-            if (!d->hb_timer)
-                d->hb_timer = std::make_unique<net::steady_timer>(d->io);
-            d->arm_hb_timer();
+            d->arm_hb_timer(); // 定时器由 arm_hb_timer 按需创建
         }
     });
 }
@@ -581,12 +572,22 @@ void Session::Impl::on_read_some_done(Session& owner, const error_code& ec,
     // 中统一取消。
     if (consume_n == 0) {
         auto self = owner.shared_from_this();
-        if (!resume_timer)
-            resume_timer = std::make_unique<net::steady_timer>(io);
-        resume_timer->expires_after(
-            std::chrono::milliseconds(kHalfPacketResumeDelayMs));
+        if (!resume_timer) {
+            resume_timer = detail::make_timer(io);
+            if (!resume_timer) {
+                // 没有定时器就排不出延迟重读。与其让会话静默僵死
+                //（状态还是 Connected，对端却再也收不到响应），不如带
+                // 错误关闭——至少 on_close 能看到原因。
+                NETFW_LOG(LogLevel::Error, "session " << owner.id_
+                    << " resume timer unavailable, closing");
+                close_internal(net::error::no_memory);
+                return;
+            }
+        }
         // timer 建在 `io` 上，handler 本来就在本线程，直接续读。
-        resume_timer->async_wait([self](const error_code& tec) {
+        if (!detail::arm_timer(*resume_timer, kHalfPacketResumeDelayMs,
+                "session half-packet resume",
+                [self](const error_code& tec) {
             if (tec)
                 return; // 已取消（会话关闭）
             if (self->d_->state.load(std::memory_order_acquire) ==
@@ -594,7 +595,12 @@ void Session::Impl::on_read_some_done(Session& owner, const error_code& ec,
                 !self->d_->transport || !self->d_->buf)
                 return;
             self->d_->do_read(*self);
-        });
+        })) {
+            NETFW_LOG(LogLevel::Error, "session " << owner.id_
+                << " resume timer arm failed, closing");
+            close_internal(net::error::no_memory);
+            return;
+        }
         return;
     }
     do_read(owner);
@@ -777,18 +783,12 @@ void Session::Impl::close_internal(const error_code& ec) {
         return;
     NETFW_LOG(LogLevel::Info, "session closing: " << (ec ? ec.message()
                                                          : std::string("ok")));
-    if (recv_timer) {
-        recv_timer->cancel();
-        recv_timer.reset();
-    }
-    if (hb_timer) {
-        hb_timer->cancel();
-        hb_timer.reset();
-    }
-    if (resume_timer) {
-        resume_timer->cancel();
-        resume_timer.reset();
-    }
+    // 关闭路径不能因为取消失败而中断：下面还有 socket 关闭和 on_closed
+    // 通知，漏掉任何一个都会让会话卡在 Closed 状态、泄漏且不上报。
+    // cancel_timer 内部用错误码重载并忽略错误。
+    detail::cancel_timer(recv_timer);
+    detail::cancel_timer(hb_timer);
+    detail::cancel_timer(resume_timer);
     {
         std::lock_guard<std::mutex> lock(send_mutex);
         send_queue.clear();
@@ -827,21 +827,26 @@ void Session::Impl::arm_recv_timer() {
     const int ms = recv_timeout_ms.load();
     if (ms <= 0)
         return;
-    if (!recv_timer)
-        recv_timer = std::make_unique<net::steady_timer>(io);
-    recv_timer->cancel(); // 丢弃之前的挂起等待（如果有）
-    recv_timer->expires_after(std::chrono::milliseconds(ms));
+    if (!recv_timer) {
+        recv_timer = detail::make_timer(io);
+        if (!recv_timer)
+            return; // 降级：本会话没有接收超时
+    }
     auto weak = weak_self;
     // 捕获 weak_self 而不是 `this`：已取消的 timer 仍会派发其 handler
     //（带 operation_aborted），该派发可能与 ~Impl 竞争。weak 守卫使迟到
     // 的触发变成 no-op。timer 建在 `io` 上，handler 本来就在本线程，
     // 直接处理即可。
-    recv_timer->async_wait([weak](const error_code& ec) {
-        if (ec)
-            return; // 已取消 / 已关闭
-        if (auto s = weak.lock())
-            s->d_->on_recv_timeout();
-    });
+    // arm_timer 内部收口了异常（asio 的 expires_after 没有错误码重载，
+    // 见 detail/timer.hpp）；失败只意味着本会话没有接收超时，不会让当前
+    // completion handler 半途中断。
+    detail::arm_timer(*recv_timer, ms, "session recv timer",
+        [weak](const error_code& ec) {
+            if (ec)
+                return; // 已取消 / 已关闭
+            if (auto s = weak.lock())
+                s->d_->on_recv_timeout();
+        });
 }
 
 void Session::Impl::on_recv_timeout() {
@@ -855,17 +860,20 @@ void Session::Impl::arm_hb_timer() {
     const int ms = hb_interval_ms.load();
     if (ms <= 0)
         return;
-    if (!hb_timer)
-        hb_timer = std::make_unique<net::steady_timer>(io);
-    hb_timer->expires_after(std::chrono::milliseconds(ms));
+    if (!hb_timer) {
+        hb_timer = detail::make_timer(io);
+        if (!hb_timer)
+            return; // 降级：本会话没有心跳
+    }
     auto weak = weak_self;
     // 捕获 weak_self 而非 `this`——见 arm_recv_timer()。
-    hb_timer->async_wait([weak](const error_code& ec) {
-        if (ec)
-            return;
-        if (auto s = weak.lock())
-            s->d_->hb_fire();
-    });
+    detail::arm_timer(*hb_timer, ms, "session heartbeat timer",
+        [weak](const error_code& ec) {
+            if (ec)
+                return;
+            if (auto s = weak.lock())
+                s->d_->hb_fire();
+        });
 }
 
 void Session::Impl::hb_fire() {

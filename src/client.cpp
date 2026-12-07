@@ -1,6 +1,7 @@
 // netfw/client.cpp - 客户端实现（设计文档 4）
 #include "netfw/client.hpp"
 
+#include "netfw/detail/timer.hpp"
 #include "netfw/io_context_pool.hpp"
 #include "netfw/log.hpp"
 
@@ -350,13 +351,17 @@ void Client::Impl::do_connect(
         connect_timeout = connect_timeout_ms;
     }
     if (connect_timeout > 0) {
-        connect_timer = std::make_unique<net::steady_timer>(*io.load());
-        connect_timer->expires_after(std::chrono::milliseconds(connect_timeout));
-        connect_timer->async_wait([d = shared_from_this()](const error_code& ec) {
-            if (ec || !d->owner_alive.load())
-                return;
-            d->on_connect_timeout();
-        });
+        connect_timer = detail::make_timer(*io.load());
+        if (connect_timer) {
+            // 定时器失败只降级：没有连接超时，但连接流程继续。
+            detail::arm_timer(*connect_timer, connect_timeout,
+                "client connect timeout",
+                [d = shared_from_this()](const error_code& ec) {
+                    if (ec || !d->owner_alive.load())
+                        return;
+                    d->on_connect_timeout();
+                });
+        }
     }
 
     std::vector<net::ip::tcp::endpoint> endpoints(results.begin(),
@@ -490,10 +495,7 @@ void Client::Impl::handle_error(const error_code& ec) {
         connecting = false;
         sess = session;
         session.reset();
-        if (connect_timer) {
-            connect_timer->cancel();
-            connect_timer.reset();
-        }
+        detail::cancel_timer(connect_timer);
         // 修复 P1-1 / 第二轮评审："抑制会话关闭回调"的决策与其标志写入
         // 在同一个临界区内完成，sess->close() 由同一把锁内读回标志来
         // 门控。如果在锁外重新检查 state()，会留下一个窗口，并发的
@@ -628,32 +630,33 @@ void Client::Impl::schedule_reconnect() {
     if (wait < 0)
         wait = 0;
     NETFW_LOG(LogLevel::Info, "client will reconnect in " << wait << " ms");
-    reconnect_timer = std::make_unique<net::steady_timer>(*io.load());
-    reconnect_timer->expires_after(std::chrono::milliseconds(wait));
-    reconnect_timer->async_wait([d = shared_from_this()](const error_code& ec) {
-        if (ec || !d->owner_alive.load())
-            return;
-        bool go = false;
-        {
-            std::lock_guard<std::mutex> lock(d->mutex);
-            go = d->started && !d->user_stop;
+    reconnect_timer = detail::make_timer(*io.load());
+    if (reconnect_timer) {
+        if (!detail::arm_timer(*reconnect_timer, wait, "client reconnect",
+                [d = shared_from_this()](const error_code& ec) {
+                    if (ec || !d->owner_alive.load())
+                        return;
+                    bool go = false;
+                    {
+                        std::lock_guard<std::mutex> lock(d->mutex);
+                        go = d->started && !d->user_stop;
+                    }
+                    if (go)
+                        d->connect_flow_start();
+                })) {
+            // 排不上重连：重连链条就此中断，必须留痕（否则客户端静默
+            // 停在断开状态，业务侧只看到一次 on_disconnected）。
+            NETFW_LOG(LogLevel::Error, "client reconnect timer unavailable, "
+                "reconnect chain stopped");
         }
-        if (go)
-            d->connect_flow_start();
-    });
+    }
 }
 
 void Client::Impl::do_user_stop() {
     if (!owner_alive.load())
         return;
-    if (connect_timer) {
-        connect_timer->cancel();
-        connect_timer.reset();
-    }
-    if (reconnect_timer) {
-        reconnect_timer->cancel();
-        reconnect_timer.reset();
-    }
+    detail::cancel_timer(connect_timer);
+    detail::cancel_timer(reconnect_timer);
     stop_hb();
 
     session_ptr sess;
@@ -702,14 +705,8 @@ void Client::Impl::do_user_stop() {
 
 void Client::Impl::teardown() {
     owner_alive.store(false);
-    if (connect_timer) {
-        connect_timer->cancel();
-        connect_timer.reset();
-    }
-    if (reconnect_timer) {
-        reconnect_timer->cancel();
-        reconnect_timer.reset();
-    }
+    detail::cancel_timer(connect_timer);
+    detail::cancel_timer(reconnect_timer);
     stop_hb();
     session_ptr sess;
     {
@@ -732,8 +729,11 @@ void Client::Impl::start_hb() {
     }
     if (interval <= 0)
         return;
-    if (!hb_timer)
-        hb_timer = std::make_unique<net::steady_timer>(*io.load());
+    if (!hb_timer) {
+        hb_timer = detail::make_timer(*io.load());
+        if (!hb_timer)
+            return; // 降级：没有心跳
+    }
     hb_tick();
 }
 
@@ -772,19 +772,16 @@ void Client::Impl::hb_tick() {
     }
     if (interval <= 0 || !owner_alive.load() || !hb_timer)
         return;
-    hb_timer->expires_after(std::chrono::milliseconds(interval));
-    hb_timer->async_wait([d = shared_from_this()](const error_code& ec) {
-        if (ec || !d->owner_alive.load())
-            return;
-        d->hb_tick();
-    });
+    detail::arm_timer(*hb_timer, interval, "client heartbeat",
+        [d = shared_from_this()](const error_code& ec) {
+            if (ec || !d->owner_alive.load())
+                return;
+            d->hb_tick();
+        });
 }
 
 void Client::Impl::stop_hb() {
-    if (hb_timer) {
-        hb_timer->cancel();
-        hb_timer.reset();
-    }
+    detail::cancel_timer(hb_timer);
 }
 
 } // namespace netfw
