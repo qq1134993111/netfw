@@ -120,6 +120,14 @@ public:
     void set_user_data(void* data);
 
     // ---- 单会话调优（设计文档 5.3）------------------------------
+    // 流模式下单次异步读最多向内部 streambuf 准备多少字节（默认 64 KiB）。
+    // 0 表示恢复默认；超出 [512 B, 1 MiB] 会被夹紧。
+    // 注意：**不影响包模式**——matcher 路径走 asio::async_read_until，
+    // 读取量由 asio 自己决定（至少 512、封顶 64 KiB）。
+    // 可从任意线程调用；transport 已建立时立即生效，只影响之后发起的读。
+    void set_read_chunk(std::size_t bytes);
+    std::size_t read_chunk() const;
+
     // 接收超时（毫秒）；0 表示禁用。窗口内没有数据到达时以
     // net::error::timed_out 触发关闭。
     void set_recv_timeout(int millis);

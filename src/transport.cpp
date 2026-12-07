@@ -1,6 +1,8 @@
 // netfw/detail/transport.cpp - 内部 socket/TLS 抽象实现
 #include "netfw/detail/transport.hpp"
 
+#include <atomic>
+
 #ifdef NETFW_HAS_TLS
 #include <openssl/ssl.h> // SSL_shutdown：单向 close_notify，不等待对端
 #endif
@@ -9,8 +11,6 @@ namespace netfw {
 namespace detail {
 
 namespace {
-
-constexpr std::size_t kMaxReadChunk = 64 * 1024;
 
 // 把用户 matcher 包装成 asio 的 match-condition 函数对象。
 // is_match_condition<> 接受暴露 result_type 的函数对象。
@@ -31,10 +31,8 @@ void invoke_read_until(Stream& stream, streambuf& buf, const matcher_fn& matcher
         [handler](const error_code& ec, std::size_t n) { handler(ec, n); });
 }
 
-// 修复 LOGIC-024 / LOGIC-026 的后续简化：启动异步读时如果 asio 抛异常
-//（实际几乎只有 bad_alloc 一种），这里不再把它包装成 handler 回调转发给
-// 会话层——上层 do_read() 直接 catch，记日志并关闭会话。少一次跨上下文
-// 投递，也不用再维护"handler 必须在 io_context 上被调用"的异步契约。
+// 把外部可设置的值收敛到 [kMinReadChunk, kMaxReadChunk]（实现在头文件里，
+// Session 侧也要用它做同样的夹紧）。
 
 } // namespace
 
@@ -46,12 +44,15 @@ public:
     net::ip::tcp::socket& socket() override { return socket_; }
     bool is_tls() const override { return false; }
 
+    void set_read_chunk(std::size_t bytes) override {
+        read_chunk_.store(clamp_read_chunk(bytes), std::memory_order_relaxed);
+    }
+
     void async_read_some(streambuf& buf, read_handler handler) override {
         // 注意：basic_stream_socket::async_read_some 不会自动 commit 到
         // streambuf；由会话级 handler 负责 commit 返回的字节数。
-        // 启动阶段抛异常不在这里处理：交给 Session 层 catch 后关闭会话。
         socket_.async_read_some(
-            buf.prepare(kMaxReadChunk),
+            buf.prepare(read_chunk_.load(std::memory_order_relaxed)),
             [handler](const error_code& ec, std::size_t n) { handler(ec, n); });
     }
 
@@ -75,6 +76,7 @@ public:
 
 private:
     net::ip::tcp::socket socket_;
+    std::atomic<std::size_t> read_chunk_{kDefaultReadChunk};
 };
 
 std::unique_ptr<Transport> make_plain_transport(net::ip::tcp::socket&& socket) {
@@ -94,12 +96,15 @@ public:
     net::ip::tcp::socket& socket() override { return stream_->next_layer(); }
     bool is_tls() const override { return true; }
 
+    void set_read_chunk(std::size_t bytes) override {
+        read_chunk_.store(clamp_read_chunk(bytes), std::memory_order_relaxed);
+    }
+
     void async_read_some(streambuf& buf, read_handler handler) override {
         // ssl::stream 只接受可变缓冲区序列；commit 到 streambuf 由
         // 会话级 handler 完成。
-        // 启动阶段抛异常不在这里处理：交给 Session 层 catch 后关闭会话。
         stream_->async_read_some(
-            buf.prepare(kMaxReadChunk),
+            buf.prepare(read_chunk_.load(std::memory_order_relaxed)),
             [handler](const error_code& ec, std::size_t n) { handler(ec, n); });
     }
 
@@ -141,6 +146,7 @@ private:
     // stream 先销毁，绝不会比它的 context 活得久。
     std::unique_ptr<net::ssl::context> context_;
     std::unique_ptr<net::ssl::stream<net::ip::tcp::socket>> stream_;
+    std::atomic<std::size_t> read_chunk_{kDefaultReadChunk};
     bool as_client_;
 };
 

@@ -99,6 +99,10 @@ struct Session::Impl {
     // "排空已调度但还没跑"这个窗口仍然需要一个标志来兜住。
     std::atomic<bool> writing{false};
 
+    // 流模式下单次读的块大小（见 Session::set_read_chunk）。用 atomic：
+    // setter 可从任意线程调用，attach_socket / transport 在 io 线程读取。
+    std::atomic<std::size_t> read_chunk{detail::kDefaultReadChunk};
+
     // ---- 定时器 ----
     std::unique_ptr<net::steady_timer> recv_timer;
     std::unique_ptr<net::steady_timer> hb_timer;
@@ -198,6 +202,12 @@ void Session::attach_socket(net::ip::tcp::socket&& socket) {
     {
         d_->transport = detail::make_plain_transport(std::move(socket));
     }
+
+    // 应用可能在 attach 之前设置的读取块大小（set_read_chunk 早于 transport
+    // 建立时只写了原子变量）。
+    if (d_->transport)
+        d_->transport->set_read_chunk(
+            d_->read_chunk.load(std::memory_order_relaxed));
 
     d_->state.store(SessionState::Connected, std::memory_order_release);
     NETFW_LOG(LogLevel::Info, "session " << id_ << " attached (tls="
@@ -385,6 +395,22 @@ void* Session::user_data() const {
 
 void Session::set_user_data(void* data) {
     d_->user_data.store(data);
+}
+
+void Session::set_read_chunk(std::size_t bytes) {
+    bytes = detail::clamp_read_chunk(bytes);
+    d_->read_chunk.store(bytes, std::memory_order_relaxed);
+    // transport 在 attach_socket 里创建，然后把 state 置为 Connected（release），
+    // 所以这里用 acquire 读 state 之后再取 transport 是安全的——与 send()
+    // 的发布/订阅模式相同。尚未 attach 时值只在原子变量里，attach_socket
+    // 会负责应用。
+    if (d_->state.load(std::memory_order_acquire) == SessionState::Connected &&
+        d_->transport)
+        d_->transport->set_read_chunk(bytes);
+}
+
+std::size_t Session::read_chunk() const {
+    return d_->read_chunk.load(std::memory_order_relaxed);
 }
 
 void Session::set_recv_timeout(int millis) {
