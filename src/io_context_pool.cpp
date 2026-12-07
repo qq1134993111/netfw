@@ -15,11 +15,25 @@ io_context_pool::io_context_pool(std::size_t threads) {
     }
     contexts_.reserve(threads);
     for (std::size_t i = 0; i < threads; ++i)
-        contexts_.push_back(std::make_unique<net::io_context>());
+        contexts_.push_back(std::make_unique<pool_context>());
 }
 
 io_context_pool::~io_context_pool() {
     stop();
+    // 两阶段销毁（见 io_context_pool.hpp 中 pool_context 的说明）。
+    // ~io_context 的语义是"shutdown 销毁队列中的 handler，destroy 释放
+    // service"。逐个析构时，先死的上下文已经释放了 socket service，而后死
+    // 的上下文才在 shutdown 里销毁队列中的 teardown handler——这些 handler
+    // 持有 Server/Client 的 Impl，释放它会连带析构会话及其 socket（socket
+    // 的归属上下文由 do_accept 轮询选定，可能正是前者），于是访问到已释放
+    // 的 service。这里先把所有上下文的 handler 统统销毁（此阶段 service 都
+    // 还活着），再统一释放 service。
+    // 第二阶段之后各上下文的 service 链表已空，随后 ~io_context 再次调用
+    // shutdown()/destroy() 都是 no-op。
+    for (auto& ctx : contexts_)
+        ctx->shutdown();
+    for (auto& ctx : contexts_)
+        ctx->destroy();
 }
 
 void io_context_pool::start() {

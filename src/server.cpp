@@ -206,18 +206,27 @@ void Server::Impl::do_accept() {
     if (!alive.load() || !listening.load() || !acceptor)
         return;
 
-    auto socket = std::make_shared<net::ip::tcp::socket>(*accept_io.load());
+    // 关键：目标 io_context 必须在 accept 之前选定，新 socket 直接用它构造。
+    // asio 的 I/O 对象在构造时就把执行上下文固化进自己的 executor，之后
+    // 一路 move（attach_socket → Transport）也不会换绑。如果用 accept_io
+    // 构造，新连接的所有读写都会注册在 accept_io 的反应堆上、completion
+    // 也派发回 accept_io，池的轮询分发就只剩"会话对象挂在别的线程"这一层，
+    // 反而为每次 I/O 完成多付出一次跨线程跳转。
+    const std::size_t idx = pool.next_index();
+    auto socket = std::make_shared<net::ip::tcp::socket>(pool.at(idx));
+
     acceptor->async_accept(
-        *socket, [d = shared_from_this(), socket](const error_code& ec) {
+        *socket, [d = shared_from_this(), socket, idx](const error_code& ec) {
             if (!d->alive.load())
                 return;
             if (!ec) {
                 // 修复 P1-3：accept 成功时重置错误计数
                 d->consecutive_accept_errors.store(0);
                 if (d->listening.load()) {
-                    // 把新连接分发到池中的某个 io_context
-                    // （轮询，设计文档 5.1）。
-                    const std::size_t idx = d->pool.next_index();
+                    // 这一跳无法省掉：accept 的 completion 总是派发在
+                    // acceptor 的 executor（accept_io）上，而会话状态机
+                    // 必须从它自己的 io 线程起步。好在它是每连接一次，
+                    // 不是每 I/O 一次（socket 已经绑在目标上下文上了）。
                     net::post(d->pool.at(idx), [d, socket, idx] {
                         d->setup_session(std::move(*socket), d->pool.at(idx));
                     });

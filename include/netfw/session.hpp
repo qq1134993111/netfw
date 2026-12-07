@@ -35,10 +35,13 @@ using client_data_callback =
     std::function<std::int32_t(const std::uint8_t*, std::size_t)>;
 
 // 同时表示客户端连接与服务端会话的统一对象。所有内部读/写/定时器工作
-// 都绑定在同一个 io_context 上（设计文档 7.1）；由于 io_context_pool 每个
-// io_context 只由一个线程运行，asio 的 completion 派发已经串行化了回调
-// ——不使用 strand（见 src/session.cpp 中的串行化说明）。
-// send() 可以从任意线程调用；数据入队到由 send_mutex 保护的异步发送队列。
+// 都绑定在同一个 io_context 上（设计文档 7.1）——socket 在创建时就与该
+// io_context 绑定（服务端由 Server 在 accept 之前选定目标上下文，客户端
+// 用自己的上下文）。由于 io_context_pool 每个 io_context 只由一个线程运行，
+// asio 的 completion 派发已经串行化了回调——既不使用 strand，也不需要把
+// handler post 回自己（见 src/session.cpp 中的串行化说明）。
+// send()/start()/close() 及各个 setter 可以从任意线程调用：已在会话 io
+// 线程上时就地执行，否则投递。数据入队到由 send_mutex 保护的异步发送队列。
 class Session : public std::enable_shared_from_this<Session> {
 public:
     // `tls` 选择传输方式；`mgr`（可选；客户端会话传空）把会话注册到管理器
@@ -54,6 +57,10 @@ public:
     // ---- 生命周期 -------------------------------------------------------
     // 挂接一个已 accept 的 socket（服务端侧）；客户端侧的打开+连接
     // 由 Client 负责。
+    // 约束：socket 必须是用本会话的 io_context 构造的。asio 的 I/O 对象
+    // 在构造时就把执行上下文固化进 executor，move 不会换绑；传进来一个
+    // 绑在别的 io_context 上的 socket，会让它的反应堆注册和 completion
+    // 派发都留在那个上下文里，会话的串行化前提（见类注释）随之失效。
     void attach_socket(net::ip::tcp::socket&& socket);
 
     // 启动接收循环和定时器（接收超时 / 心跳）。

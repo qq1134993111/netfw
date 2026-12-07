@@ -6,6 +6,7 @@
 #include "netfw/session_manager.hpp"
 
 #include <atomic>
+#include <cassert>
 #include <chrono>
 #include <deque>
 #include <limits>
@@ -44,13 +45,15 @@ struct Session::Impl {
 
     net::io_context& io;
     // 串行化说明（替代原先的每会话 strand）：
-    // Session 的每个异步操作都绑定在这一个 io_context 上，而
-    // io_context_pool 保证每个 io_context 只由一个工作线程运行
-    // （见 io_context_pool.hpp 的 INVARIANT）。asio 在运行 io_context
-    // 的线程上派发 completion handler，因此一个会话的所有读/写/定时器
-    // 回调本来就在那一个线程上串行执行——把它们 post 回 `io` 仍然在
-    // 同一线程，不需要 strand。切勿在多个线程上 run 同一个 io_context，
-    // 除非在这里重新引入 strand（或等效的串行化机制）。
+    // Session 的每个异步操作都绑定在这一个 io_context 上——socket 在
+    // 创建时就用它构造（服务端见 Server::Impl::do_accept，客户端见
+    // Client::Impl::do_connect），定时器也用它——而 io_context_pool 保证
+    // 每个 io_context 只由一个工作线程运行（见 io_context_pool.hpp 的
+    // INVARIANT）。asio 在运行 io_context 的线程上派发 completion
+    // handler，因此一个会话的所有读/写/定时器回调本来就在那一个线程上
+    // 串行执行，不需要 strand，也不需要再 post 回自己切一次线程。
+    // 切勿在多个线程上 run 同一个 io_context，除非在这里重新引入 strand
+    //（或等效的串行化机制）。
     std::weak_ptr<SessionManager> mgr; // 未被管理时为空（客户端侧）
     socket_options opts;
     tls_config tls;
@@ -136,6 +139,14 @@ Session::~Session() = default;
 
 void Session::attach_socket(net::ip::tcp::socket&& socket) {
     d_->weak_self = weak_from_this();
+#ifndef NDEBUG
+    // 调试期校验（约束见 session.hpp）：socket 必须绑定在本会话的
+    // io_context 上。asio 的执行上下文在 I/O 对象构造时固化，move 不会
+    // 换绑；传进来一个绑在别处的 socket，它的反应堆注册和 completion
+    // 派发都会留在那个上下文里，会话的串行化前提随之失效。
+    assert(static_cast<const void*>(&socket.get_executor().context()) ==
+           static_cast<const void*>(&d_->io));
+#endif
     // 修复 ERR-002：socket_options::apply 的返回值此前被丢弃，TCP_NODELAY
     // / SO_KEEPALIVE 设置失败会被静默忽略。现在记录日志（不拒绝会话——
     // 这些是性能/保活优化，失败不应阻断连接，但必须可见）。
@@ -185,7 +196,10 @@ void Session::attach_socket(net::ip::tcp::socket&& socket) {
 void Session::start() {
     d_->weak_self = weak_from_this();
     auto weak = weak_from_this();
-    net::post(d_->io, [weak] {
+    // dispatch 而不是 post：从会话自己的 io 线程调用时（Server 的
+    // setup_session、Client 的 on_connected_success 都是）直接就地执行，
+    // 不再多绕一圈事件循环；从其他线程调用时行为与 post 相同。
+    net::dispatch(d_->io, [weak] {
         auto s = weak.lock();
         if (!s) return;
         auto* d = s->d_.get();
@@ -210,7 +224,9 @@ void Session::start() {
 
 void Session::close() {
     auto weak = weak_from_this();
-    net::post(d_->io, [weak] {
+    // dispatch：已在 io 线程上（例如从 on_data / on_close 回调里关闭会话）
+    // 就地关闭；其他线程调用时等价于 post，仍然安全。
+    net::dispatch(d_->io, [weak] {
         if (auto s = weak.lock())
             s->d_->close_internal(net::error::operation_aborted);
     });
@@ -249,10 +265,12 @@ void Session::send(std::string data) {
         }
     }
     if (kick) {
-        // 与 buffer 重载相同的 weak_ptr 模式：post 出去的任务可能比
+        // 与 buffer 重载相同的 weak_ptr 模式：投递出去的任务可能比
         // Session 活得久，绝不从其中持有强引用。
+        // dispatch：从 io 线程上的回调里调用 send()（最常见的回声场景）
+        // 时同步启动写，省掉一次事件循环往返。
         auto weak = weak_from_this();
-        net::post(d->io, [weak] {
+        net::dispatch(d->io, [weak] {
             if (auto s = weak.lock())
                 s->d_->do_write(*s);
         });
@@ -278,8 +296,9 @@ void Session::send(const std::uint8_t* data, std::size_t len) {
         }
     }
     if (kick) {
+        // 同上：已在 io 线程上时直接开写，否则投递。
         auto weak = weak_from_this();
-        net::post(d->io, [weak] {
+        net::dispatch(d->io, [weak] {
             if (auto s = weak.lock())
                 s->d_->do_write(*s);
         });
@@ -357,7 +376,9 @@ void Session::set_user_data(void* data) {
 void Session::set_recv_timeout(int millis) {
     d_->recv_timeout_ms.store(millis);
     auto weak = weak_from_this();
-    net::post(d_->io, [weak, millis] {
+    // 配置写入必须归位到 io 线程（timer 归它独占）；dispatch 让
+    // 从 on_connect 之类的回调里调用时直接生效。
+    net::dispatch(d_->io, [weak, millis] {
         auto s = weak.lock();
         if (!s) return;
         auto* d = s->d_.get();
@@ -386,7 +407,8 @@ void Session::set_heartbeat(int millis, std::string content) {
     auto weak = weak_from_this();
     // 修复 RACE-001（方案 A）：hb_content 的写入也在 io 线程完成，
     // 与 hb_fire / heartbeat_content() 的读取串行，无需互斥。
-    net::post(d_->io, [weak, millis, content = std::move(content)] {
+    // dispatch 而非 post：从 on_connect 回调里设置心跳时就地生效。
+    net::dispatch(d_->io, [weak, millis, content = std::move(content)] {
         auto s = weak.lock();
         if (!s) return;
         auto* d = s->d_.get();
@@ -427,9 +449,10 @@ std::string Session::heartbeat_content() const {
 void Session::set_shrink_policy(std::size_t threshold, int below_count) {
     // 修复 THREAD-001：shrink_threshold / shrink_below_count 是普通字段，
     // io 线程在 maybe_shrink 中每条消息都读。此前在调用者线程无同步写，
-    // 构成数据竞争。改为 post 到 io 线程写入。
+    // 构成数据竞争。改为归位到 io 线程写入（dispatch：已在 io 线程时
+    // 就地写）。
     auto weak = weak_from_this();
-    net::post(d_->io, [weak, threshold, below_count] {
+    net::dispatch(d_->io, [weak, threshold, below_count] {
         if (auto s = weak.lock()) {
             s->d_->shrink_threshold = threshold;
             s->d_->shrink_below_count = below_count;
@@ -452,22 +475,19 @@ void Session::Impl::do_read(Session& owner) {
     // IOCP 的完成回调会对已释放的 SSL 对象执行 SSL_read（use-after-free /
     // 访问违规）。
     auto self = owner.shared_from_this();
-    // 捕获 io_context 指针（稳定：由池拥有，比任何 Session 都长寿），
-    // 而不是 strand 副本或 `this`。
-    net::io_context* io_ptr = &io;
+    // 不再 post 回 `io`：socket 在创建时就绑定了本会话的 io_context，
+    // completion 本来就在本线程派发，这一跳纯属多余。asio 保证 handler
+    // 不会在 async_read_some / async_read_until 的调用栈内被调用
+    //（即使操作立即完成也是"等价于 post"），因此这里不会自我递归。
     if (matcher) {
         transport->async_read_until(*buf, matcher,
-            [self, io_ptr](const error_code& ec, std::size_t n) {
-                net::post(*io_ptr, [self, ec, n] {
-                    self->d_->on_read_until_done(*self, ec, n);
-                });
+            [self](const error_code& ec, std::size_t n) {
+                self->d_->on_read_until_done(*self, ec, n);
             });
     } else {
         transport->async_read_some(*buf,
-            [self, io_ptr](const error_code& ec, std::size_t n) {
-                net::post(*io_ptr, [self, ec, n] {
-                    self->d_->on_read_some_done(*self, ec, n);
-                });
+            [self](const error_code& ec, std::size_t n) {
+                self->d_->on_read_some_done(*self, ec, n);
             });
     }
 }
@@ -561,21 +581,19 @@ void Session::Impl::on_read_some_done(Session& owner, const error_code& ec,
     // 中统一取消。
     if (consume_n == 0) {
         auto self = owner.shared_from_this();
-        net::io_context* io_ptr = &io;
         if (!resume_timer)
             resume_timer = std::make_unique<net::steady_timer>(io);
         resume_timer->expires_after(
             std::chrono::milliseconds(kHalfPacketResumeDelayMs));
-        resume_timer->async_wait([self, io_ptr](const error_code& tec) {
+        // timer 建在 `io` 上，handler 本来就在本线程，直接续读。
+        resume_timer->async_wait([self](const error_code& tec) {
             if (tec)
                 return; // 已取消（会话关闭）
-            net::post(*io_ptr, [self] {
-                if (self->d_->state.load(std::memory_order_acquire) ==
-                        SessionState::Closed ||
-                    !self->d_->transport || !self->d_->buf)
-                    return;
-                self->d_->do_read(*self);
-            });
+            if (self->d_->state.load(std::memory_order_acquire) ==
+                    SessionState::Closed ||
+                !self->d_->transport || !self->d_->buf)
+                return;
+            self->d_->do_read(*self);
         });
         return;
     }
@@ -714,9 +732,8 @@ void Session::Impl::do_write(Session& owner) {
     //   抛出/重试循环中空转。
     // - do_write 通过重新 post 而不是递归调用：持续失败不能增长调用栈。
     //   do_write() 自己处理空队列的情况，所以无条件重新 post 是安全的。
-    // 为 completion handler 捕获 io_context 指针：写完成由 socket 操作
-    // 派发，Session 通过 `self` 保活，但通过稳定指针 post 可以避免
-    // handler 内部对 Impl 生命周期的任何依赖。
+    // 只有启动失败路径（catch 块）还需要 io_context 指针：那里必须 post
+    // 而不是直接递归——持续失败时递归会让调用栈无限增长。
     net::io_context* io_ptr = &io;
     auto on_write_start_failure = [this, &owner, self, io_ptr](const char* what) {
         NETFW_LOG(LogLevel::Error, "session " << owner.id_
@@ -734,18 +751,19 @@ void Session::Impl::do_write(Session& owner) {
     try {
         transport->async_write(
             net::const_buffer(msg->data(), msg->size()),
-            [self, msg, io_ptr](const error_code& ec) {
-                net::post(*io_ptr, [self, ec] {
-                    auto* d = self->d_.get();
-                    if (ec && ec != net::error::operation_aborted) {
-                        NETFW_LOG(LogLevel::Warn, "session " << self->id_
-                            << " write error: " << ec.message());
-                        d->writing = false;
-                        d->close_internal(ec);
-                        return;
-                    }
-                    d->do_write(*self);
-                });
+            // 写完成本来就派发在本会话的 io 线程上（socket 绑定该上下文），
+            // 直接续走队列。asio 保证 handler 不会在 async_write 的调用
+            // 栈内被调用，所以这里也不会递归。
+            [self, msg](const error_code& ec) {
+                auto* d = self->d_.get();
+                if (ec && ec != net::error::operation_aborted) {
+                    NETFW_LOG(LogLevel::Warn, "session " << self->id_
+                        << " write error: " << ec.message());
+                    d->writing = false;
+                    d->close_internal(ec);
+                    return;
+                }
+                d->do_write(*self);
             });
     } catch (const std::exception& e) {
         on_write_start_failure(e.what());
@@ -814,18 +832,15 @@ void Session::Impl::arm_recv_timer() {
     recv_timer->cancel(); // 丢弃之前的挂起等待（如果有）
     recv_timer->expires_after(std::chrono::milliseconds(ms));
     auto weak = weak_self;
-    // 捕获 io_context 指针，而不是 `this`：已取消的 timer 仍会派发其
-    // handler（带 operation_aborted），该派发可能与 ~Impl 竞争。
-    // io_context 比任何 Session 都长寿（由池拥有），内部的 weak_self
-    // 守卫使迟到的触发成为 no-op。
-    net::io_context* io_ptr = &io;
-    recv_timer->async_wait([weak, io_ptr](const error_code& ec) {
+    // 捕获 weak_self 而不是 `this`：已取消的 timer 仍会派发其 handler
+    //（带 operation_aborted），该派发可能与 ~Impl 竞争。weak 守卫使迟到
+    // 的触发变成 no-op。timer 建在 `io` 上，handler 本来就在本线程，
+    // 直接处理即可。
+    recv_timer->async_wait([weak](const error_code& ec) {
         if (ec)
             return; // 已取消 / 已关闭
-        net::post(*io_ptr, [weak] {
-            if (auto s = weak.lock())
-                s->d_->on_recv_timeout();
-        });
+        if (auto s = weak.lock())
+            s->d_->on_recv_timeout();
     });
 }
 
@@ -844,15 +859,12 @@ void Session::Impl::arm_hb_timer() {
         hb_timer = std::make_unique<net::steady_timer>(io);
     hb_timer->expires_after(std::chrono::milliseconds(ms));
     auto weak = weak_self;
-    // 捕获 io_context 指针而非 `this`——见 arm_recv_timer()。
-    net::io_context* io_ptr = &io;
-    hb_timer->async_wait([weak, io_ptr](const error_code& ec) {
+    // 捕获 weak_self 而非 `this`——见 arm_recv_timer()。
+    hb_timer->async_wait([weak](const error_code& ec) {
         if (ec)
             return;
-        net::post(*io_ptr, [weak] {
-            if (auto s = weak.lock())
-                s->d_->hb_fire();
-        });
+        if (auto s = weak.lock())
+            s->d_->hb_fire();
     });
 }
 

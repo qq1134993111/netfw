@@ -204,7 +204,7 @@ void Client::start() {
     d->io = &io;
     NETFW_LOG(LogLevel::Info, "client starting, connecting to "
         << d->host << ":" << d->port);
-    net::post(io, [d] { d->connect_flow_start(); });
+    net::dispatch(io, [d] { d->connect_flow_start(); });
 }
 
 void Client::stop() {
@@ -219,7 +219,7 @@ void Client::stop() {
     // 修复 LOGIC-007：stop() 后不再运行。
     running_.store(false);
     if (net::io_context* io = d->io.load())
-        net::post(*io, [d] { d->do_user_stop(); });
+        net::dispatch(*io, [d] { d->do_user_stop(); });
 }
 
 bool Client::is_connected() const {
@@ -413,25 +413,25 @@ void Client::Impl::do_connect(
                 return;
             }
             if (sess->is_tls()) {
+                // 握手完成本来就派发在本 io 线程上（socket 在 do_connect
+                // 里用客户端的 io_context 构造），不需要再 post 绕一圈。
                 sess->async_handshake([d, sess](const error_code& hec) {
                     if (!d->owner_alive.load())
                         return;
-                    net::post(*d->io.load(), [d, sess, hec] {
-                        if (!d->still_current(sess))
-                            return;
-                        {
-                            std::lock_guard<std::mutex> lock(d->mutex);
-                            d->connecting = false;
-                        }
-                        if (hec) {
-                            NETFW_LOG(LogLevel::Warn,
-                                "client TLS handshake failed: "
-                                << hec.message());
-                            d->handle_error(hec);
-                            return;
-                        }
-                        d->on_connected_success(sess);
-                    });
+                    if (!d->still_current(sess))
+                        return;
+                    {
+                        std::lock_guard<std::mutex> lock(d->mutex);
+                        d->connecting = false;
+                    }
+                    if (hec) {
+                        NETFW_LOG(LogLevel::Warn,
+                            "client TLS handshake failed: "
+                            << hec.message());
+                        d->handle_error(hec);
+                        return;
+                    }
+                    d->on_connected_success(sess);
                 });
             } else {
                 {
@@ -511,12 +511,13 @@ void Client::Impl::handle_error(const error_code& ec) {
 }
 
 void Client::Impl::session_closed(const error_code& ec) {
-    // 在会话的 io 线程上被调用；跳转到客户端的 io_context，因为定时器和
-    // 连接状态都在那里。
+    // 在会话的 io 线程上被调用。会话就是用客户端的 io_context 创建的
+    //（do_connect），所以这里已经在正确的线程上，直接处理；定时器与
+    // 连接状态都在本线程。调用栈上持有会话强引用（close_internal 的
+    // 所有入口都如此），session_closed_on_io 里 reset() 不会提前销毁会话。
     if (!owner_alive.load())
         return;
-    net::post(*io.load(),
-              [d = shared_from_this(), ec] { d->session_closed_on_io(ec); });
+    session_closed_on_io(ec);
 }
 
 void Client::Impl::session_closed_on_io(const error_code& ec) {

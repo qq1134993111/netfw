@@ -197,7 +197,7 @@ pool.stop();                             // 停止并 join 所有线程
   `(const session_ptr&, const std::uint8_t*, std::size_t) -> std::int32_t`（客户端为
   `(const std::uint8_t*, std::size_t) -> std::int32_t`，因客户端只有单一会话）。
 - `send(...)`：线程安全入队发送。
-- `close()`：主动关闭（post 到会话 strand，线程安全）。
+- `close()`：主动关闭（线程安全；已在会话 io 线程上时就地执行，否则投递）。
 - `id()` / `remote_ip()` / `remote_port()` / `user_data()`：连接信息与用户数据。
 - `set_tls_client_role(bool)` / `is_tls()`：TLS 角色与状态。
 

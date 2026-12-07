@@ -45,6 +45,19 @@ public:
     net::io_context& at(std::size_t index);
 
 private:
+    // 池内 io_context 的包装：把 execution_context 的 protected
+    // shutdown() / destroy() 提升为 public，供 ~io_context_pool 做两阶段
+    // 销毁（见 io_context_pool.cpp）。直接按容器顺序逐个析构 io_context 是
+    // 不安全的：~io_context 是"shutdown（销毁队列中的 handler）+ destroy
+    // （释放 service）"，而队列里的 handler 可能持有 Server/Client 的 Impl，
+    // 释放它会连带析构会话与 socket——如果 socket 属于另一个已经被销毁的
+    // 上下文，析构时就会访问已释放的 service。
+    class pool_context : public net::io_context {
+    public:
+        using net::io_context::shutdown;
+        using net::io_context::destroy;
+    };
+
     // 在调用方（工作线程）上运行一个 io_context。asio 通常会把异常拦在
     // completion handler 内部（io_context::catch_and_dispatch 会在 run()
     // 调用点重新抛出），因此 run() 在这里可能抛异常。捕获并记录日志，
@@ -52,7 +65,7 @@ private:
     // 池已被停止。
     void run_context(net::io_context& ctx);
 
-    std::vector<std::unique_ptr<net::io_context>> contexts_;
+    std::vector<std::unique_ptr<pool_context>> contexts_;
     // work guard 保持每个 io_context 存活（否则没有待处理任务时 run()
     // 会立即返回，工作线程随之退出）。
 #if defined(NETFW_BOOST_ASIO_162)
