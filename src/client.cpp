@@ -6,7 +6,6 @@
 #include "netfw/log.hpp"
 
 #include <chrono>
-#include <mutex>
 
 namespace netfw {
 
@@ -24,21 +23,24 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl> {
     std::weak_ptr<Impl> weak_self_; // 构造后立即设置
 
     std::atomic<bool> owner_alive_{true};
-    std::mutex mutex_;
 
     // ---- 生命周期状态 ----
-    bool started_ = false;
-    bool user_stop_ = false;
+    // started_/user_stop_/attempts_/ever_connected_/connecting_ 由用户线程
+    // （start/stop/~Client）与 io 线程共同访问，全部用 std::atomic；读写
+    // 两侧都不加锁。session_ 走 C++17 原子快照（见下）。
+    // suppress_session_close_/last_wait_ms_ 仅 io 线程访问，普通类型即可。
+    std::atomic<bool> started_{false};
+    std::atomic<bool> user_stop_{false};
     // 由 atomic_load/store/exchange 自由函数访问（C++17）；用户线程读
     // （send/is_connected/session()）与 io 线程写并发，禁止普通赋值。
     session_ptr session_;
-    bool ever_connected_ = false;
-    bool connecting_ = false;
+    std::atomic<bool> ever_connected_{false};
+    std::atomic<bool> connecting_{false};
     bool suppress_session_close_ = false;
-    int attempts_ = 0;
+    std::atomic<int> attempts_{0};
     int last_wait_ms_ = -1;
 
-    // ---- 配置（mutex 保护）----
+    // ---- 配置（start() 前设置一次，之后只读）----
     int max_reconnect_ = 0; // 无策略函数时 <= 0 表示不限次数
     int reconnect_interval_ms_ = 3000;
     Client::reconnect_policy_fn reconnect_fn_;
@@ -52,7 +54,7 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl> {
     void* user_data_ = nullptr;
     matcher_fn matcher_;
 
-    // ---- 回调（mutex 保护）----
+    // ---- 回调（start() 前设置一次，之后只读）----
     std::function<void()> on_connected_;
     std::function<void(const error_code&, bool)> on_connect_failed_;
     std::function<void(const error_code&, bool)> on_disconnected_;
@@ -65,13 +67,11 @@ struct Client::Impl : std::enable_shared_from_this<Client::Impl> {
 
     // ------------------------------------------------------------------
     bool still_current(const session_ptr& sess) {
-        // session 走原子快照；user_stop 仍受 mutex 保护。
         session_ptr cur =
             std::atomic_load_explicit(&session_, std::memory_order_acquire);
         if (cur != sess)
             return false;
-        std::lock_guard<std::mutex> lock(mutex_);
-        return owner_alive_.load() && !user_stop_;
+        return owner_alive_.load() && !user_stop_.load();
     }
 
     void connect_flow_start();
@@ -103,12 +103,11 @@ Client::Client(io_context_pool& pool, std::string host, std::uint16_t port)
 
 Client::~Client() {
     std::shared_ptr<Impl> d = d_;
-    {
-        std::lock_guard<std::mutex> lock(d->mutex_);
-        d->owner_alive_.store(false);
-        d->user_stop_ = true;
-        d->started_ = false;
-    }
+    // 状态字段都是 atomic，直接写；下面 post 的 teardown 也在 io 线程
+    // 读这些标志，靠 io_context post 的 happens-before 保证可见。
+    d->owner_alive_.store(false);
+    d->user_stop_ = true;
+    d->started_ = false;
     // 修复 LOGIC-007：析构后不再运行。
     running_.store(false);
     
@@ -183,16 +182,14 @@ void Client::set_user_data(void* data) {
 
 void Client::start() {
     std::shared_ptr<Impl> d = d_;
-    {
-        std::lock_guard<std::mutex> lock(d->mutex_);
-        if (d->started_)
-            return;
-        d->started_ = true;
-        d->user_stop_ = false;
-        d->attempts_ = 0;
-        d->ever_connected_ = false;
-        d->connecting_ = false;
-    }
+    // exchange 保证并发 start() 只有一个生效；原先由 mutex 保证的
+    // "检查 + 复位"原子性现在由一次原子交换完成。
+    if (d->started_.exchange(true))
+        return;
+    d->user_stop_ = false;
+    d->attempts_ = 0;
+    d->ever_connected_ = false;
+    d->connecting_ = false;
     // 修复 LOGIC-007：running_ 此前没有任何写入点，is_running() 恒返回
     // false。在 start() 置位、stop()/析构中清除。
     running_.store(true);
@@ -205,13 +202,10 @@ void Client::start() {
 
 void Client::stop() {
     std::shared_ptr<Impl> d = d_;
-    {
-        std::lock_guard<std::mutex> lock(d->mutex_);
-        if (!d->started_)
-            return;
-        d->started_ = false;
-        d->user_stop_ = true;
-    }
+    // exchange 保证并发 stop() 只有一个生效。
+    if (!d->started_.exchange(false))
+        return;
+    d->user_stop_ = true;
     // 修复 LOGIC-007：stop() 后不再运行。
     running_.store(false);
     if (net::io_context* io = d->io_.load())
@@ -297,12 +291,9 @@ void Client::Impl::do_connect(
         sess->set_matcher(matcher_);
     if (recv_timeout_ms_ > 0)
         sess->set_recv_timeout(recv_timeout_ms_);
-    // connecting 受 mutex 保护；session 走原子快照发布给用户线程。
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        std::atomic_store_explicit(&session_, sess, std::memory_order_release);
-        connecting_ = true;
-    }
+    // connecting 是 atomic；session 走原子快照发布给用户线程。
+    std::atomic_store_explicit(&session_, sess, std::memory_order_release);
+    connecting_ = true;
 
     // 会话生命周期的回调捕获 weak：会话由 Impl 拥有（`session` 成员），
     // 这里的强捕获会构成引用循环。
@@ -406,10 +397,7 @@ void Client::Impl::do_connect(
                         return;
                     if (!d->still_current(sess))
                         return;
-                    {
-                        std::lock_guard<std::mutex> lock(d->mutex_);
-                        d->connecting_ = false;
-                    }
+                    d->connecting_ = false;
                     if (hec) {
                         NETFW_LOG(LogLevel::Warn,
                             "client TLS handshake failed: "
@@ -420,21 +408,15 @@ void Client::Impl::do_connect(
                     d->on_connected_success(sess);
                 });
             } else {
-                {
-                    std::lock_guard<std::mutex> lock(d->mutex_);
-                    d->connecting_ = false;
-                }
+                d->connecting_ = false;
                 d->on_connected_success(sess);
             }
         });
 }
 
 void Client::Impl::on_connected_success(const session_ptr& sess) {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        ever_connected_ = true;
-        attempts_ = 0;
-    }
+    ever_connected_ = true;
+    attempts_ = 0;
     NETFW_LOG(LogLevel::Info, "client connected to " << host_ << ":" << port_);
     std::function<void()> cb = on_connected_;
     if (cb) {
@@ -451,12 +433,7 @@ void Client::Impl::on_connected_success(const session_ptr& sess) {
 void Client::Impl::on_connect_timeout() {
     if (!owner_alive_.load())
         return;
-    bool is_connecting = false;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        is_connecting = connecting_;
-    }
-    if (is_connecting) {
+    if (connecting_.load()) {
         NETFW_LOG(LogLevel::Warn, "client connect timed out");
         handle_error(net::error::timed_out);
     }
@@ -465,25 +442,20 @@ void Client::Impl::on_connect_timeout() {
 void Client::Impl::handle_error(const error_code& ec) {
     if (!owner_alive_.load())
         return;
-    session_ptr sess;
+    connecting_ = false;
+    session_ptr sess = std::atomic_exchange_explicit(&session_, session_ptr{},
+                                                     std::memory_order_acq_rel);
+    detail::cancel_timer(connect_timer_);
+    // "抑制会话关闭回调"的决策与标志写入在本 io 线程内连续完成，
+    // sess->close() 由紧接着读回的标志门控。handle_error / do_user_stop /
+    // session_closed_on_io 都在同一个 io 线程串行执行，用户线程不碰
+    // suppress_session_close_，所以不需要用一个临界区包住这一步。
     bool close_session = false;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        connecting_ = false;
-        sess = std::atomic_exchange_explicit(&session_, session_ptr{},
-                                             std::memory_order_acq_rel);
-        detail::cancel_timer(connect_timer_);
-        // 修复 P1-1 / 第二轮评审："抑制会话关闭回调"的决策与其标志写入
-        // 在同一个临界区内完成，sess->close() 由同一把锁内读回标志来
-        // 门控。如果在锁外重新检查 state()，会留下一个窗口，并发的
-        // session_closed_on_io() 可能观察到半更新的 (标志, 会话) 对。
-        if (sess && sess->state() != SessionState::Closed) {
-            suppress_session_close_ = true;
-            close_session = true;
-        }
+    if (sess && sess->state() != SessionState::Closed) {
+        suppress_session_close_ = true;
+        close_session = true;
     }
-    // 此处 sess 被独占持有（已在 mutex 下从 `session` 清除），因此在锁
-    // 外调用 close() 不会死锁。
+    // sess 已被独占摘除，close() 在 io 线程内同步调用。
     if (close_session)
         sess->close();
     finish_attempt(ec);
@@ -503,7 +475,7 @@ void Client::Impl::session_closed_on_io(const error_code& ec) {
     if (!owner_alive_.load())
         return;
     // suppress_session_close 的写（handle_error / do_user_stop）和读都发生在
-    // 会话的 io 线程上，串行执行，不需要 mutex。session 走原子快照清空。
+    // 会话的 io 线程上，串行执行。session 走原子快照清空。
     if (suppress_session_close_) {
         suppress_session_close_ = false;
         return;
@@ -517,19 +489,11 @@ void Client::Impl::finish_attempt(const error_code& ec) {
     if (!owner_alive_.load())
         return;
     stop_hb();
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        ++attempts_;
-    }
+    ++attempts_;
     const bool will = decide_reconnect();
 
-    bool was_connected = false;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        was_connected = ever_connected_;
-        ever_connected_ = false;
-        connecting_ = false;
-    }
+    const bool was_connected = ever_connected_.exchange(false);
+    connecting_ = false;
     const auto cb = was_connected ? on_disconnected_ : on_connect_failed_;
     if (cb) {
         try {
@@ -543,17 +507,12 @@ void Client::Impl::finish_attempt(const error_code& ec) {
 }
 
 bool Client::Impl::decide_reconnect() {
-    // 重连配置在 start() 前固定；user_stop / attempts 是跨线程状态。
+    // 重连配置在 start() 前固定；user_stop / attempts 是 atomic 快照。
     const int max_a = max_reconnect_;
     const int interval = reconnect_interval_ms_;
     const Client::reconnect_policy_fn fn = reconnect_fn_;
-    bool stopped = false;
-    int current = 0;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        stopped = user_stop_;
-        current = attempts_;
-    }
+    const bool stopped = user_stop_.load();
+    const int current = attempts_.load();
     last_wait_ms_ = -1; // io 线程独占
     if (stopped)
         return false;
@@ -604,11 +563,7 @@ void Client::Impl::schedule_reconnect() {
             [d = shared_from_this()](const error_code& ec) {
                 if (ec || !d->owner_alive_.load())
                     return;
-                bool go = false;
-                {
-                    std::lock_guard<std::mutex> lock(d->mutex_);
-                    go = d->started_ && !d->user_stop_;
-                }
+                const bool go = d->started_.load() && !d->user_stop_.load();
                 if (go)
                     d->connect_flow_start();
             });
@@ -627,27 +582,17 @@ void Client::Impl::do_user_stop() {
     detail::cancel_timer(reconnect_timer_);
     stop_hb();
 
-    session_ptr sess;
-    bool was_connected = false;
-    bool was_connecting = false;
+    session_ptr sess = std::atomic_exchange_explicit(&session_, session_ptr{},
+                                                     std::memory_order_acq_rel);
+    const bool was_connected = ever_connected_.exchange(false);
+    const bool was_connecting = connecting_.exchange(false);
+    // 与 handle_error() 相同的 io 线程独占论证：决策与置抑制标志连续完成，
+    // 用户线程不碰 suppress_session_close_，close() 安全。
     bool close_session = false;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        sess = std::atomic_exchange_explicit(&session_, session_ptr{},
-                                             std::memory_order_acq_rel);
-        was_connected = ever_connected_;
-        was_connecting = connecting_;
-        ever_connected_ = false;
-        connecting_ = false;
-        // 修复 P1-1 / 第二轮评审：与 handle_error() 相同的单临界区模式：
-        // 决策与置抑制标志一起完成，sess->close() 由同一把锁内读回的
-        // 标志门控。
-        if (sess && sess->state() != SessionState::Closed) {
-            suppress_session_close_ = true;
-            close_session = true;
-        }
+    if (sess && sess->state() != SessionState::Closed) {
+        suppress_session_close_ = true;
+        close_session = true;
     }
-    // 此处 sess 被独占持有；锁外 close() 为何安全见 handle_error()。
     if (close_session)
         sess->close();
 
