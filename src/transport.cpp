@@ -15,11 +15,11 @@ namespace {
 // 把用户 matcher 包装成 asio 的 match-condition 函数对象。
 // is_match_condition<> 接受暴露 result_type 的函数对象。
 struct matcher_adapter {
-    matcher_fn fn;
+    matcher_fn fn_;
     using result_type = std::pair<streambuf_const_iter, bool>;
     result_type operator()(streambuf_const_iter begin,
                            streambuf_const_iter end) const {
-        return fn ? fn(begin, end) : std::make_pair(begin, false);
+        return fn_ ? fn_(begin, end) : std::make_pair(begin, false);
     }
 };
 

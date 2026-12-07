@@ -45,9 +45,9 @@
     // NETFW_LOG 宏在调用点展开 __FILE__/__func__/__LINE__；用函数包一层，
     // 避免宏参数里的逗号被预处理器拆开。
     struct log_location {
-        const char* file;
-        const char* function;
-        uint32_t line;
+        const char* file_;
+        const char* function_;
+        uint32_t line_;
     };
     inline log_location make_log_location(const char* file, const char* function,
                                           uint32_t line) {
@@ -72,23 +72,23 @@
     // 做文本展开，因此 NETFW_LOG(Warn, "x=" << x) 这类 iostream 风格的
     // 链式调用能正确结合。
     struct log_builder {
-        std::ostringstream oss;
+        std::ostringstream oss_;
         template <typename T>
         log_builder& operator<<(const T& value) {
-            oss << value;
+            oss_ << value;
             return *this;
         }
-        std::string str() { return oss.str(); }
+        std::string str() { return oss_.str(); }
     };
 
     inline log_builder& log_stream() {
-        thread_local log_builder builder;
+        thread_local log_builder s_builder;
         // 修复 LOGIC-013：此前还调用 oss.clear()，它会清除 bad/eof/fail 位。
         // 若某次流格式化（如自定义 operator<< 抛异常或写失败）把流置为
         // fail 状态，后续所有 NETFW_LOG 会因 bad() 而静默丢弃且不再报错。
         // str("") 重置内容并清除 failbit 已足够。
-        builder.oss.str("");
-        return builder;
+        s_builder.oss_.str("");
+        return s_builder;
     }
 
     } // namespace detail

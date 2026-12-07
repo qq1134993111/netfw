@@ -75,16 +75,16 @@ static uint16_t free_port() {
 }
 
 struct Events {
-    mutable std::mutex mutex;
-    std::vector<std::string> list;
+    mutable std::mutex mutex_;
+    std::vector<std::string> list_;
     void push(const std::string& s) {
-        std::lock_guard<std::mutex> lock(mutex);
-        list.push_back(s);
+        std::lock_guard<std::mutex> lock(mutex_);
+        list_.push_back(s);
     }
     int count(const std::string& prefix) const {
-        std::lock_guard<std::mutex> lock(mutex);
+        std::lock_guard<std::mutex> lock(mutex_);
         int n = 0;
-        for (const auto& s : list)
+        for (const auto& s : list_)
             if (s.rfind(prefix, 0) == 0)
                 ++n;
         return n;
@@ -95,15 +95,15 @@ struct Events {
 // std::error_code 是 16 字节；在 x86-64 上对它使用 std::atomic<> 需要
 // libatomic（基线指令集没有 cx16）。改用 mutex 保护的盒子。
 struct ec_box {
-    mutable std::mutex mutex;
-    error_code ec;
+    mutable std::mutex mutex_;
+    error_code ec_;
     void store(const error_code& v) {
-        std::lock_guard<std::mutex> lock(mutex);
-        ec = v;
+        std::lock_guard<std::mutex> lock(mutex_);
+        ec_ = v;
     }
     error_code load() const {
-        std::lock_guard<std::mutex> lock(mutex);
-        return ec;
+        std::lock_guard<std::mutex> lock(mutex_);
+        return ec_;
     }
 };
 
@@ -786,9 +786,9 @@ static void test_tls_hostname_verification() {
 
 // 一次 TLS 握手探针：返回是否完成握手，并捕获客户端错误码。
 struct TlsOutcome {
-    bool connected = false;
-    bool failed = false;
-    error_code ec;
+    bool connected_ = false;
+    bool failed_ = false;
+    error_code ec_;
 };
 
 static TlsOutcome tls_handshake_probe(io_context_pool& pool, std::uint16_t port,
@@ -812,9 +812,9 @@ static TlsOutcome tls_handshake_probe(io_context_pool& pool, std::uint16_t port,
     client.start();
     wait_until([&] { return connected->any("ok") || failed->any("fail"); },
                timeout_ms);
-    out.connected = connected->any("ok");
-    out.failed = failed->any("fail");
-    out.ec = box->load();
+    out.connected_ = connected->any("ok");
+    out.failed_ = failed->any("fail");
+    out.ec_ = box->load();
     client.stop();
     return out;
 }
@@ -892,25 +892,25 @@ static void test_tls_certificate_verification() {
 
         // ① 正确信任锚 + 精确 SAN 命中 → 成功
         CHECK(tls_handshake_probe(pool, port,
-              tls_client_cfg(main_cert.first, "localhost")).connected);
+              tls_client_cfg(main_cert.first, "localhost")).connected_);
         // ② 不受信任的 CA → 链校验失败
         CHECK(!tls_handshake_probe(pool, port,
-              tls_client_cfg(other_cert.first, "localhost")).connected);
+              tls_client_cfg(other_cert.first, "localhost")).connected_);
         // ③ 无信任锚 + verify_peer=true → 链校验失败
         CHECK(!tls_handshake_probe(pool, port,
-              tls_client_cfg("", "localhost")).connected);
+              tls_client_cfg("", "localhost")).connected_);
         // ④ verify_peer=false → 跳过校验，即使无 CA 也成功
         CHECK(tls_handshake_probe(pool, port,
-              tls_client_cfg("", "localhost", false)).connected);
+              tls_client_cfg("", "localhost", false)).connected_);
         // ⑤ server_name 为空 → 向后兼容：只做链校验，不做主机名校验
         CHECK(tls_handshake_probe(pool, port,
-              tls_client_cfg(main_cert.first, "")).connected);
+              tls_client_cfg(main_cert.first, "")).connected_);
         // ⑥ 主机名大小写不敏感（RFC 6125）
         CHECK(tls_handshake_probe(pool, port,
-              tls_client_cfg(main_cert.first, "LOCALHOST")).connected);
+              tls_client_cfg(main_cert.first, "LOCALHOST")).connected_);
         // ⑦ 主机名不匹配 → 必须拒绝
         CHECK(!tls_handshake_probe(pool, port,
-              tls_client_cfg(main_cert.first, "evil.example")).connected);
+              tls_client_cfg(main_cert.first, "evil.example")).connected_);
         server.stop();
     }
 
@@ -922,7 +922,7 @@ static void test_tls_certificate_verification() {
         const uint16_t port = free_port();
         CHECK(server.listen("127.0.0.1", port));
         CHECK(!tls_handshake_probe(pool, port,
-              tls_client_cfg(expired_cert.first, "localhost")).connected);
+              tls_client_cfg(expired_cert.first, "localhost")).connected_);
         server.stop();
     }
 
@@ -934,7 +934,7 @@ static void test_tls_certificate_verification() {
         const uint16_t port = free_port();
         CHECK(server.listen("127.0.0.1", port));
         CHECK(!tls_handshake_probe(pool, port,
-              tls_client_cfg(wide_cert.first, "a.com")).connected);
+              tls_client_cfg(wide_cert.first, "a.com")).connected_);
         server.stop();
     }
 
@@ -946,7 +946,7 @@ static void test_tls_certificate_verification() {
         const uint16_t port = free_port();
         CHECK(server.listen("127.0.0.1", port));
         CHECK(tls_handshake_probe(pool, port,
-              tls_client_cfg(cn_cert.first, "localhost")).connected);
+              tls_client_cfg(cn_cert.first, "localhost")).connected_);
         server.stop();
     }
 
@@ -1002,19 +1002,19 @@ static void test_tls_mutual_auth() {
         auto good = tls_client_cfg(server_cert.first, "localhost");
         good.cert_file = client_cert.first;
         good.key_file = client_cert.second;
-        CHECK(tls_handshake_probe(pool, port, good).connected);
+        CHECK(tls_handshake_probe(pool, port, good).connected_);
         CHECK(hs_ok->any("ok")); // 服务端也应报告握手成功
 
         // ② 服务端要求证书但客户端不提供 → 失败
         CHECK(!tls_handshake_probe(pool, port,
-              tls_client_cfg(server_cert.first, "localhost")).connected);
+              tls_client_cfg(server_cert.first, "localhost")).connected_);
         CHECK(hs_fail->any("fail")); // 服务端必须主动拒绝
 
         // ③ 客户端证书不被服务端信任 → 失败
         auto rogue = tls_client_cfg(server_cert.first, "localhost");
         rogue.cert_file = rogue_cert.first;
         rogue.key_file = rogue_cert.second;
-        CHECK(!tls_handshake_probe(pool, port, rogue).connected);
+        CHECK(!tls_handshake_probe(pool, port, rogue).connected_);
         CHECK(hs_fail->count("fail") >= 2);
         server.stop();
     }
@@ -1029,7 +1029,7 @@ static void test_tls_mutual_auth() {
         auto rogue = tls_client_cfg(server_cert.first, "localhost");
         rogue.cert_file = rogue_cert.first;
         rogue.key_file = rogue_cert.second;
-        CHECK(tls_handshake_probe(pool, port, rogue).connected);
+        CHECK(tls_handshake_probe(pool, port, rogue).connected_);
         server.stop();
     }
 
@@ -1084,19 +1084,19 @@ static void test_tls_multiple_ca_files() {
         auto a = tls_client_cfg(server_cert.first, "localhost");
         a.cert_file = client_a.first;
         a.key_file = client_a.second;
-        CHECK(tls_handshake_probe(pool, port, a).connected);
+        CHECK(tls_handshake_probe(pool, port, a).connected_);
 
         // ② ca_files 中第二把 CA 签发的客户端 → 成功
         auto b = tls_client_cfg(server_cert.first, "localhost");
         b.cert_file = client_b.first;
         b.key_file = client_b.second;
-        CHECK(tls_handshake_probe(pool, port, b).connected);
+        CHECK(tls_handshake_probe(pool, port, b).connected_);
 
         // ③ 不在 ca_files 中的第三把 CA → 拒绝（fail-closed）
         auto r = tls_client_cfg(server_cert.first, "localhost");
         r.cert_file = rogue.first;
         r.key_file = rogue.second;
-        CHECK(!tls_handshake_probe(pool, port, r).connected);
+        CHECK(!tls_handshake_probe(pool, port, r).connected_);
 
         server.stop();
     }
@@ -1116,12 +1116,12 @@ static void test_tls_multiple_ca_files() {
         auto a = tls_client_cfg(server_cert.first, "localhost");
         a.cert_file = client_a.first;
         a.key_file = client_a.second;
-        CHECK(tls_handshake_probe(pool, port, a).connected);
+        CHECK(tls_handshake_probe(pool, port, a).connected_);
 
         auto r = tls_client_cfg(server_cert.first, "localhost");
         r.cert_file = rogue.first;
         r.key_file = rogue.second;
-        CHECK(tls_handshake_probe(pool, port, r).connected);
+        CHECK(tls_handshake_probe(pool, port, r).connected_);
 
         server.stop();
     }
@@ -1139,7 +1139,7 @@ static void test_tls_multiple_ca_files() {
         auto a = tls_client_cfg(server_cert.first, "localhost");
         a.cert_file = client_a.first;
         a.key_file = client_a.second;
-        CHECK(!tls_handshake_probe(pool, port, a).connected);
+        CHECK(!tls_handshake_probe(pool, port, a).connected_);
 
         server.stop();
     }
@@ -1178,16 +1178,16 @@ static void test_tls_config_errors() {
 
         // ① ca_file 不存在 → load_verify_file 失败
         CHECK(!tls_handshake_probe(pool, port,
-              tls_client_cfg("./no-such-ca.pem", "localhost")).connected);
+              tls_client_cfg("./no-such-ca.pem", "localhost")).connected_);
         // ② cert/key 只设一个 → LOGIC-023 配对校验
         auto half = tls_client_cfg(main_cert.first, "localhost");
         half.cert_file = main_cert.first;
-        CHECK(!tls_handshake_probe(pool, port, half).connected);
+        CHECK(!tls_handshake_probe(pool, port, half).connected_);
         // ③ 证书与私钥不匹配 → use_private_key_file 失败
         auto mismatch = tls_client_cfg(main_cert.first, "localhost");
         mismatch.cert_file = main_cert.first;
         mismatch.key_file = other_cert.second;
-        CHECK(!tls_handshake_probe(pool, port, mismatch).connected);
+        CHECK(!tls_handshake_probe(pool, port, mismatch).connected_);
         server.stop();
     }
 
@@ -1199,7 +1199,7 @@ static void test_tls_config_errors() {
         const uint16_t port = free_port();
         CHECK(server.listen("127.0.0.1", port));
         CHECK(!tls_handshake_probe(pool, port,
-              tls_client_cfg(main_cert.first, "localhost")).connected);
+              tls_client_cfg(main_cert.first, "localhost")).connected_);
         server.stop();
     }
     {
@@ -1209,7 +1209,7 @@ static void test_tls_config_errors() {
         const uint16_t port = free_port();
         CHECK(server.listen("127.0.0.1", port));
         CHECK(!tls_handshake_probe(pool, port,
-              tls_client_cfg(main_cert.first, "localhost")).connected);
+              tls_client_cfg(main_cert.first, "localhost")).connected_);
         server.stop();
     }
 
@@ -1540,13 +1540,13 @@ int main() {
 
     // 除非明确要求，否则不让框架日志噪音进入测试输出。
     // 加锁：io 线程与主线程可能同时触发日志，无锁写导致消息交错。
-    static std::mutex log_mutex;
+    static std::mutex s_log_mutex;
     if (const char* verbose = std::getenv("NETFW_VERBOSE")) {
         (void)verbose;
         netfw::set_logger([](netfw::LogLevel, const std::string& msg,
                              const char* filename, const char* func,
                              uint32_t line) {
-            std::lock_guard<std::mutex> lock(log_mutex);
+            std::lock_guard<std::mutex> lock(s_log_mutex);
             std::cerr << filename << ':' << line << " (" << func << "): "
                       << msg << std::endl;
         });
