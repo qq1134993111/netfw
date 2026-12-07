@@ -38,6 +38,9 @@ public:
     void set_on_disconnected(
         std::function<void(const error_code&, bool will_reconnect)> callback);
     // 收到数据；返回值遵循会话解码语义。
+    // 约束同 Session::set_on_data：必须在 start() 之前设置一次，之后只读；
+    // 不要在 on_data 回调内部替换（会销毁正在执行的回调对象）。因此数据
+    // 热路径直接调用，不加锁、不拷贝 std::function。
     void set_on_data(client_data_callback callback);
     // 包模式 matcher（设计文档 3.3 模式 2）。为空 = 流模式。
     void set_matcher(matcher_fn matcher);

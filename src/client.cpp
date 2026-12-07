@@ -323,19 +323,18 @@ void Client::Impl::do_connect(
             auto d = weak.lock();
             if (!d || !d->owner_alive.load())
                 return 0;
-            client_data_callback cb;
-            {
-                std::lock_guard<std::mutex> lock(d->mutex);
-                cb = d->on_data;
-            }
-            if (!cb)
+            // 约束见 client.hpp::set_on_data：on_data 在 start() 之前设置
+            // 一次，之后只读。这里直接调用，不加锁、不拷贝 std::function
+            // （每次收到数据都走这条路径，拷贝的引用计数开销不小）。
+            if (!d->on_data)
                 return 0;
             try {
-                return cb(p, n);
+                return d->on_data(p, n);
             } catch (const std::exception& e) {
                 NETFW_LOG(LogLevel::Error, "client on_data threw: " << e.what());
                 return -1;
             } catch (...) {
+                NETFW_LOG(LogLevel::Error, "client on_data threw ");
                 return -1;
             }
         });
