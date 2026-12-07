@@ -81,9 +81,22 @@ struct Session::Impl {
     // ---- 异步发送队列（线程安全入口）----
     std::mutex send_mutex;
     std::deque<std::string> send_queue;
-    // 用 atomic：`writing` 也会被不持有 send_mutex 的 do_write 路径清除
-    // （写期间关闭 / 写错误），而 send() 在 mutex 保护下从任意用户线程
-    // 访问它。
+    // `writing` = "有一次排空在途"：已经 kick 出去但还没跑的 do_write，
+    // 或者正在等 completion 的那次 async_write。用 atomic 是因为它也会被
+    // 不持有 send_mutex 的路径清除（do_write 的提前返回、写错误）。
+    //
+    // 为什么不能用"队列是否为空"代替：从 do_write 直接把队首当缓冲区写
+    // 之后，**飞行中的那条消息仍留在队首**，于是"队列非空"同时表示
+    // "有一条正在写"和"有待写的消息"，两者无法区分。任何多出来的一次
+    // do_write 都只会再次取到同一个队首、对同一块缓冲区发起第二次
+    // async_write —— 对端收到重复字节，且两次写交错会撕裂消息。而"多出
+    // 来的一次"是真实存在的：send() 的 kick 在跨线程调用时是 post，队首
+    // 状态在它跑之前还会变化；启动失败的重试 post 也可能与 send() 的
+    // kick 撞在一起。
+    //
+    // 想只靠队列判断，就必须把飞行中的消息移出队列（回到 shared_ptr 或
+    // 单独 in_flight 成员保存），那等于把"逐消息分配"的收益还回去，而且
+    // "排空已调度但还没跑"这个窗口仍然需要一个标志来兜住。
     std::atomic<bool> writing{false};
 
     // ---- 定时器 ----
@@ -470,6 +483,11 @@ void Session::Impl::do_read(Session& owner) {
     // completion 本来就在本线程派发，这一跳纯属多余。asio 保证 handler
     // 不会在 async_read_some / async_read_until 的调用栈内被调用
     //（即使操作立即完成也是"等价于 post"），因此这里不会自我递归。
+    //
+    // 启动阶段不捕获异常：异步链路上没有 throw_error（错误一律走 handler
+    // 的 error_code），唯一可能抛的是分配操作对象失败（bad_alloc）。那是
+    // 进程级的内存枯竭，不做会话级处理——异常会展开到
+    // io_context::run()，由 io_context_pool::run_context 记日志并继续。
     if (matcher) {
         transport->async_read_until(*buf, matcher,
             [self](const error_code& ec, std::size_t n) {
@@ -574,33 +592,20 @@ void Session::Impl::on_read_some_done(Session& owner, const error_code& ec,
         auto self = owner.shared_from_this();
         if (!resume_timer) {
             resume_timer = detail::make_timer(io);
-            if (!resume_timer) {
-                // 没有定时器就排不出延迟重读。与其让会话静默僵死
-                //（状态还是 Connected，对端却再也收不到响应），不如带
-                // 错误关闭——至少 on_close 能看到原因。
-                NETFW_LOG(LogLevel::Error, "session " << owner.id_
-                    << " resume timer unavailable, closing");
-                close_internal(net::error::no_memory);
-                return;
-            }
+            if (!resume_timer)
+                return; // 定时器不可用（OOM）：本轮不续读，不做会话级处理
         }
         // timer 建在 `io` 上，handler 本来就在本线程，直接续读。
-        if (!detail::arm_timer(*resume_timer, kHalfPacketResumeDelayMs,
-                "session half-packet resume",
-                [self](const error_code& tec) {
-            if (tec)
-                return; // 已取消（会话关闭）
-            if (self->d_->state.load(std::memory_order_acquire) ==
-                    SessionState::Closed ||
-                !self->d_->transport || !self->d_->buf)
-                return;
-            self->d_->do_read(*self);
-        })) {
-            NETFW_LOG(LogLevel::Error, "session " << owner.id_
-                << " resume timer arm failed, closing");
-            close_internal(net::error::no_memory);
-            return;
-        }
+        detail::arm_timer(*resume_timer, kHalfPacketResumeDelayMs,
+            [self](const error_code& tec) {
+                if (tec)
+                    return; // 已取消（会话关闭）
+                if (self->d_->state.load(std::memory_order_acquire) ==
+                        SessionState::Closed ||
+                    !self->d_->transport || !self->d_->buf)
+                    return;
+                self->d_->do_read(*self);
+            });
         return;
     }
     do_read(owner);
@@ -708,74 +713,60 @@ void Session::Impl::do_write(Session& owner) {
         writing = false;
         return;
     }
-    // 消息必须比异步写活得更久。asio 不会保持缓冲区存活，因此用
-    // shared_ptr 在堆上分配，并在 completion handler 中捕获它
-    // （对于 SSO 大小的负载，普通局部变量 + std::move 在本函数返回后
-    // 就会悬垂）。
-    std::shared_ptr<std::string> msg;
+    // 直接写发送队列的队首，不把消息搬出来，也不额外用 shared_ptr 保活。
+    //
+    // 依据：std::deque 在 push_back/push_front 时**不失效已有元素的引用和
+    // 指针**（失效的只有迭代器，这是标准保证）。所以队首的地址在整个异步
+    // 写期间都是稳定的：`send()` 在别的线程 push_back 不会让 out 悬垂。
+    // 队首元素由 completion handler 弹掉，天然覆盖了"缓冲区必须活到
+    // handler 被调用"的 asio 要求，不需要再分配一个 shared_ptr。
+    //
+    // 配套约束：任何清空队列的路径都必须留下队首（见 close_internal），
+    // 否则会释放仍被飞行中的 async_write 引用的内存。
+    const std::string* out = nullptr;
     {
+        // 取 front() 要读容器内部状态，必须在锁内；取到之后只剩元素的
+        // 读写（元素本身不会被并发修改），可以在锁外使用。
         std::lock_guard<std::mutex> lock(send_mutex);
         if (send_queue.empty()) {
             writing = false;
             return;
         }
-        msg = std::make_shared<std::string>(std::move(send_queue.front()));
-        send_queue.pop_front();
+        out = &send_queue.front();
     }
 
-    // 让整个写操作期间 Session 保持存活（理由见 do_read），同时让 `msg`
-    // 也保持存活：asio 在写期间会引用该缓冲区。
+    // 让整个写操作期间 Session 保持存活（理由见 do_read）：asio 只存
+    // completion handler，不持有对象引用；handler 持有 self，~Session
+    // 就不可能在写进行中发生，队列里的缓冲区也就不会被提前释放。
     auto self = owner.shared_from_this();
 
-    // 修复 CRITICAL（第二轮评审）：如果*启动*写操作时抛异常（asio 内部
-    // 可能分配内存，例如 bad_alloc），completion handler 永远不会运行，
-    // `writing` 将永远保持 true，悄悄卡住之后所有的 send()。这里重置
-    // 标志并重新安排队列排空。
-    //
-    // - `writing` 是 atomic，与写期间关闭 / 写错误路径一样，清除时不
-    //   持有 send_mutex。该失败路径完全不碰 mutex，因此不存在锁序问题。
-    // - 已出队的消息被丢弃并记日志：在内存压力下重新入队可能在
-    //   抛出/重试循环中空转。
-    // - do_write 通过重新 post 而不是递归调用：持续失败不能增长调用栈。
-    //   do_write() 自己处理空队列的情况，所以无条件重新 post 是安全的。
-    // 只有启动失败路径（catch 块）还需要 io_context 指针：那里必须 post
-    // 而不是直接递归——持续失败时递归会让调用栈无限增长。
-    net::io_context* io_ptr = &io;
-    auto on_write_start_failure = [this, &owner, self, io_ptr](const char* what) {
-        NETFW_LOG(LogLevel::Error, "session " << owner.id_
-            << " failed to start write: " << what
-            << ", message dropped, resetting write state");
-        writing = false;
-        // `self` 是强 shared_ptr：post 出去的排空任务会让 Session 保持
-        // 存活直到运行。这里这样做是安全的，因为该任务本来就运行在会话
-        // 的 io 线程上——Impl 的属主是 Session，所以强捕获不会形成
-        // do_read()/send() 中 weak 捕获所要防止的 Impl <-> Session 循环。
-        net::post(*io_ptr, [self] {
-            self->d_->do_write(*self);
+    // 启动阶段不捕获异常：异步链路上没有 throw_error（错误一律走 handler
+    // 的 error_code），唯一可能抛的是分配 socket 操作对象失败（bad_alloc）。
+    // 那是进程级的内存枯竭，不做会话级处理——异常会展开到
+    // io_context::run()，由 io_context_pool::run_context 记日志并继续。
+    transport->async_write(
+        net::const_buffer(out->data(), out->size()),
+        // 写完成本来就派发在本会话的 io 线程上（socket 绑定该上下文），
+        // 直接续走队列。asio 保证 handler 不会在 async_write 的调用
+        // 栈内被调用，所以这里也不会递归。
+        [self](const error_code& ec) {
+            auto* d = self->d_.get();
+            // 写结束（成功 / 失败 / 取消）才释放缓冲区：弹出队首。
+            // close_internal 特意保留队首不 clear，正是为了这一刻。
+            {
+                std::lock_guard<std::mutex> lock(d->send_mutex);
+                if (!d->send_queue.empty())
+                    d->send_queue.pop_front();
+            }
+            if (ec && ec != net::error::operation_aborted) {
+                NETFW_LOG(LogLevel::Warn, "session " << self->id_
+                    << " write error: " << ec.message());
+                d->writing = false;
+                d->close_internal(ec);
+                return;
+            }
+            d->do_write(*self);
         });
-    };
-    try {
-        transport->async_write(
-            net::const_buffer(msg->data(), msg->size()),
-            // 写完成本来就派发在本会话的 io 线程上（socket 绑定该上下文），
-            // 直接续走队列。asio 保证 handler 不会在 async_write 的调用
-            // 栈内被调用，所以这里也不会递归。
-            [self, msg](const error_code& ec) {
-                auto* d = self->d_.get();
-                if (ec && ec != net::error::operation_aborted) {
-                    NETFW_LOG(LogLevel::Warn, "session " << self->id_
-                        << " write error: " << ec.message());
-                    d->writing = false;
-                    d->close_internal(ec);
-                    return;
-                }
-                d->do_write(*self);
-            });
-    } catch (const std::exception& e) {
-        on_write_start_failure(e.what());
-    } catch (...) {
-        on_write_start_failure("unknown exception");
-    }
 }
 
 void Session::Impl::close_internal(const error_code& ec) {
@@ -791,7 +782,15 @@ void Session::Impl::close_internal(const error_code& ec) {
     detail::cancel_timer(resume_timer);
     {
         std::lock_guard<std::mutex> lock(send_mutex);
-        send_queue.clear();
+        // 队首可能正是飞行中 async_write 的缓冲区（见 do_write）：asio 要求
+        // 缓冲区在 completion handler 被调用前一直有效，所以这里不能整队
+        // clear()，只丢掉队首之后的消息，队首留给完成 handler 弹出。
+        // writing 为真表示"有一次排空在路上或正在写"，保守地保留队首；
+        // 若只是排空任务还没跑，多留一条消息到会话析构，无副作用。
+        if (writing && !send_queue.empty())
+            send_queue.erase(send_queue.begin() + 1, send_queue.end());
+        else
+            send_queue.clear();
         writing = false;
     }
     if (transport) {
@@ -810,10 +809,23 @@ void Session::Impl::notify_closed(const error_code& ec) {
     bool expected = false;
     if (!closed_notified.compare_exchange_strong(expected, true))
         return;
+    // 顺序：先摘除再通知。这样"管理器里只有活着的会话"在所有可观察点都
+    // 成立——尤其是用户回调里：用户在 on_close 里遍历 sessions() 做统计/
+    // 广播时不会撞见自己这个已关闭的会话；回调里若重入
+    // close_session(id)，find() 已查不到，退化为 no-op，而不是把自己再
+    // dispatch 一遍。
+    // 反向顺序（先通知再摘除）唯一的好处是"回调期间管理器仍持有会话"，
+    // 但这层保活由调用栈提供：close_internal 的每个入口都持有会话强引用
+    //（do_read/do_write 的 self、close() 的 dispatch lambda、teardown 的
+    // 局部 sess、close_all 的快照），所以 remove 不会在回调前析构会话。
     if (owner_ref) {
         if (auto m = mgr.lock())
             m->remove(owner_ref->id_);
     }
+    // 直接调用成员，不拷贝也不加锁：本函数运行在会话 io 线程上，而
+    // on_closed 由属主在会话开始收发之前一次性设置（Server 在
+    // setup_session 里、Client 在 do_connect 里，都在同一个 io 线程），
+    // 写与这里的读天然串行。约束见 session.hpp 的 set_on_closed 注释。
     if (on_closed) {
         try {
             on_closed(ec);
@@ -837,16 +849,12 @@ void Session::Impl::arm_recv_timer() {
     //（带 operation_aborted），该派发可能与 ~Impl 竞争。weak 守卫使迟到
     // 的触发变成 no-op。timer 建在 `io` 上，handler 本来就在本线程，
     // 直接处理即可。
-    // arm_timer 内部收口了异常（asio 的 expires_after 没有错误码重载，
-    // 见 detail/timer.hpp）；失败只意味着本会话没有接收超时，不会让当前
-    // completion handler 半途中断。
-    detail::arm_timer(*recv_timer, ms, "session recv timer",
-        [weak](const error_code& ec) {
-            if (ec)
-                return; // 已取消 / 已关闭
-            if (auto s = weak.lock())
-                s->d_->on_recv_timeout();
-        });
+    detail::arm_timer(*recv_timer, ms, [weak](const error_code& ec) {
+        if (ec)
+            return; // 已取消 / 已关闭
+        if (auto s = weak.lock())
+            s->d_->on_recv_timeout();
+    });
 }
 
 void Session::Impl::on_recv_timeout() {
@@ -867,13 +875,12 @@ void Session::Impl::arm_hb_timer() {
     }
     auto weak = weak_self;
     // 捕获 weak_self 而非 `this`——见 arm_recv_timer()。
-    detail::arm_timer(*hb_timer, ms, "session heartbeat timer",
-        [weak](const error_code& ec) {
-            if (ec)
-                return;
-            if (auto s = weak.lock())
-                s->d_->hb_fire();
-        });
+    detail::arm_timer(*hb_timer, ms, [weak](const error_code& ec) {
+        if (ec)
+            return;
+        if (auto s = weak.lock())
+            s->d_->hb_fire();
+    });
 }
 
 void Session::Impl::hb_fire() {
@@ -881,11 +888,24 @@ void Session::Impl::hb_fire() {
         return;
     if (hb_interval_ms.load() <= 0 || !owner_ref)
         return;
+    // 只在发送队列空闲时发心跳：队列里还有业务数据（含正在写的那条，它
+    // 留在队首，见 do_write）时跳过这一轮，免得心跳挤在业务报文之间抢
+    // 带宽/打断对端的报文流。
+    // 队列非空本身说明链路有流量，对端不会因为静默而超时；下一次心跳照
+    // 常按原间隔重挂，所以跳过不会让心跳停摆。
+    bool idle = false;
+    {
+        std::lock_guard<std::mutex> lock(send_mutex);
+        idle = send_queue.empty();
+    }
     // 拷贝：hb_content 是未来每一次心跳的持久模板；send(std::string)
     // 按值接收负载，所以这里必须传左值拷贝（move 会耗尽心跳内容）。
     // 修复 RACE-001（方案 A）：写入（set_heartbeat 的 post lambda）与
     // 本读取都在 io 线程串行，直接无锁拷贝。
-    owner_ref->send(hb_content);
+    // 这里"检查空队列 → send()"之间没有持锁：若此时别的线程刚好入队，
+    // 心跳会被追加到队尾（send 只会 emplace_back），顺序仍然正确。
+    if (idle)
+        owner_ref->send(hb_content);
     arm_hb_timer(); // 串联下一次心跳
 }
 

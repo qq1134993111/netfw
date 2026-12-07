@@ -88,13 +88,21 @@ public:
 
     // 解码回调（设计文档 3）。
     // 服务端签名接收会话参数；客户端包装时忽略会话参数。
+    // 约束同 set_on_closed：开始收发之前设置一次，之后只读；不要在
+    // on_data 回调内部替换（会销毁正在执行的回调对象）。on_data 是每次
+    // 读都走的路径，因此这里刻意不加锁、不做拷贝。
     void set_on_data(session_data_callback callback);
 
     // 包模式：设置 matcher 后，框架只在 matcher 报告完整包时才交付数据
-    // （设计文档 3.3 模式 2）。
+    // （设计文档 3.3 模式 2）。约束同 set_on_data。
     void set_matcher(matcher_fn matcher);
 
     // 会话最终关闭时恰好调用一次（属主钩子）。
+    // 约束（这也是本 setter 不加锁的理由）：必须在会话开始收发之前设置
+    // 一次，之后只读。框架侧（Server/Client）都在会话自己的 io 线程上设置，
+    // 与 notify_closed 的读取天然串行；调用方若从其他线程设置，需自行保证
+    // 读写之间有 happens-before（例如先 post 到会话 io 线程）。
+    // 不要在 on_closed 回调内部调用本函数——那会销毁正在执行的回调对象。
     void set_on_closed(std::function<void(const error_code&)> callback);
 
     // ---- 信息 ------------------------------------------------------------

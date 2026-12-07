@@ -251,15 +251,15 @@ void Server::Impl::do_accept() {
                     // 用成员 timer 延迟重试，而不是忙循环。timer 由
                     // Impl 拥有，并被 teardown()/do_listen() 取消，
                     // 因此不可能比 server 活得久。
-                    // 定时器失败（分配/设定）不能让 accept 循环停摆——
-                    // 那会让服务端静默地再也不接受连接。失败时清零计数并
-                    // 立即重试，退化为"没有退避"，但 accept 继续跑。
+                    // 定时器创建失败（OOM）不能让 accept 循环停摆——那会让
+                    // 服务端静默地再也不接受连接。此时清零计数并立即重试，
+                    // 退化为"没有退避"，但 accept 继续跑。
                     if (!d->backoff_timer)
                         d->backoff_timer =
                             detail::make_timer(*d->accept_io.load());
-                    if (!d->backoff_timer ||
-                        !detail::arm_timer(*d->backoff_timer,
-                            d->kBackoffDelayMs, "server accept backoff",
+                    if (d->backoff_timer) {
+                        detail::arm_timer(*d->backoff_timer,
+                            d->kBackoffDelayMs,
                             [d](const error_code& tec) {
                                 if (tec || !d->alive.load())
                                     return;
@@ -267,7 +267,8 @@ void Server::Impl::do_accept() {
                                 // 100 次错误的预算。
                                 d->consecutive_accept_errors.store(0);
                                 d->do_accept();
-                            })) {
+                            });
+                    } else {
                         NETFW_LOG(LogLevel::Error, "server backoff timer "
                             "unavailable, retrying accept without backoff");
                         d->consecutive_accept_errors.store(0);

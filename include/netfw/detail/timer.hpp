@@ -22,39 +22,21 @@ inline std::unique_ptr<net::steady_timer> make_timer(net::io_context& io) {
     }
 }
 
-// 设定相对到期时间并挂起一个等待。返回 false 表示"没有挂上"，调用方按
-// "该定时功能降级"处理，不要升级成会话/服务端故障。
+// 设定相对到期时间并挂起一个等待。
 //
-// 为什么把异常收在这里：调用点几乎全在 completion handler 内部（读/写完成、
-// accept 完成、定时器自身回调、close 路径），异常会一路展开到
-// io_context::run()，把当前 handler 半途截断——accept 循环会停摆、会话读
-// 循环会静默停止、close_internal 会漏掉 socket 关闭与 on_closed 通知。
-// 定时器是"尽力而为"的辅助设施，失败只应降级。
-//
-// 为什么这里不能只用错误码：asio（含 1.29）对 cancel() 提供了
-// error_code& 重载（见 cancel_timer），但 expires_after() 只有 throwing
-// 版本，可以带 error_code 的 expires_at(time_point, ec) 已被标记
-// deprecated 且受 ASIO_NO_DEPRECATED 控制；async_wait() 更没有错误码出口
-//（错误是送给 handler 的，不是返回给调用方的）。所以挂表这段只能 catch。
+// 两个调用都不做异常保护：
+// - expires_after 实际不会失败（service 的 expires_at 既不分配内存，结尾还会
+//   把错误码清零，throw_error 永远拿到 success）；
+// - async_wait 唯一的异常是分配操作对象失败（bad_alloc），那是进程级的内存
+//   枯竭，不做会话级处理——异常会展开到 io_context::run()，由
+//   io_context_pool::run_context 记日志并继续。
 //
 // 语义说明：expires_after() 自身会取消该定时器上挂起的等待（内部先 cancel，
 // 被取消的 handler 收到 operation_aborted），因此调用方不需要先 cancel()。
 template <typename Handler>
-bool arm_timer(net::steady_timer& timer, int millis, const char* what,
-               Handler&& handler) {
-    try {
-        timer.expires_after(std::chrono::milliseconds(millis));
-        timer.async_wait(std::forward<Handler>(handler));
-        return true;
-    } catch (const std::exception& e) {
-        NETFW_LOG(LogLevel::Error, what << ": timer arm failed: " << e.what()
-            << ", timed feature disabled");
-        return false;
-    } catch (...) {
-        NETFW_LOG(LogLevel::Error, what
-            << ": timer arm failed (unknown exception), timed feature disabled");
-        return false;
-    }
+void arm_timer(net::steady_timer& timer, int millis, Handler&& handler) {
+    timer.expires_after(std::chrono::milliseconds(millis));
+    timer.async_wait(std::forward<Handler>(handler));
 }
 
 // 取消定时器上挂起的等待并释放它。用于关闭/拆除路径：这些路径绝不能因为

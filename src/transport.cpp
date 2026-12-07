@@ -1,6 +1,5 @@
 // netfw/detail/transport.cpp - 内部 socket/TLS 抽象实现
 #include "netfw/detail/transport.hpp"
-#include "netfw/log.hpp"
 
 #ifdef NETFW_HAS_TLS
 #include <openssl/ssl.h> // SSL_shutdown：单向 close_notify，不等待对端
@@ -32,21 +31,10 @@ void invoke_read_until(Stream& stream, streambuf& buf, const matcher_fn& matcher
         [handler](const error_code& ec, std::size_t n) { handler(ec, n); });
 }
 
-// 修复 LOGIC-024 / LOGIC-026：异步读启动失败（如 bad_alloc）时，不能
-// 在调用栈上同步执行 completion handler——那会破坏"handler 总是从
-// io_context 运行循环派发"的异步契约（会话级 handler 会在此栈上直接
-// 调用 close_internal，触发重入 close 与从调用方栈上运行用户回调）。
-// 正确做法：把失败 post 回 io_context，让 handler 在正常的派发路径上
-// 运行。stream 参数用于取 executor。
-template <typename Stream>
-void post_read_failure(Stream& stream, Transport::read_handler handler,
-                       const char* what) {
-    NETFW_LOG(LogLevel::Error, what);
-    const error_code ec(static_cast<int>(net::error::basic_errors::no_memory),
-                        net::system_category());
-    net::post(stream.get_executor(),
-              [handler, ec]() { handler(ec, 0); });
-}
+// 修复 LOGIC-024 / LOGIC-026 的后续简化：启动异步读时如果 asio 抛异常
+//（实际几乎只有 bad_alloc 一种），这里不再把它包装成 handler 回调转发给
+// 会话层——上层 do_read() 直接 catch，记日志并关闭会话。少一次跨上下文
+// 投递，也不用再维护"handler 必须在 io_context 上被调用"的异步契约。
 
 } // namespace
 
@@ -61,23 +49,10 @@ public:
     void async_read_some(streambuf& buf, read_handler handler) override {
         // 注意：basic_stream_socket::async_read_some 不会自动 commit 到
         // streambuf；由会话级 handler 负责 commit 返回的字节数。
-        try {
-            socket_.async_read_some(
-                buf.prepare(kMaxReadChunk),
-                [handler](const error_code& ec, std::size_t n) { handler(ec, n); });
-        } catch (const std::bad_alloc&) {
-            // 修复 LOGIC-024：失败时 post 回 io_context，不在本调用栈上
-            // 同步执行 handler（保持异步契约）。
-            post_read_failure(socket_, std::move(handler),
-                              "plain transport read start failed (no_memory)");
-        } catch (const std::exception& e) {
-            const std::string msg =
-                "plain transport read start failed: " + std::string(e.what());
-            post_read_failure(socket_, std::move(handler), msg.c_str());
-        } catch (...) {
-            post_read_failure(socket_, std::move(handler),
-                              "plain transport read start failed (unknown)");
-        }
+        // 启动阶段抛异常不在这里处理：交给 Session 层 catch 后关闭会话。
+        socket_.async_read_some(
+            buf.prepare(kMaxReadChunk),
+            [handler](const error_code& ec, std::size_t n) { handler(ec, n); });
     }
 
     void async_read_until(streambuf& buf, const matcher_fn& matcher,
@@ -122,24 +97,10 @@ public:
     void async_read_some(streambuf& buf, read_handler handler) override {
         // ssl::stream 只接受可变缓冲区序列；commit 到 streambuf 由
         // 会话级 handler 完成。
-        try {
-            stream_->async_read_some(
-                buf.prepare(kMaxReadChunk),
-                [handler](const error_code& ec, std::size_t n) { handler(ec, n); });
-        } catch (const std::bad_alloc&) {
-            // 修复 LOGIC-026：失败时 post 回 io_context，不在本调用栈上
-            // 同步执行 handler（保持异步契约）。TLS 路径同样不能把
-            // no_memory 伪装成 n==0 让会话层误判为对端 EOF。
-            post_read_failure(*stream_, std::move(handler),
-                              "tls transport read start failed (no_memory)");
-        } catch (const std::exception& e) {
-            const std::string msg =
-                "tls transport read start failed: " + std::string(e.what());
-            post_read_failure(*stream_, std::move(handler), msg.c_str());
-        } catch (...) {
-            post_read_failure(*stream_, std::move(handler),
-                              "tls transport read start failed (unknown)");
-        }
+        // 启动阶段抛异常不在这里处理：交给 Session 层 catch 后关闭会话。
+        stream_->async_read_some(
+            buf.prepare(kMaxReadChunk),
+            [handler](const error_code& ec, std::size_t n) { handler(ec, n); });
     }
 
     void async_read_until(streambuf& buf, const matcher_fn& matcher,

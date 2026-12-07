@@ -352,16 +352,13 @@ void Client::Impl::do_connect(
     }
     if (connect_timeout > 0) {
         connect_timer = detail::make_timer(*io.load());
-        if (connect_timer) {
-            // 定时器失败只降级：没有连接超时，但连接流程继续。
+        if (connect_timer)
             detail::arm_timer(*connect_timer, connect_timeout,
-                "client connect timeout",
                 [d = shared_from_this()](const error_code& ec) {
                     if (ec || !d->owner_alive.load())
                         return;
                     d->on_connect_timeout();
                 });
-        }
     }
 
     std::vector<net::ip::tcp::endpoint> endpoints(results.begin(),
@@ -632,23 +629,23 @@ void Client::Impl::schedule_reconnect() {
     NETFW_LOG(LogLevel::Info, "client will reconnect in " << wait << " ms");
     reconnect_timer = detail::make_timer(*io.load());
     if (reconnect_timer) {
-        if (!detail::arm_timer(*reconnect_timer, wait, "client reconnect",
-                [d = shared_from_this()](const error_code& ec) {
-                    if (ec || !d->owner_alive.load())
-                        return;
-                    bool go = false;
-                    {
-                        std::lock_guard<std::mutex> lock(d->mutex);
-                        go = d->started && !d->user_stop;
-                    }
-                    if (go)
-                        d->connect_flow_start();
-                })) {
-            // 排不上重连：重连链条就此中断，必须留痕（否则客户端静默
-            // 停在断开状态，业务侧只看到一次 on_disconnected）。
-            NETFW_LOG(LogLevel::Error, "client reconnect timer unavailable, "
-                "reconnect chain stopped");
-        }
+        detail::arm_timer(*reconnect_timer, wait,
+            [d = shared_from_this()](const error_code& ec) {
+                if (ec || !d->owner_alive.load())
+                    return;
+                bool go = false;
+                {
+                    std::lock_guard<std::mutex> lock(d->mutex);
+                    go = d->started && !d->user_stop;
+                }
+                if (go)
+                    d->connect_flow_start();
+            });
+    } else {
+        // 定时器分配失败：重连链条就此中断，必须留痕（否则客户端静默停在
+        // 断开状态，业务侧只看到一次 on_disconnected）。
+        NETFW_LOG(LogLevel::Error, "client reconnect timer unavailable, "
+            "reconnect chain stopped");
     }
 }
 
@@ -772,7 +769,7 @@ void Client::Impl::hb_tick() {
     }
     if (interval <= 0 || !owner_alive.load() || !hb_timer)
         return;
-    detail::arm_timer(*hb_timer, interval, "client heartbeat",
+    detail::arm_timer(*hb_timer, interval,
         [d = shared_from_this()](const error_code& ec) {
             if (ec || !d->owner_alive.load())
                 return;
