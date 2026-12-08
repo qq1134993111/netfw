@@ -553,12 +553,27 @@ static void test_stop_and_restart() {
     auto server = Server::create(pool);
     const uint16_t port = free_port();
     CHECK(server->listen("127.0.0.1", port));
+    // 回显：用于验证重启后数据面仍然可用，而不只是 is_connected() 为真。
+    server->set_on_connect([](const session_ptr& s) {
+        s->set_on_data([](const session_ptr& sess, const std::uint8_t* d,
+                          std::size_t n) -> std::int32_t {
+            sess->send(d, n);
+            return static_cast<std::int32_t>(n);
+        });
+    });
 
     auto client = Client::create(pool);
     client->set_endpoint("127.0.0.1", port);
     Events connected, disconnected;
     std::atomic<bool> saw_stop_disconnected{false};
+    std::mutex last_mutex;
+    std::string last_echo;
     client->set_on_connected([&] { connected.push("ok"); });
+    client->set_on_data([&](const std::uint8_t* d, std::size_t n) -> std::int32_t {
+        std::lock_guard<std::mutex> lock(last_mutex);
+        last_echo.assign(reinterpret_cast<const char*>(d), n);
+        return static_cast<std::int32_t>(n);
+    });
     client->set_on_disconnected([&](const error_code& ec, bool will) {
         disconnected.push("disc");
         if (ec == net::error::operation_aborted && !will)
@@ -586,6 +601,12 @@ static void test_stop_and_restart() {
     client->start();
     CHECK(wait_until([&] { return connected.count("ok") > before; }));
     CHECK(wait_until([&] { return client->is_connected(); }));
+    // 重启之后必须能真正收发数据（新连接、新会话，而不只是状态位）。
+    client->send("again\n");
+    CHECK(wait_until([&] {
+        std::lock_guard<std::mutex> lock(last_mutex);
+        return last_echo == "again\n";
+    }));
 
     client->stop();
     server->stop();
