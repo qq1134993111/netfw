@@ -38,43 +38,44 @@ int main(int argc, char** argv) {
     netfw::io_context_pool pool(2);
     pool.start();
 
-    netfw::Client client(pool, host, port);
+    auto client = netfw::Client::create(pool);
+    client->set_endpoint(host, port);
 
     netfw::tls_config tls;
     tls.enabled = true;
     tls.ca_file = ca;
     tls.verify_peer = true;
     tls.server_name = "localhost";
-    client.set_tls_config(tls);
+    client->set_tls_config(tls);
 
-    client.set_on_connected([] { std::cout << "== TLS connected ==" << std::endl; });
-    client.set_on_connect_failed([](const netfw::error_code& ec, bool will) {
+    client->set_on_connected([] { std::cout << "== TLS connected ==" << std::endl; });
+    client->set_on_connect_failed([](const netfw::error_code& ec, bool will) {
         std::cout << "== connect failed: " << ec.message()
                   << (will ? " (will retry)" : " (giving up)") << " =="
                   << std::endl;
     });
-    client.set_on_disconnected([](const netfw::error_code& ec, bool will) {
+    client->set_on_disconnected([](const netfw::error_code& ec, bool will) {
         std::cout << "== disconnected: " << ec.message()
                   << (will ? " (reconnecting)" : "") << " ==" << std::endl;
     });
-    client.set_on_data([](const std::uint8_t* data, std::size_t len) -> std::int32_t {
+    client->set_on_data([](const std::uint8_t* data, std::size_t len) -> std::int32_t {
         std::cout << "recv: "
                   << std::string(reinterpret_cast<const char*>(data), len)
                   << std::endl;
         return static_cast<std::int32_t>(len);
     });
 
-    client.set_reconnect(0, 2000);
-    client.start();
+    client->set_reconnect(0, 2000);
+    client->start();
 
     std::string line;
     while (std::getline(std::cin, line)) {
-        client.send(line + "\n");
+        client->send(line + "\n");
         if (line == "quit")
             break;
     }
 
-    client.stop();
+    client->stop();
     pool.stop();
     return 0;
 #endif

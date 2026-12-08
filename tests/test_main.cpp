@@ -226,10 +226,10 @@ static void test_plain_echo() {
     io_context_pool pool(2);
     pool.start();
 
-    Server server(pool);
+    auto server = Server::create(pool);
     Events accepted, connected, closed;
 
-    server.set_on_accept([&](const session_ptr& s) {
+    server->set_on_accept([&](const session_ptr& s) {
         accepted.push("accept");
         s->set_matcher([](streambuf_const_iter begin, streambuf_const_iter end) {
             streambuf_const_iter it = begin;
@@ -245,26 +245,27 @@ static void test_plain_echo() {
             return static_cast<std::int32_t>(len);
         });
     });
-    server.set_on_connect([&](const session_ptr&) { connected.push("connect"); });
-    server.set_on_close([&](const error_code&, const session_ptr&) {
+    server->set_on_connect([&](const session_ptr&) { connected.push("connect"); });
+    server->set_on_close([&](const error_code&, const session_ptr&) {
         closed.push("close");
     });
 
     const uint16_t port = free_port();
-    CHECK(server.listen("127.0.0.1", port));
+    CHECK(server->listen("127.0.0.1", port));
 
-    Client client(pool, "127.0.0.1", port);
+    auto client = Client::create(pool);
+    client->set_endpoint("127.0.0.1", port);
     Events client_connected, client_data;
     std::atomic<int> client_msgs{0};
     std::string last;
 
-    client.set_on_connected([&] { client_connected.push("connected"); });
-    client.set_on_data([&](const std::uint8_t* data, std::size_t len) -> std::int32_t {
+    client->set_on_connected([&] { client_connected.push("connected"); });
+    client->set_on_data([&](const std::uint8_t* data, std::size_t len) -> std::int32_t {
         last.assign(reinterpret_cast<const char*>(data), len);
         ++client_msgs;
         return static_cast<std::int32_t>(len);
     });
-    client.set_matcher([](streambuf_const_iter begin, streambuf_const_iter end) {
+    client->set_matcher([](streambuf_const_iter begin, streambuf_const_iter end) {
         streambuf_const_iter it = begin;
         while (it != end) {
             if (*it++ == '\n')
@@ -272,27 +273,27 @@ static void test_plain_echo() {
         }
         return std::make_pair(end, false);
     });
-    client.start();
+    client->start();
 
     CHECK(wait_until([&] { return client_connected.any("connected"); }));
     CHECK(wait_until([&] { return connected.any("connect"); }));
 
-    client.send("hello\n");
-    client.send("world\n");
+    client->send("hello\n");
+    client->send("world\n");
     CHECK(wait_until([&] { return client_msgs.load() >= 2; }));
     CHECK(last == "world\n");
 
     // 会话信息
-    session_ptr sess = client.session();
+    session_ptr sess = client->session();
     CHECK(sess != nullptr);
     CHECK(sess->is_open());
     CHECK(!sess->is_tls());
     CHECK(sess->remote_port() == port);
     CHECK(sess->remote_ip() == "127.0.0.1");
 
-    client.stop();
+    client->stop();
     CHECK(wait_until([&] { return closed.count("close") >= 1; }));
-    server.stop();
+    server->stop();
     pool.stop();
 }
 
@@ -305,8 +306,8 @@ static void test_stream_half_packet() {
     io_context_pool pool(2);
     pool.start();
 
-    Server server(pool);
-    server.set_on_connect([&](const session_ptr& s) {
+    auto server = Server::create(pool);
+    server->set_on_connect([&](const session_ptr& s) {
         // 流模式（无 matcher）：按到达顺序回显原始字节
         s->set_on_data([](const session_ptr& sess, const std::uint8_t* data,
                           std::size_t len) -> std::int32_t {
@@ -316,14 +317,15 @@ static void test_stream_half_packet() {
     });
 
     const uint16_t port = free_port();
-    CHECK(server.listen("127.0.0.1", port));
+    CHECK(server->listen("127.0.0.1", port));
 
-    Client client(pool, "127.0.0.1", port);
+    auto client = Client::create(pool);
+    client->set_endpoint("127.0.0.1", port);
     std::mutex m;
     std::string received;
     std::atomic<int> deliveries{0};
 
-    client.set_on_data([&](const std::uint8_t* data, std::size_t len) -> std::int32_t {
+    client->set_on_data([&](const std::uint8_t* data, std::size_t len) -> std::int32_t {
         std::lock_guard<std::mutex> lock(m);
         // 流模式每次读取都交付整个未消费的缓冲区（设计文档 3.2：返回 0
         // 会把数据留在缓冲区"等待下次读取"，因此它会与新字节一起重新
@@ -336,13 +338,13 @@ static void test_stream_half_packet() {
             return 0;
         return static_cast<std::int32_t>(len);
     });
-    client.start();
-    CHECK(wait_until([&] { return client.is_connected(); }));
+    client->start();
+    CHECK(wait_until([&] { return client->is_connected(); }));
 
     // 分两块发送；回显也可能分片到达。
-    client.send("01234");
+    client->send("01234");
     std::this_thread::sleep_for(120ms);
-    client.send("56789");
+    client->send("56789");
 
     CHECK(wait_until([&] {
         std::lock_guard<std::mutex> lock(m);
@@ -353,8 +355,8 @@ static void test_stream_half_packet() {
         CHECK(received.substr(0, 10) == "0123456789");
     }
 
-    client.stop();
-    server.stop();
+    client->stop();
+    server->stop();
     pool.stop();
 }
 
@@ -367,37 +369,38 @@ static void test_decode_error_closes() {
     io_context_pool pool(2);
     pool.start();
 
-    Server server(pool);
+    auto server = Server::create(pool);
     Events server_closed;
     ec_box close_ec;
-    server.set_on_connect([&](const session_ptr& s) {
+    server->set_on_connect([&](const session_ptr& s) {
         s->set_on_data([](const session_ptr&, const std::uint8_t*,
                           std::size_t) -> std::int32_t {
             return -1; // 致命解码错误
         });
     });
-    server.set_on_close([&](const error_code& ec, const session_ptr&) {
+    server->set_on_close([&](const error_code& ec, const session_ptr&) {
         close_ec.store(ec);
         server_closed.push("close");
     });
 
     const uint16_t port = free_port();
-    CHECK(server.listen("127.0.0.1", port));
+    CHECK(server->listen("127.0.0.1", port));
 
-    Client client(pool, "127.0.0.1", port);
+    auto client = Client::create(pool);
+    client->set_endpoint("127.0.0.1", port);
     Events client_disconnected;
-    client.set_on_disconnected(
+    client->set_on_disconnected(
         [&](const error_code&, bool) { client_disconnected.push("disc"); });
-    client.start();
-    CHECK(wait_until([&] { return client.is_connected(); }));
+    client->start();
+    CHECK(wait_until([&] { return client->is_connected(); }));
 
-    client.send("boom");
+    client->send("boom");
     CHECK(wait_until([&] { return server_closed.any("close"); }));
     CHECK(close_ec.load() == net::error::invalid_argument);
     CHECK(wait_until([&] { return client_disconnected.any("disc"); }));
 
-    client.stop();
-    server.stop();
+    client->stop();
+    server->stop();
     pool.stop();
 }
 
@@ -410,27 +413,28 @@ static void test_recv_timeout() {
     io_context_pool pool(2);
     pool.start();
 
-    Server server(pool);
-    server.sessions().set_default_recv_timeout(300);
+    auto server = Server::create(pool);
+    server->sessions().set_default_recv_timeout(300);
     Events server_closed;
     ec_box close_ec;
-    server.set_on_close([&](const error_code& ec, const session_ptr&) {
+    server->set_on_close([&](const error_code& ec, const session_ptr&) {
         close_ec.store(ec);
         server_closed.push("close");
     });
 
     const uint16_t port = free_port();
-    CHECK(server.listen("127.0.0.1", port));
+    CHECK(server->listen("127.0.0.1", port));
 
-    Client client(pool, "127.0.0.1", port);
-    client.start(); // 连接后保持沉默
-    CHECK(wait_until([&] { return client.is_connected(); }));
+    auto client = Client::create(pool);
+    client->set_endpoint("127.0.0.1", port);
+    client->start(); // 连接后保持沉默
+    CHECK(wait_until([&] { return client->is_connected(); }));
 
     CHECK(wait_until([&] { return server_closed.any("close"); }, 3000));
     CHECK(close_ec.load() == net::error::timed_out);
 
-    client.stop();
-    server.stop();
+    client->stop();
+    server->stop();
     pool.stop();
 }
 
@@ -443,9 +447,9 @@ static void test_heartbeat() {
     io_context_pool pool(2);
     pool.start();
 
-    Server server(pool);
+    auto server = Server::create(pool);
     std::atomic<int> hb_count{0};
-    server.set_on_connect([&](const session_ptr& s) {
+    server->set_on_connect([&](const session_ptr& s) {
         s->set_on_data([&hb_count](const session_ptr& sess,
                                    const std::uint8_t* data,
                                    std::size_t len) -> std::int32_t {
@@ -458,17 +462,18 @@ static void test_heartbeat() {
     });
 
     const uint16_t port = free_port();
-    CHECK(server.listen("127.0.0.1", port));
+    CHECK(server->listen("127.0.0.1", port));
 
-    Client client(pool, "127.0.0.1", port);
-    client.set_heartbeat(150, "HB");
-    client.start();
-    CHECK(wait_until([&] { return client.is_connected(); }));
+    auto client = Client::create(pool);
+    client->set_endpoint("127.0.0.1", port);
+    client->set_heartbeat(150, "HB");
+    client->start();
+    CHECK(wait_until([&] { return client->is_connected(); }));
 
     CHECK(wait_until([&] { return hb_count.load() >= 2; }, 3000));
 
-    client.stop();
-    server.stop();
+    client->stop();
+    server->stop();
     pool.stop();
 }
 
@@ -482,29 +487,30 @@ static void test_reconnect() {
     pool.start();
 
     const uint16_t port = free_port();
-    Client client(pool, "127.0.0.1", port);
+    auto client = Client::create(pool);
+    client->set_endpoint("127.0.0.1", port);
     Events failed, connected;
     std::atomic<bool> last_will_reconnect{true};
-    client.set_on_connect_failed([&](const error_code&, bool will) {
+    client->set_on_connect_failed([&](const error_code&, bool will) {
         last_will_reconnect.store(will);
         failed.push("fail");
     });
-    client.set_on_connected([&] { connected.push("ok"); });
-    client.set_reconnect(20, 150);
-    client.start();
+    client->set_on_connected([&] { connected.push("ok"); });
+    client->set_reconnect(20, 150);
+    client->start();
 
     // 服务端尚未启动：连接失败且 will_reconnect = true。
     CHECK(wait_until([&] { return failed.count("fail") >= 1; }, 3000));
     CHECK(last_will_reconnect.load());
 
     // 现在启动服务端；客户端必须自行重连。
-    Server server(pool);
-    CHECK(server.listen("127.0.0.1", port));
+    auto server = Server::create(pool);
+    CHECK(server->listen("127.0.0.1", port));
     CHECK(wait_until([&] { return connected.any("ok"); }, 5000));
-    CHECK(wait_until([&] { return client.is_connected(); }, 2000));
+    CHECK(wait_until([&] { return client->is_connected(); }, 2000));
 
-    client.stop();
-    server.stop();
+    client->stop();
+    server->stop();
     pool.stop();
 }
 
@@ -518,15 +524,16 @@ static void test_reconnect_exhausted() {
     pool.start();
 
     const uint16_t port = free_port(); // 这里没有服务在监听
-    Client client(pool, "127.0.0.1", port);
+    auto client = Client::create(pool);
+    client->set_endpoint("127.0.0.1", port);
     Events failed;
     std::atomic<bool> last_will_reconnect{true};
-    client.set_on_connect_failed([&](const error_code&, bool will) {
+    client->set_on_connect_failed([&](const error_code&, bool will) {
         last_will_reconnect.store(will);
         failed.push("fail");
     });
-    client.set_reconnect(2, 100); // 尝试两次后放弃
-    client.start();
+    client->set_reconnect(2, 100); // 尝试两次后放弃
+    client->start();
 
     CHECK(wait_until([&] { return !last_will_reconnect.load(); }, 5000));
     CHECK(failed.count("fail") == 2);
@@ -543,15 +550,16 @@ static void test_stop_and_restart() {
     io_context_pool pool(2);
     pool.start();
 
-    Server server(pool);
+    auto server = Server::create(pool);
     const uint16_t port = free_port();
-    CHECK(server.listen("127.0.0.1", port));
+    CHECK(server->listen("127.0.0.1", port));
 
-    Client client(pool, "127.0.0.1", port);
+    auto client = Client::create(pool);
+    client->set_endpoint("127.0.0.1", port);
     Events connected, disconnected;
     std::atomic<bool> saw_stop_disconnected{false};
-    client.set_on_connected([&] { connected.push("ok"); });
-    client.set_on_disconnected([&](const error_code& ec, bool will) {
+    client->set_on_connected([&] { connected.push("ok"); });
+    client->set_on_disconnected([&](const error_code& ec, bool will) {
         disconnected.push("disc");
         if (ec == net::error::operation_aborted && !will)
             saw_stop_disconnected.store(true);
@@ -559,28 +567,28 @@ static void test_stop_and_restart() {
     // 唯一一次权威配置：3 参重载会覆盖 2 参版本，所以简单的重复调用
     // 会悄悄丢掉间隔，并让策略调用计数器变成死代码。
     int policy_calls = 0;
-    client.set_reconnect(100, 100,
+    client->set_reconnect(100, 100,
                          [&policy_calls](int, int, int) -> std::pair<bool, int> {
                              ++policy_calls;
                              return {true, 100};
                          });
 
     // 第 1 轮
-    client.start();
-    CHECK(wait_until([&] { return client.is_connected(); }));
-    client.stop();
+    client->start();
+    CHECK(wait_until([&] { return client->is_connected(); }));
+    client->stop();
     CHECK(wait_until([&] { return saw_stop_disconnected.load(); }));
-    CHECK(!client.is_running());
+    CHECK(!client->is_running());
 
     // 第 2 轮：再次启动（动态策略函数必须已接好）
     connected.push(""); // 重置标记：下面只统计新事件
     const int before = connected.count("ok");
-    client.start();
+    client->start();
     CHECK(wait_until([&] { return connected.count("ok") > before; }));
-    CHECK(wait_until([&] { return client.is_connected(); }));
+    CHECK(wait_until([&] { return client->is_connected(); }));
 
-    client.stop();
-    server.stop();
+    client->stop();
+    server->stop();
     pool.stop();
     // 策略函数只在"运行中断开"之后才会被咨询；stop() 绝不能触发它。
     CHECK(policy_calls == 0);
@@ -643,7 +651,7 @@ static void test_tls_echo() {
     io_context_pool pool(2);
     pool.start();
 
-    Server server(pool);
+    auto server = Server::create(pool);
     tls_config server_tls;
     server_tls.enabled = true;
     server_tls.cert_file = cert;
@@ -652,14 +660,14 @@ static void test_tls_echo() {
     // 测试环境的 OpenSSL 构建禁用了 TLS 1.0/1.1，tlsv1_* 方法会报
     // "no protocols available"，因此显式钉在 TLS 1.2。
     server_tls.pin_tls12 = true;
-    server.set_tls_config(server_tls);
+    server->set_tls_config(server_tls);
 
     Events handshake_ok, connected, closed;
-    server.set_on_tls_handshake([&](const error_code& ec, const session_ptr&) {
+    server->set_on_tls_handshake([&](const error_code& ec, const session_ptr&) {
         if (!ec)
             handshake_ok.push("hs");
     });
-    server.set_on_connect([&](const session_ptr& s) {
+    server->set_on_connect([&](const session_ptr& s) {
         connected.push("ok");
         s->set_on_data([](const session_ptr& sess, const std::uint8_t* data,
                           std::size_t len) -> std::int32_t {
@@ -667,51 +675,52 @@ static void test_tls_echo() {
             return static_cast<std::int32_t>(len);
         });
     });
-    server.set_on_close([&](const error_code&, const session_ptr&) {
+    server->set_on_close([&](const error_code&, const session_ptr&) {
         closed.push("close");
     });
 
     const uint16_t port = free_port();
-    CHECK(server.listen("127.0.0.1", port));
+    CHECK(server->listen("127.0.0.1", port));
 
-    Client client(pool, "127.0.0.1", port);
+    auto client = Client::create(pool);
+    client->set_endpoint("127.0.0.1", port);
     tls_config client_tls;
     client_tls.enabled = true;
     client_tls.ca_file = cert; // 信任自签名证书
     client_tls.verify_peer = true;
     client_tls.server_name = "localhost";
     client_tls.pin_tls12 = true; // 见服务端侧注释
-    client.set_tls_config(client_tls);
+    client->set_tls_config(client_tls);
 
     Events client_connected;
     std::atomic<int> msgs{0};
     std::string last;
     std::mutex m;
-    client.set_on_connected([&] { client_connected.push("ok"); });
-    client.set_on_data([&](const std::uint8_t* data, std::size_t len) -> std::int32_t {
+    client->set_on_connected([&] { client_connected.push("ok"); });
+    client->set_on_data([&](const std::uint8_t* data, std::size_t len) -> std::int32_t {
         std::lock_guard<std::mutex> lock(m);
         last.assign(reinterpret_cast<const char*>(data), len);
         ++msgs;
         return static_cast<std::int32_t>(len);
     });
-    client.start();
+    client->start();
 
     CHECK(wait_until([&] { return client_connected.any("ok"); }, 8000));
     CHECK(wait_until([&] { return handshake_ok.any("hs"); }));
 
-    client.send("tls-hello");
+    client->send("tls-hello");
     CHECK(wait_until([&] { return msgs.load() >= 1; }, 5000));
     {
         std::lock_guard<std::mutex> lock(m);
         CHECK(last == "tls-hello");
     }
 
-    session_ptr sess = client.session();
+    session_ptr sess = client->session();
     CHECK(sess && sess->is_tls());
 
-    client.stop();
+    client->stop();
     CHECK(wait_until([&] { return closed.count("close") >= 1; }));
-    server.stop();
+    server->stop();
     pool.stop();
 
     std::remove(cert.c_str());
@@ -736,37 +745,38 @@ static void test_tls_hostname_verification() {
     io_context_pool pool(2);
     pool.start();
 
-    Server server(pool);
+    auto server = Server::create(pool);
     tls_config server_tls;
     server_tls.enabled = true;
     server_tls.cert_file = cert;
     server_tls.key_file = key;
     server_tls.verify_peer = false;
     server_tls.pin_tls12 = true;
-    server.set_tls_config(server_tls);
+    server->set_tls_config(server_tls);
 
     const uint16_t port = free_port();
-    CHECK(server.listen("127.0.0.1", port));
+    CHECK(server->listen("127.0.0.1", port));
 
     // 依次用不同 server_name 建连，返回是否握手成功。
     auto probe = [&](const std::string& name) {
-        Client client(pool, "127.0.0.1", port);
+        auto client = Client::create(pool);
+        client->set_endpoint("127.0.0.1", port);
         tls_config client_tls;
         client_tls.enabled = true;
         client_tls.ca_file = cert;
         client_tls.verify_peer = true;
         client_tls.server_name = name;
         client_tls.pin_tls12 = true;
-        client.set_tls_config(client_tls);
+        client->set_tls_config(client_tls);
 
         Events connected, failed;
-        client.set_on_connected([&] { connected.push("ok"); });
-        client.set_on_connect_failed(
+        client->set_on_connected([&] { connected.push("ok"); });
+        client->set_on_connect_failed(
             [&](const error_code&, bool) { failed.push("fail"); });
-        client.start();
+        client->start();
         const bool ok = wait_until(
             [&] { return connected.any("ok") || failed.any("fail"); }, 5000);
-        client.stop();
+        client->stop();
         return ok && connected.any("ok");
     };
 
@@ -774,7 +784,7 @@ static void test_tls_hostname_verification() {
     CHECK(!probe("a.b.example.com"));  // F1: 不得跨级匹配
     CHECK(!probe("localhost"));        // F4: 有 SAN 时不得回退 CN
 
-    server.stop();
+    server->stop();
     pool.stop();
 
     std::remove(cert.c_str());
@@ -795,8 +805,9 @@ static TlsOutcome tls_handshake_probe(io_context_pool& pool, std::uint16_t port,
                                       const tls_config& cfg,
                                       int timeout_ms = 4000) {
     TlsOutcome out;
-    Client client(pool, "127.0.0.1", port);
-    client.set_tls_config(cfg);
+    auto client = Client::create(pool);
+    client->set_endpoint("127.0.0.1", port);
+    client->set_tls_config(cfg);
 
     // 关键：回调必须按 shared_ptr 持有状态。Client::stop() 是异步 post，
     // 探针返回后 io 线程仍可能派发回调；若引用捕获栈上 Events/ec_box，
@@ -804,18 +815,18 @@ static TlsOutcome tls_handshake_probe(io_context_pool& pool, std::uint16_t port,
     auto connected = std::make_shared<Events>();
     auto failed = std::make_shared<Events>();
     auto box = std::make_shared<ec_box>();
-    client.set_on_connected([connected] { connected->push("ok"); });
-    client.set_on_connect_failed([failed, box](const error_code& e, bool) {
+    client->set_on_connected([connected] { connected->push("ok"); });
+    client->set_on_connect_failed([failed, box](const error_code& e, bool) {
         box->store(e);
         failed->push("fail");
     });
-    client.start();
+    client->start();
     wait_until([&] { return connected->any("ok") || failed->any("fail"); },
                timeout_ms);
     out.connected_ = connected->any("ok");
     out.failed_ = failed->any("fail");
     out.ec_ = box->load();
-    client.stop();
+    client->stop();
     return out;
 }
 
@@ -884,11 +895,11 @@ static void test_tls_certificate_verification() {
 
     // --- 正常证书：SAN dNSName = localhost ---
     {
-        Server server(pool);
-        server.set_tls_config(
+        auto server = Server::create(pool);
+        server->set_tls_config(
             tls_server_cfg(main_cert.first, main_cert.second));
         const uint16_t port = free_port();
-        CHECK(server.listen("127.0.0.1", port));
+        CHECK(server->listen("127.0.0.1", port));
 
         // ① 正确信任锚 + 精确 SAN 命中 → 成功
         CHECK(tls_handshake_probe(pool, port,
@@ -911,43 +922,43 @@ static void test_tls_certificate_verification() {
         // ⑦ 主机名不匹配 → 必须拒绝
         CHECK(!tls_handshake_probe(pool, port,
               tls_client_cfg(main_cert.first, "evil.example")).connected_);
-        server.stop();
+        server->stop();
     }
 
     // --- 过期证书：链校验必须在 notAfter 处拒绝 ---
     {
-        Server server(pool);
-        server.set_tls_config(
+        auto server = Server::create(pool);
+        server->set_tls_config(
             tls_server_cfg(expired_cert.first, expired_cert.second));
         const uint16_t port = free_port();
-        CHECK(server.listen("127.0.0.1", port));
+        CHECK(server->listen("127.0.0.1", port));
         CHECK(!tls_handshake_probe(pool, port,
               tls_client_cfg(expired_cert.first, "localhost")).connected_);
-        server.stop();
+        server->stop();
     }
 
     // --- 过宽通配符 *.com：F1 要求 base 含点，必须拒绝 ---
     {
-        Server server(pool);
-        server.set_tls_config(
+        auto server = Server::create(pool);
+        server->set_tls_config(
             tls_server_cfg(wide_cert.first, wide_cert.second));
         const uint16_t port = free_port();
-        CHECK(server.listen("127.0.0.1", port));
+        CHECK(server->listen("127.0.0.1", port));
         CHECK(!tls_handshake_probe(pool, port,
               tls_client_cfg(wide_cert.first, "a.com")).connected_);
-        server.stop();
+        server->stop();
     }
 
     // --- 无 SAN 的旧证书：回退 CN=localhost → 成功 ---
     {
-        Server server(pool);
-        server.set_tls_config(
+        auto server = Server::create(pool);
+        server->set_tls_config(
             tls_server_cfg(cn_cert.first, cn_cert.second));
         const uint16_t port = free_port();
-        CHECK(server.listen("127.0.0.1", port));
+        CHECK(server->listen("127.0.0.1", port));
         CHECK(tls_handshake_probe(pool, port,
               tls_client_cfg(cn_cert.first, "localhost")).connected_);
-        server.stop();
+        server->stop();
     }
 
     pool.stop();
@@ -985,18 +996,18 @@ static void test_tls_mutual_auth() {
 
     // 服务端要求客户端证书，信任 client_cert 这把自签 CA。
     {
-        Server server(pool);
-        server.set_tls_config(tls_server_cfg(server_cert.first,
+        auto server = Server::create(pool);
+        server->set_tls_config(tls_server_cfg(server_cert.first,
                                              server_cert.second,
                                              true, client_cert.first));
         auto hs_ok = std::make_shared<Events>();
         auto hs_fail = std::make_shared<Events>();
-        server.set_on_tls_handshake(
+        server->set_on_tls_handshake(
             [hs_ok, hs_fail](const error_code& ec, const session_ptr&) {
                 (ec ? hs_fail : hs_ok)->push(ec ? "fail" : "ok");
             });
         const uint16_t port = free_port();
-        CHECK(server.listen("127.0.0.1", port));
+        CHECK(server->listen("127.0.0.1", port));
 
         // ① 客户端提供受信任证书 → 成功
         auto good = tls_client_cfg(server_cert.first, "localhost");
@@ -1016,21 +1027,21 @@ static void test_tls_mutual_auth() {
         rogue.key_file = rogue_cert.second;
         CHECK(!tls_handshake_probe(pool, port, rogue).connected_);
         CHECK(hs_fail->count("fail") >= 2);
-        server.stop();
+        server->stop();
     }
 
     // 服务端不校验客户端证书 → 任意客户端证书都能握手（verify_peer=false）。
     {
-        Server server(pool);
-        server.set_tls_config(
+        auto server = Server::create(pool);
+        server->set_tls_config(
             tls_server_cfg(server_cert.first, server_cert.second));
         const uint16_t port = free_port();
-        CHECK(server.listen("127.0.0.1", port));
+        CHECK(server->listen("127.0.0.1", port));
         auto rogue = tls_client_cfg(server_cert.first, "localhost");
         rogue.cert_file = rogue_cert.first;
         rogue.key_file = rogue_cert.second;
         CHECK(tls_handshake_probe(pool, port, rogue).connected_);
-        server.stop();
+        server->stop();
     }
 
     pool.stop();
@@ -1072,13 +1083,13 @@ static void test_tls_multiple_ca_files() {
     // 服务端：不设 ca_file，只通过 ca_files 信任两把 CA。
     // 故意在列表中放一个空字符串，验证空元素被跳过而非报错。
     {
-        Server server(pool);
+        auto server = Server::create(pool);
         auto s = tls_server_cfg(server_cert.first, server_cert.second, true);
         s.ca_files = {"", client_a.first, client_b.first, ""};
-        server.set_tls_config(s);
+        server->set_tls_config(s);
 
         const uint16_t port = free_port();
-        CHECK(server.listen("127.0.0.1", port));
+        CHECK(server->listen("127.0.0.1", port));
 
         // ① ca_files 中第一把 CA 签发的客户端 → 成功
         auto a = tls_client_cfg(server_cert.first, "localhost");
@@ -1098,20 +1109,20 @@ static void test_tls_multiple_ca_files() {
         r.key_file = rogue.second;
         CHECK(!tls_handshake_probe(pool, port, r).connected_);
 
-        server.stop();
+        server->stop();
     }
 
     // ca_file 与 ca_files 共存：ca_file 里放 rogue，ca_files 里放 client_a，
     // 两者都应被信任（验证是累加而非互相覆盖）。
     {
-        Server server(pool);
+        auto server = Server::create(pool);
         auto s = tls_server_cfg(server_cert.first, server_cert.second,
                                 true, rogue.first);
         s.ca_files = {client_a.first};
-        server.set_tls_config(s);
+        server->set_tls_config(s);
 
         const uint16_t port = free_port();
-        CHECK(server.listen("127.0.0.1", port));
+        CHECK(server->listen("127.0.0.1", port));
 
         auto a = tls_client_cfg(server_cert.first, "localhost");
         a.cert_file = client_a.first;
@@ -1123,25 +1134,25 @@ static void test_tls_multiple_ca_files() {
         r.key_file = rogue.second;
         CHECK(tls_handshake_probe(pool, port, r).connected_);
 
-        server.stop();
+        server->stop();
     }
 
     // 列表中含不存在的 CA 文件 → fail-closed，所有客户端都握手失败。
     {
-        Server server(pool);
+        auto server = Server::create(pool);
         auto s = tls_server_cfg(server_cert.first, server_cert.second, true);
         s.ca_files = {client_a.first, "./no-such-ca.pem"};
-        server.set_tls_config(s);
+        server->set_tls_config(s);
 
         const uint16_t port = free_port();
-        CHECK(server.listen("127.0.0.1", port));
+        CHECK(server->listen("127.0.0.1", port));
 
         auto a = tls_client_cfg(server_cert.first, "localhost");
         a.cert_file = client_a.first;
         a.key_file = client_a.second;
         CHECK(!tls_handshake_probe(pool, port, a).connected_);
 
-        server.stop();
+        server->stop();
     }
 
     pool.stop();
@@ -1170,11 +1181,11 @@ static void test_tls_config_errors() {
 
     // 客户端侧配置错误
     {
-        Server server(pool);
-        server.set_tls_config(
+        auto server = Server::create(pool);
+        server->set_tls_config(
             tls_server_cfg(main_cert.first, main_cert.second));
         const uint16_t port = free_port();
-        CHECK(server.listen("127.0.0.1", port));
+        CHECK(server->listen("127.0.0.1", port));
 
         // ① ca_file 不存在 → load_verify_file 失败
         CHECK(!tls_handshake_probe(pool, port,
@@ -1188,29 +1199,29 @@ static void test_tls_config_errors() {
         mismatch.cert_file = main_cert.first;
         mismatch.key_file = other_cert.second;
         CHECK(!tls_handshake_probe(pool, port, mismatch).connected_);
-        server.stop();
+        server->stop();
     }
 
     // 服务端侧配置错误
     {
-        Server server(pool);
+        auto server = Server::create(pool);
         auto s = tls_server_cfg(main_cert.first, ""); // key 缺失
-        server.set_tls_config(s);
+        server->set_tls_config(s);
         const uint16_t port = free_port();
-        CHECK(server.listen("127.0.0.1", port));
+        CHECK(server->listen("127.0.0.1", port));
         CHECK(!tls_handshake_probe(pool, port,
               tls_client_cfg(main_cert.first, "localhost")).connected_);
-        server.stop();
+        server->stop();
     }
     {
-        Server server(pool);
+        auto server = Server::create(pool);
         auto s = tls_server_cfg(main_cert.first, other_cert.second); // 不匹配
-        server.set_tls_config(s);
+        server->set_tls_config(s);
         const uint16_t port = free_port();
-        CHECK(server.listen("127.0.0.1", port));
+        CHECK(server->listen("127.0.0.1", port));
         CHECK(!tls_handshake_probe(pool, port,
               tls_client_cfg(main_cert.first, "localhost")).connected_);
-        server.stop();
+        server->stop();
     }
 
     pool.stop();
@@ -1234,19 +1245,19 @@ static void test_tls_data_and_heartbeat() {
     io_context_pool pool(2);
     pool.start();
 
-    Server server(pool);
-    server.set_tls_config(tls_server_cfg(cert.first, cert.second));
+    auto server = Server::create(pool);
+    server->set_tls_config(tls_server_cfg(cert.first, cert.second));
     // 回调状态全部用 shared_ptr 持有：session/client 的回调可能在
     // stop() 之后才由 io 线程派发，栈对象引用捕获会导致悬垂。
     auto handshake = std::make_shared<Events>();
     auto server_closed = std::make_shared<Events>();
     auto client_connected = std::make_shared<Events>();
     auto server_hb = std::make_shared<std::atomic<int>>(0);
-    server.set_on_tls_handshake(
+    server->set_on_tls_handshake(
         [handshake](const error_code& ec, const session_ptr&) {
             if (!ec) handshake->push("ok");
         });
-    server.set_on_connect([server_hb](const session_ptr& s) {
+    server->set_on_connect([server_hb](const session_ptr& s) {
         s->set_on_data([server_hb](const session_ptr& sess,
                                    const std::uint8_t* d,
                                    std::size_t n) -> std::int32_t {
@@ -1259,33 +1270,34 @@ static void test_tls_data_and_heartbeat() {
             return static_cast<std::int32_t>(n);
         });
     });
-    server.set_on_close([server_closed](const error_code&, const session_ptr&) {
+    server->set_on_close([server_closed](const error_code&, const session_ptr&) {
         server_closed->push("close");
     });
 
     const uint16_t port = free_port();
-    CHECK(server.listen("127.0.0.1", port));
+    CHECK(server->listen("127.0.0.1", port));
 
-    Client client(pool, "127.0.0.1", port);
-    client.set_tls_config(tls_client_cfg(cert.first, "localhost"));
-    client.set_on_connected([client_connected] { client_connected->push("ok"); });
+    auto client = Client::create(pool);
+    client->set_endpoint("127.0.0.1", port);
+    client->set_tls_config(tls_client_cfg(cert.first, "localhost"));
+    client->set_on_connected([client_connected] { client_connected->push("ok"); });
 
     constexpr int kBlocks = 64;
     constexpr std::size_t kBlockBytes = 4096;
     constexpr std::size_t kTotal = kBlocks * kBlockBytes;
     auto echo_mutex = std::make_shared<std::mutex>();
     auto echoed = std::make_shared<std::string>();
-    client.set_on_data([echoed, echo_mutex](const std::uint8_t* d,
+    client->set_on_data([echoed, echo_mutex](const std::uint8_t* d,
                                             std::size_t n) -> std::int32_t {
         std::lock_guard<std::mutex> lock(*echo_mutex);
         echoed->append(reinterpret_cast<const char*>(d), n);
         return static_cast<std::int32_t>(n);
     });
 
-    client.start();
+    client->start();
     CHECK(wait_until([&] { return client_connected->any("ok"); }, 8000));
     CHECK(handshake->any("ok"));
-    session_ptr sess = client.session();
+    session_ptr sess = client->session();
     CHECK(sess && sess->is_tls() && sess->is_open());
 
     // 64 × 4 KiB，每块前 4 字节编码序号，其余为 'x'，便于逐字节校验。
@@ -1295,7 +1307,7 @@ static void test_tls_data_and_heartbeat() {
         payload[1] = static_cast<char>((i >> 8) & 0xff);
         payload[2] = static_cast<char>((i >> 16) & 0xff);
         payload[3] = static_cast<char>((i >> 24) & 0xff);
-        client.send(std::move(payload));
+        client->send(std::move(payload));
     }
     CHECK(wait_until([&] {
         std::lock_guard<std::mutex> lock(*echo_mutex);
@@ -1323,20 +1335,21 @@ static void test_tls_data_and_heartbeat() {
     }
 
     // 数据面校验完成后关闭该连接。
-    client.stop();
+    client->stop();
     CHECK(wait_until([&] { return server_closed->count("close") >= 1; }));
 
     // 心跳必须在 start() 之前配置：Client::set_heartbeat 只更新配置，
     // 定时器在 on_connected_success() -> start_hb() 中启动。
-    Client hb_client(pool, "127.0.0.1", port);
-    hb_client.set_tls_config(tls_client_cfg(cert.first, "localhost"));
-    hb_client.set_heartbeat(80, "HB");
-    hb_client.start();
+    auto hb_client = Client::create(pool);
+    hb_client->set_endpoint("127.0.0.1", port);
+    hb_client->set_tls_config(tls_client_cfg(cert.first, "localhost"));
+    hb_client->set_heartbeat(80, "HB");
+    hb_client->start();
     CHECK(wait_until([&] { return server_hb->load() >= 2; }, 5000));
-    hb_client.stop();
+    hb_client->stop();
     CHECK(wait_until([&] { return server_closed->count("close") >= 2; }));
 
-    server.stop();
+    server->stop();
     pool.stop();
 
     std::remove(cert.first.c_str());
@@ -1377,47 +1390,137 @@ static void test_tls_data_and_heartbeat() {
 // 设计为在 ThreadSanitizer / AddressSanitizer 下运行。
 // ---------------------------------------------------------------------------
 
+// 回归测试：连接目标改为 set_endpoint() 之后，未设置目标时 start() 必须
+// 记录错误并直接返回（不启动、不解引用空 host），补全配置后仍可启动。
+static void test_client_requires_target() {
+    std::printf("[test] client requires endpoint\n");
+
+    io_context_pool pool(2);
+    pool.start();
+
+    auto client = Client::create(pool);
+    client->start(); // 未设置：host 为空、port == 0
+    CHECK(!client->is_running());
+
+    client->set_endpoint("", free_port()); // host 为空
+    client->start();
+    CHECK(!client->is_running());
+
+    client->set_endpoint("127.0.0.1", 0); // port 为 0
+    client->start();
+    CHECK(!client->is_running());
+
+    client->set_endpoint("127.0.0.1", free_port());
+    client->start(); // 配置齐全：进入运行态（能否连上由对端决定）
+    CHECK(client->is_running());
+    client->stop();
+    CHECK(!client->is_running());
+
+    pool.stop();
+}
+
+// 回归测试：Server/Client 改为 shared_ptr 所有权之后，不调用 stop() 直接
+// 销毁对象也必须安全——析构把 acceptor/定时器/resolver/会话的清理 post 回
+// 各自的 io_context，而所有迟到的 handler 都因 weak_ptr 失效变成 no-op。
+static void test_destroy_without_stop() {
+    std::printf("[test] destroy without stop\n");
+
+    io_context_pool pool(2);
+    pool.start();
+
+    for (int round = 0; round < 3; ++round) {
+        const uint16_t port = free_port();
+        std::atomic<int> accepted{0};
+        auto server = Server::create(pool);
+        server->set_on_accept([&](const session_ptr& s) {
+            ++accepted;
+            s->set_on_data([](const session_ptr&, const std::uint8_t*,
+                              std::size_t n) -> std::int32_t {
+                return static_cast<std::int32_t>(n);
+            });
+        });
+        CHECK(server->listen("127.0.0.1", port));
+
+        std::atomic<bool> connected{false};
+        auto client = Client::create(pool);
+        client->set_endpoint("127.0.0.1", port);
+        client->set_on_connected([&] { connected = true; });
+        client->start();
+        CHECK(wait_until([&] { return connected.load(); }, 2000));
+
+        // 刻意不调用 stop()：客户端先析构，服务端随后析构。
+        client.reset();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        server.reset();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        CHECK(accepted.load() >= 1);
+    }
+
+    // 目标端口无人监听：销毁正在连接/重连中的客户端。
+    {
+        auto client = Client::create(pool);
+        client->set_endpoint("127.0.0.1", free_port());
+        client->set_reconnect(0, 10);
+        client->set_connect_timeout(20);
+        client->start();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        client.reset();
+    }
+
+    // 只监听、没有任何连接：直接销毁 Server。
+    {
+        auto server = Server::create(pool);
+        CHECK(server->listen("127.0.0.1", free_port()));
+        server.reset();
+    }
+
+    // 给 io 线程的清理任务留出执行时间，再停池。
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    pool.stop();
+}
+
 static void test_stress_rapid_connect_disconnect() {
     std::printf("[test] stress: rapid connect/disconnect cycles\n");
 
     io_context_pool pool(4);
     pool.start();
 
-    Server server(pool);
+    auto server = Server::create(pool);
     std::atomic<int> accept_count{0};
     std::atomic<int> close_count{0};
 
-    server.set_on_accept([&](const session_ptr&) {
+    server->set_on_accept([&](const session_ptr&) {
         ++accept_count;
     });
-    server.set_on_close([&](const error_code&, const session_ptr&) {
+    server->set_on_close([&](const error_code&, const session_ptr&) {
         ++close_count;
     });
 
     const uint16_t port = free_port();
-    CHECK(server.listen("127.0.0.1", port));
+    CHECK(server->listen("127.0.0.1", port));
 
     // 快速创建并销毁客户端
     const int num_cycles = 50;
     for (int i = 0; i < num_cycles; ++i) {
-        Client client(pool, "127.0.0.1", port);
+        auto client = Client::create(pool);
+        client->set_endpoint("127.0.0.1", port);
         std::atomic<bool> connected{false};
 
-        client.set_on_connected([&] { connected.store(true); });
-        client.set_reconnect(0, 100); // 不重连，只尝试一次
-        client.start();
+        client->set_on_connected([&] { connected.store(true); });
+        client->set_reconnect(0, 100); // 不重连，只尝试一次
+        client->start();
 
         // 稍等连接建立
         wait_until([&] { return connected.load(); }, 500);
 
         // 已连接则发一条消息
         if (connected.load())
-            client.send("test\n");
+            client->send("test\n");
 
         // 稍作延迟
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
-        client.stop();
+        client->stop();
         // 不等待完整清理——让框架异步处理。~Client 随后 post teardown；
         // 池会一直运行到下面的 pool.stop()，所以任务不会被丢弃。
     }
@@ -1429,7 +1532,7 @@ static void test_stress_rapid_connect_disconnect() {
     CHECK(accept_count.load() > 0);
     CHECK(close_count.load() > 0);
 
-    server.stop();
+    server->stop();
     pool.stop();
 
     std::printf("  stress test completed: %d accepts, %d closes\n",
@@ -1446,13 +1549,13 @@ static void test_stress_concurrent_on_one_session() {
     io_context_pool pool(2);
     pool.start();
 
-    Server server(pool);
+    auto server = Server::create(pool);
     std::atomic<int> close_count{0};
     // 所有客户端都被汇聚到的那一个服务端会话。
     std::mutex sess_mutex;
     session_ptr shared_sess;
 
-    server.set_on_accept([&](const session_ptr&) {
+    server->set_on_accept([&](const session_ptr&) {
         // 把已接受的连接轮询地指向共享会话，使并发客户端最终共享
         // 同一个 Session 对象。
         session_ptr target;
@@ -1469,7 +1572,7 @@ static void test_stress_concurrent_on_one_session() {
             // 重点是单个 Session 上的并发。）
         }
     });
-    server.set_on_connect([&](const session_ptr& s) {
+    server->set_on_connect([&](const session_ptr& s) {
         s->set_on_data([](const session_ptr& sess, const std::uint8_t* data,
                           std::size_t len) -> std::int32_t {
             sess->send(data, len); // 回显
@@ -1485,12 +1588,12 @@ static void test_stress_concurrent_on_one_session() {
             return std::make_pair(end, false);
         });
     });
-    server.set_on_close([&](const error_code&, const session_ptr&) {
+    server->set_on_close([&](const error_code&, const session_ptr&) {
         ++close_count;
     });
 
     const uint16_t port = free_port();
-    CHECK(server.listen("127.0.0.1", port));
+    CHECK(server->listen("127.0.0.1", port));
 
     // 并发启动多个客户端；各自连接、发送一批数据，并在其他客户端仍在
     // 运行时停止——最大化 connect/close/send 路径在框架清理机制上的
@@ -1501,21 +1604,22 @@ static void test_stress_concurrent_on_one_session() {
     threads.reserve(num_clients);
     for (int i = 0; i < num_clients; ++i) {
         threads.emplace_back([&, i] {
-            Client client(pool, "127.0.0.1", port);
+            auto client = Client::create(pool);
+            client->set_endpoint("127.0.0.1", port);
             std::atomic<bool> connected{false};
-            client.set_on_connected([&] {
+            client->set_on_connected([&] {
                 connected.store(true);
                 ++connected_total;
             });
-            client.set_reconnect(0, 100);
-            client.start();
+            client->set_reconnect(0, 100);
+            client->start();
             wait_until([&] { return connected.load(); }, 1000);
             if (connected.load()) {
                 for (int j = 0; j < 5; ++j)
-                    client.send("burst\n");
+                    client->send("burst\n");
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            client.stop();
+            client->stop();
         });
     }
     for (auto& t : threads)
@@ -1526,7 +1630,7 @@ static void test_stress_concurrent_on_one_session() {
     CHECK(connected_total.load() > 0);
     CHECK(close_count.load() > 0);
 
-    server.stop();
+    server->stop();
     pool.stop();
 
     std::printf("  stress test completed: %d connected, %d server closes\n",
@@ -1576,6 +1680,8 @@ int main() {
     test_tls_multiple_ca_files();        // ca_files 多 CA 信任
     test_tls_config_errors();            // 配置错误 fail-closed
     test_tls_data_and_heartbeat();       // 数据面/心跳/回调
+    test_client_requires_target();             // set_endpoint 校验
+    test_destroy_without_stop();               // 不 stop() 直接析构
     test_stress_rapid_connect_disconnect();    // 修复 P3-3：新增压力测试
     test_stress_concurrent_on_one_session();   // 第二轮评审：并发压力测试
 

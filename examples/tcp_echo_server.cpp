@@ -38,7 +38,7 @@ int main(int argc, char** argv) {
     netfw::io_context_pool pool(2);
     pool.start();
 
-    netfw::Server server(pool);
+    auto server = netfw::Server::create(pool);
 
     // 按行的包模式：数据按完整行交付。
     auto line_matcher =
@@ -52,7 +52,7 @@ int main(int argc, char** argv) {
             return std::make_pair(end, false);
         };
 
-    server.set_on_accept([&](const netfw::session_ptr& session) {
+    server->set_on_accept([&](const netfw::session_ptr& session) {
         std::cout << "accepted session " << session->id() << " from "
                   << session->remote_ip() << ":" << session->remote_port()
                   << std::endl;
@@ -66,15 +66,15 @@ int main(int argc, char** argv) {
                 return static_cast<std::int32_t>(len);
             });
     });
-    server.set_on_connect(
+    server->set_on_connect(
         [&](const netfw::session_ptr&) { /* 业务就绪 */ });
-    server.set_on_close([](const netfw::error_code& ec,
+    server->set_on_close([](const netfw::error_code& ec,
                            const netfw::session_ptr& s) {
         std::cout << "session " << s->id() << " closed: "
                   << (ec ? ec.message() : std::string("ok")) << std::endl;
     });
 
-    if (!server.listen("0.0.0.0", port)) {
+    if (!server->listen("0.0.0.0", port)) {
         std::cerr << "listen failed on port " << port << std::endl;
         return 1;
     }

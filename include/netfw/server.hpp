@@ -7,17 +7,28 @@
 #include "netfw/socket_options.hpp"
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 
 namespace netfw {
 
 class io_context_pool;
 
-class Server {
+// TCP/TLS 服务端。**必须由 std::shared_ptr 持有**：所有异步回调都只持
+// weak_from_this()，最后一个 shared_ptr 释放时对象立即析构，acceptor、
+// 退避定时器和 SessionManager 的清理会 post 到 accept 的 io_context 上
+// 执行，保证这些对象始终在拥有它们的线程上销毁。
+//
+// 构造函数是私有的——统一用 Server::create() 创建。栈对象、unique_ptr 和
+// 裸 new 都会在编译期被拒绝，因此运行期不需要再检查所有权。
+class Server : public std::enable_shared_from_this<Server> {
 public:
-    explicit Server(io_context_pool& pool);
+    // 创建服务端。返回的 shared_ptr 是唯一合法的持有方式（见类注释）。
+    [[nodiscard]] static std::shared_ptr<Server> create(io_context_pool& pool);
+
     ~Server();
 
     Server(const Server&) = delete;
@@ -51,8 +62,42 @@ public:
     void close_session(std::uint64_t id);
 
 private:
-    struct Impl;
-    std::shared_ptr<Impl> d_;
+    // 由 create() 调用；shared_ptr 是唯一合法的持有方式，因此不公开。
+    explicit Server(io_context_pool& pool);
+
+    // ---- 配置（mutex_ 保护：setter 可从任意线程调用，io 线程读取）----
+    io_context_pool& pool_;
+    // 由 Server 持有：会话只对管理器持弱引用，管理器随 Server 一起消亡，
+    // 不会延长会话的生命周期。
+    std::shared_ptr<SessionManager> mgr_;
+    std::mutex mutex_;
+    socket_options sock_opts_;
+    tls_config tls_cfg_;
+
+    std::function<void(const session_ptr&)> on_accept_;
+    std::function<void(const error_code&, const session_ptr&)> on_tls_handshake_;
+    std::function<void(const session_ptr&)> on_connect_;
+    std::function<void(const error_code&, const session_ptr&)> on_close_;
+
+    // ---- accept 状态（仅最近一次 listen 选中的 accept_io 线程访问）----
+    std::atomic<bool> listening_{false};
+    std::atomic<net::io_context*> accept_io_{nullptr};
+    std::unique_ptr<net::ip::tcp::acceptor> acceptor_;
+    std::unique_ptr<net::steady_timer> backoff_timer_;
+    // 修复 P1-3：accept 错误退避的连续错误计数。只有 accept_io 线程读写，
+    // 普通 int 即可。
+    int consecutive_accept_errors_ = 0;
+    static constexpr int s_kMaxConsecutiveErrors = 100;
+    static constexpr int s_kBackoffDelayMs = 100;
+
+    // ---- 内部实现（定义在 src/server.cpp）----
+    // 在 accept_io 线程上同步执行解析/绑定/监听；由 listen() post 调用。
+    bool do_listen(const std::string& host, std::uint16_t port);
+    void do_accept();
+    void setup_session(net::ip::tcp::socket&& socket, net::io_context& target_io);
+    void finish_handshake(const session_ptr& sess, const error_code& ec);
+    void session_gone(const session_ptr& sess, const error_code& ec);
+    void teardown();
 };
 
 } // namespace netfw

@@ -6,6 +6,7 @@
 #include "netfw/socket_options.hpp"
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -14,13 +15,22 @@ namespace netfw {
 
 class io_context_pool;
 
-class Client {
+// TCP/TLS 客户端。**必须由 std::shared_ptr 持有**：所有异步回调都只持
+// weak_from_this()，最后一个 shared_ptr 释放时对象立即析构，定时器、
+// resolver、会话的清理会 post 到客户端自己的 io_context 上执行。
+//
+// 构造函数是私有的——统一用 Client::create() 创建。栈对象、unique_ptr 和
+// 裸 new 都会在编译期被拒绝，因此运行期不需要再检查所有权。
+class Client : public std::enable_shared_from_this<Client> {
 public:
     using reconnect_policy_fn =
         std::function<std::pair<bool, int>(int current, int max, int default_wait_ms)>;
     using heartbeat_content_fn = std::function<std::string(void*)>;
 
-    explicit Client(io_context_pool& pool, std::string host, std::uint16_t port);
+    // 创建客户端。连接目标用 set_endpoint() 配置；返回的
+    // shared_ptr 是唯一合法的持有方式（见类注释）。
+    [[nodiscard]] static std::shared_ptr<Client> create(io_context_pool& pool);
+
     ~Client();
 
     Client(const Client&) = delete;
@@ -48,6 +58,11 @@ public:
     // ---- 配置与回调（必须在 start() 之前设置一次，之后只读）----
     // io 线程直接读取这些字段、不加锁；因此上面的约束是正确性要求，
     // start() 之后调用 setter 会构成数据竞争。
+
+    // 连接目标（远端 host + port）。必须在 start() 之前设置；host 为空
+    // 或 port == 0 时 start() 记录一条错误日志并直接返回，不会发起连接。
+    void set_endpoint(std::string host, std::uint16_t port);
+
     void set_reconnect(int max_attempts, int interval_ms,
                        reconnect_policy_fn fn = {});
     void set_heartbeat(int interval_ms, std::string content,
@@ -78,13 +93,72 @@ public:
     session_ptr session() const;
 
 private:
-    struct Impl;
-    std::shared_ptr<Impl> d_;
+    // 由 create() 调用；shared_ptr 是唯一合法的持有方式，因此不公开。
+    Client(io_context_pool& pool);
 
-    std::string host_;
-    std::uint16_t port_;
     io_context_pool& pool_;
+    std::string host_;         // set_endpoint() 设置，start() 前固定
+    std::uint16_t port_ = 0;   // set_endpoint() 设置，start() 前固定
+    std::atomic<net::io_context*> io_{nullptr}; // 由 start() 设置，跨线程读取
+    std::unique_ptr<net::ip::tcp::resolver> resolver_; // 仅 io 线程访问
+
+    // ---- 生命周期状态 ----
+    // started_/user_stop_/attempts_/ever_connected_/connecting_ 由用户线程
+    // （start/stop/~Client）与 io 线程共同访问，全部用 std::atomic；读写
+    // 两侧都不加锁。session_ 走 C++17 原子快照（见下）。
+    // suppress_session_close_/last_wait_ms_ 仅 io 线程访问，普通类型即可。
+    std::atomic<bool> started_{false};
+    std::atomic<bool> user_stop_{false};
+    // 由 atomic_load/store/exchange 自由函数访问（C++17）；用户线程读
+    // （send/is_connected/session()）与 io 线程写并发，禁止普通赋值。
+    session_ptr session_;
+    std::atomic<bool> ever_connected_{false};
+    std::atomic<bool> connecting_{false};
+    bool suppress_session_close_ = false;
+    std::atomic<int> attempts_{0};
+    int last_wait_ms_ = -1;
     std::atomic<bool> running_{false};
+
+    // ---- 配置（start() 前设置一次，之后只读）----
+    int max_reconnect_ = 0; // 无策略函数时 <= 0 表示不限次数
+    int reconnect_interval_ms_ = 3000;
+    reconnect_policy_fn reconnect_fn_;
+    int hb_interval_ms_ = 0;
+    std::string hb_content_;
+    heartbeat_content_fn hb_fn_;
+    int recv_timeout_ms_ = 0;
+    int connect_timeout_ms_ = 0;
+    socket_options sock_opts_;
+    tls_config tls_cfg_;
+    void* user_data_ = nullptr;
+    matcher_fn matcher_;
+
+    // ---- 回调（start() 前设置一次，之后只读）----
+    std::function<void()> on_connected_;
+    std::function<void(const error_code&, bool)> on_connect_failed_;
+    std::function<void(const error_code&, bool)> on_disconnected_;
+    client_data_callback on_data_;
+
+    // ---- 定时器（仅 io 线程访问）----
+    std::unique_ptr<net::steady_timer> connect_timer_;
+    std::unique_ptr<net::steady_timer> reconnect_timer_;
+    std::unique_ptr<net::steady_timer> hb_timer_;
+
+    // ---- 内部实现（定义在 src/client.cpp）----
+    bool still_current(const session_ptr& sess);
+    void connect_flow_start();
+    void do_connect(const net::ip::tcp::resolver::results_type& results);
+    void on_connected_success(const session_ptr& sess);
+    void on_connect_timeout();
+    void handle_error(const error_code& ec);
+    void session_closed_on_io(const error_code& ec);
+    void finish_attempt(const error_code& ec);
+    bool decide_reconnect();
+    void schedule_reconnect();
+    void do_user_stop();
+    void start_hb();
+    void stop_hb();
+    void hb_tick();
 };
 
 } // namespace netfw

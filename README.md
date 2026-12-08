@@ -96,7 +96,9 @@ cmake --build build --config Release -- /m
 netfw::io_context_pool pool(2);
 pool.start();
 
-netfw::Server server(pool);
+// Server/Client 必须由 std::shared_ptr 持有：异步回调只持 weak_ptr，
+// 最后一个 shared_ptr 释放时对象析构并异步清理 acceptor/会话。
+auto server = netfw::Server::create(pool);
 
 // 包模式匹配器：遇到 '\n' 认为一个完整包结束
 auto line_matcher =
@@ -109,7 +111,7 @@ auto line_matcher =
         return std::make_pair(end, false);
     };
 
-server.set_on_accept([&](const netfw::session_ptr& session) {
+server->set_on_accept([&](const netfw::session_ptr& session) {
     session->set_matcher(line_matcher);
     session->set_on_data(
         [&](const netfw::session_ptr& s, const std::uint8_t* data,
@@ -119,7 +121,7 @@ server.set_on_accept([&](const netfw::session_ptr& session) {
         });
 });
 
-server.listen("0.0.0.0", 9000);
+server->listen("0.0.0.0", 9000);
 ```
 
 ### Echo 客户端
@@ -127,23 +129,24 @@ server.listen("0.0.0.0", 9000);
 ```cpp
 #include "netfw/client.hpp"
 
-netfw::Client client(pool, "127.0.0.1", 9000);
+auto client = netfw::Client::create(pool);
+client->set_endpoint("127.0.0.1", 9000);   // 远端 host + port
 
-client.set_on_connected([] { /* 已连接 */ });
-client.set_on_disconnected([](const netfw::error_code& ec, bool will) {
+client->set_on_connected([] { /* 已连接 */ });
+client->set_on_disconnected([](const netfw::error_code& ec, bool will) {
     /* will == true 表示稍后会自动重连 */
 });
-client.set_on_data([](const std::uint8_t* data, std::size_t len) -> std::int32_t {
+client->set_on_data([](const std::uint8_t* data, std::size_t len) -> std::int32_t {
     return static_cast<std::int32_t>(len);
 });
 
-client.set_reconnect(0, 2000);   // 0 = 无限次，每 2s 重试
-client.set_heartbeat(30000, "ping");
-client.start();
+client->set_reconnect(0, 2000);   // 0 = 无限次，每 2s 重试
+client->set_heartbeat(30000, "ping");
+client->start();
 
-client.send("hello\n");
+client->send("hello\n");
 // ...
-client.stop();   // 停止后不再自动重连
+client->stop();   // 停止后不再自动重连
 ```
 
 完整可运行示例见 `examples/`（`tcp_echo_server.cpp`、`tcp_echo_client.cpp`、
@@ -152,6 +155,20 @@ client.stop();   // 停止后不再自动重连
 ---
 
 ## 核心概念与 API
+
+> **所有权约定**：`Server` / `Client` 内部所有异步回调都只持 `weak_ptr`，
+> 因此对象必须由 `shared_ptr` 持有，统一用工厂创建：
+>
+> ```cpp
+> auto server = netfw::Server::create(pool);
+> auto client = netfw::Client::create(pool);
+> client->set_endpoint("127.0.0.1", 9000);   // 连接目标
+> ```
+>
+> 两者的构造函数都是私有的，栈对象、`unique_ptr` 和裸 `new` 会直接编译
+> 失败（`Session` 例外：它由框架内部创建，外部只会拿到 `session_ptr`）。
+> 最后一个 `shared_ptr` 释放时对象立即析构，acceptor、定时器、resolver
+> 和会话的清理会 post 回各自所属的 io_context 线程执行。
 
 ### io_context_pool
 
@@ -167,6 +184,7 @@ pool.stop();                             // 停止并 join 所有线程
 
 | 接口 | 说明 |
 | --- | --- |
+| `set_endpoint(host, port)` | 连接目标（远端 host + port）。必须在 `start()` 之前设置；host 为空或 port 为 0 时 `start()` 记录错误并直接返回。 |
 | `set_on_connected()` | TCP 建立（且 TLS 握手成功，若启用）后触发。 |
 | `set_on_connect_failed(ec, will_reconnect)` | 连接尝试失败（超时/拒绝/DNS/TLS 握手失败）。 |
 | `set_on_disconnected(ec, will_reconnect)` | 曾连接成功后链路断开（对端关闭、网络错误、接收超时、本地 `stop()`）。 |
@@ -189,7 +207,7 @@ pool.stop();                             // 停止并 join 所有线程
 | `set_on_close(ec, session_ptr)` | 会话关闭。 |
 | `listen(host, port)` | 阻塞直至监听建立（成功返回 `true`）。 |
 | `stop()` | 停止监听并关闭所有会话。 |
-| `sessions()` | 返回 `SessionManager&`（由内部 Impl 持有，随 Impl 生命周期），可遍历/关闭会话、设置全局默认与单会话覆盖。 |
+| `sessions()` | 返回 `SessionManager&`（由 `Server` 持有，生命周期同 `Server`），可遍历/关闭会话、设置全局默认与单会话覆盖。 |
 
 ### Session
 

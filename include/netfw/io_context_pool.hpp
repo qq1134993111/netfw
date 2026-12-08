@@ -49,9 +49,9 @@ private:
     // shutdown() / destroy() 提升为 public，供 ~io_context_pool 做两阶段
     // 销毁（见 io_context_pool.cpp）。直接按容器顺序逐个析构 io_context 是
     // 不安全的：~io_context 是"shutdown（销毁队列中的 handler）+ destroy
-    // （释放 service）"，而队列里的 handler 可能持有 Server/Client 的 Impl，
-    // 释放它会连带析构会话与 socket——如果 socket 属于另一个已经被销毁的
-    // 上下文，析构时就会访问已释放的 service。
+    // （释放 service）"，而队列里的 handler 可能持有 Server/Client 在析构时
+    // post 出来的清理任务（acceptor、定时器、resolver、会话）——那些 asio
+    // 对象可能属于另一个已经被销毁的上下文，析构时就会访问已释放的 service。
     class pool_context : public net::io_context {
     public:
         using net::io_context::shutdown;

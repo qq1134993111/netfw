@@ -38,7 +38,7 @@ int main(int argc, char** argv) {
     netfw::io_context_pool pool(2);
     pool.start();
 
-    netfw::Server server(pool);
+    auto server = netfw::Server::create(pool);
 
     netfw::tls_config tls;
     tls.enabled = true;
@@ -58,18 +58,18 @@ int main(int argc, char** argv) {
         std::cout << "note: no ca_file given; server does not verify client "
                      "certificates (pass a 4th arg for mTLS)" << std::endl;
     }
-    server.set_tls_config(tls);
+    server->set_tls_config(tls);
 
-    server.set_on_accept([&](const netfw::session_ptr& session) {
+    server->set_on_accept([&](const netfw::session_ptr& session) {
         std::cout << "accepted session " << session->id() << " (TLS pending)"
                   << std::endl;
     });
-    server.set_on_tls_handshake([](const netfw::error_code& ec,
+    server->set_on_tls_handshake([](const netfw::error_code& ec,
                                    const netfw::session_ptr& s) {
         std::cout << "session " << s->id() << " TLS handshake "
                   << (ec ? "FAILED: " + ec.message() : "OK") << std::endl;
     });
-    server.set_on_connect([&](const netfw::session_ptr& s) {
+    server->set_on_connect([&](const netfw::session_ptr& s) {
         std::cout << "session " << s->id() << " ready" << std::endl;
         s->set_on_data(
             [](const netfw::session_ptr& sess, const std::uint8_t* data,
@@ -78,13 +78,13 @@ int main(int argc, char** argv) {
                 return static_cast<std::int32_t>(len);
             });
     });
-    server.set_on_close([](const netfw::error_code& ec,
+    server->set_on_close([](const netfw::error_code& ec,
                            const netfw::session_ptr& s) {
         std::cout << "session " << s->id() << " closed: "
                   << (ec ? ec.message() : std::string("ok")) << std::endl;
     });
 
-    if (!server.listen("0.0.0.0", port)) {
+    if (!server->listen("0.0.0.0", port)) {
         std::cerr << "listen failed on port " << port << std::endl;
         return 1;
     }

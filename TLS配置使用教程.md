@@ -67,21 +67,21 @@ openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
 netfw::io_context_pool pool(2);
 pool.start();
 
-netfw::Server server(pool);
+auto server = netfw::Server::create(pool);
 
 netfw::tls_config tls;
 tls.enabled    = true;
 tls.cert_file  = "server.crt";
 tls.key_file   = "server.key";
 tls.verify_peer = false;   // 不要求客户端证书（单向 TLS）
-server.set_tls_config(tls);
+server->set_tls_config(tls);
 
-server.set_on_tls_handshake([](const netfw::error_code& ec,
+server->set_on_tls_handshake([](const netfw::error_code& ec,
                                const netfw::session_ptr& s) {
     // 握手失败时 ec 非 0；此回调后失败会话不会进入 on_connect
 });
 
-server.set_on_connect([](const netfw::session_ptr& s) {
+server->set_on_connect([](const netfw::session_ptr& s) {
     s->set_on_data([](const netfw::session_ptr& sess,
                       const std::uint8_t* d, std::size_t n) -> std::int32_t {
         sess->send(d, n);              // 业务只在握手成功后开始
@@ -89,7 +89,7 @@ server.set_on_connect([](const netfw::session_ptr& s) {
     });
 });
 
-server.listen("0.0.0.0", 9443);
+server->listen("0.0.0.0", 9443);
 ```
 
 > `set_tls_config` 必须在 `listen()` 之前调用。
@@ -97,25 +97,26 @@ server.listen("0.0.0.0", 9443);
 ### 3.2 客户端
 
 ```cpp
-netfw::Client client(pool, "127.0.0.1", 9443);
+auto client = netfw::Client::create(pool);
+client->set_endpoint("127.0.0.1", 9443);
 
 netfw::tls_config tls;
 tls.enabled     = true;
 tls.ca_file     = "ca.crt";        // 信任锚：校验服务端证书链
 tls.verify_peer = true;            // 强烈建议保持 true
 tls.server_name = "localhost";     // 必须与证书 SAN/CN 匹配，不能填 IP（除非证书 SAN 含 IP）
-client.set_tls_config(tls);
+client->set_tls_config(tls);
 
-client.set_on_connected([] { /* TCP + TLS 握手均成功 */ });
-client.set_on_connect_failed([](const netfw::error_code& ec, bool will_retry) {
+client->set_on_connected([] { /* TCP + TLS 握手均成功 */ });
+client->set_on_connect_failed([](const netfw::error_code& ec, bool will_retry) {
     // 链校验失败、主机名不匹配、握手失败都走这里
 });
-client.set_on_data([](const std::uint8_t* d, std::size_t n) -> std::int32_t {
+client->set_on_data([](const std::uint8_t* d, std::size_t n) -> std::int32_t {
     // 收到业务数据
     return static_cast<std::int32_t>(n);
 });
 
-client.start();   // 配置必须在 start() 之前设置
+client->start();   // 配置必须在 start() 之前设置
 ```
 
 > `set_tls_config` 必须在 `start()` 之前调用。`on_connected` 只在握手成功后触发。
@@ -132,7 +133,7 @@ st.cert_file   = "server.crt";
 st.key_file    = "server.key";
 st.verify_peer = true;             // 服务端必须为 true
 st.ca_file     = "client_ca.crt";  // 签发客户端证书的 CA（信任锚）
-server.set_tls_config(st);
+server->set_tls_config(st);
 
 // 客户端：提供自己的证书
 netfw::tls_config ct;
@@ -142,7 +143,7 @@ ct.verify_peer = true;
 ct.server_name = "localhost";
 ct.cert_file   = "client.crt";     // 与 key_file 成对
 ct.key_file    = "client.key";
-client.set_tls_config(ct);
+client->set_tls_config(ct);
 ```
 
 > **⚠️ 服务端 `verify_peer=true` 的准确语义**
@@ -167,7 +168,7 @@ st.key_file    = "server.key";
 st.verify_peer = true;
 st.ca_files    = {"ca-a.pem", "ca-b.pem", "ca-c.pem"};  // 三把 CA 都信任
 // 也可以混用：st.ca_file = "ca-extra.pem";  // 同样会被加载
-server.set_tls_config(st);
+server->set_tls_config(st);
 ```
 
 语义约定：
