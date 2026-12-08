@@ -93,8 +93,7 @@ private:
     std::atomic<net::io_context*> accept_io_{nullptr};
     std::unique_ptr<net::ip::tcp::acceptor> acceptor_;
     std::unique_ptr<net::steady_timer> backoff_timer_;
-    // 修复 P1-3：accept 错误退避的连续错误计数。只有 accept_io 线程读写，
-    // 普通 int 即可。
+    // accept 错误退避的连续错误计数；只有 accept_io 线程读写。
     int consecutive_accept_errors_ = 0;
     static constexpr int s_kMaxConsecutiveErrors = 100;
     static constexpr int s_kBackoffDelayMs = 100;

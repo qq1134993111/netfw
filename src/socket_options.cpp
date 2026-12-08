@@ -25,9 +25,7 @@ namespace netfw {
 
 namespace {
 
-// 修复 LOGIC-020/021：set_or_warn 此前只记日志不返回结果，apply() 的
-// 文档契约（"某个选项应用失败时返回 false"）对 SO_RCVBUF/SO_SNDBUF 不成立。
-// 现在失败时返回 false，由调用方合并进 ok。
+// 单选项应用失败：记 WARN 并返回 false，由 apply() 汇总结果。
 bool set_or_warn(net::ip::tcp::socket& socket, const net::socket_base::receive_buffer_size& so) {
     net::error_code ec;
     socket.set_option(so, ec);
@@ -108,9 +106,8 @@ bool socket_options::apply(net::ip::tcp::socket& socket, const socket_options& o
         }
     }
 #else
-    // 修复 P2-3 / 第二轮评审（MINOR）：断言消息现在解释了约束存在的
-    // 原因——setsockopt() 接收 int 描述符，将来 Asio 若改变
-    // native_handle() 的返回类型，绝不能悄悄截断。
+    // setsockopt() 接收 int 描述符；Asio 若改变 native_handle() 的类型，
+    // 必须显式适配，不能悄悄截断。
     static_assert(sizeof(decltype(socket.native_handle())) <= sizeof(int),
                   "asio socket native_handle must fit in int: "
                   "setsockopt() takes an int descriptor");
@@ -175,11 +172,8 @@ bool check_cert_hostname(X509* cert, const std::string& expected) {
                 matched = true;
                 break;
             }
-            // 修复 F1：通配符匹配单级标签。
-            // RFC 6125：'*' 只能匹配一个完整标签（不能为空、不能跨级），
-            // 且禁止 "*.com" 这类覆盖公共后缀的过宽证书。
-            // 旧实现的 size 条件自相矛盾（dns 比 expected 长 1 且
-            // expected 只有一个点），使 *.example.com 永不匹配。
+            // 通配符只匹配一个完整标签（RFC 6125）："*.example.com" 可以，
+            // "*.com" 这类覆盖公共后缀的过宽证书拒绝。
             if (dns.size() >= 4 && dns[0] == '*' && dns[1] == '.') {
                 const std::string base = dns.substr(2); // "example.com"
                 // base 必须含点：拒绝 "*.com"。
@@ -202,10 +196,9 @@ bool check_cert_hostname(X509* cert, const std::string& expected) {
         GENERAL_NAMES_free(names);
     }
 
-    // 2) 回退到 CN（修复 F4：仅当证书完全没有 dNSName 类型的 SAN 时）。
-    // RFC 6125 规定：存在 SAN dNSName 时只检查 SAN，不得回退 CN。
-    // 旧实现在 SAN 有一堆不匹配项时仍回退 CN，允许 SAN=attacker.com
-    // 但 CN=localhost 的证书伪装成 localhost。
+    // 2) 回退到 CN：仅当证书没有任何 dNSName 类型的 SAN 时。
+    // RFC 6125 规定存在 SAN dNSName 就只检查 SAN；否则 SAN=attacker.com
+    // 而 CN=localhost 的证书能被伪装成 localhost。
     if (!matched && !has_san_dns) {
         X509_NAME* subj = X509_get_subject_name(cert);
         if (subj) {
@@ -321,8 +314,7 @@ std::unique_ptr<net::ssl::context> tls_config::make_context(
                 return nullptr;
         }
         if (!cert_file.empty() || !key_file.empty()) {
-            // 修复 LOGIC-023：cert/key 必须成对设置。此前只设一个时，
-            // 另一路径为空串，报错指向空文件名，难以定位配置错误。
+            // cert/key 必须成对；只设一个时直接报错，避免后续错误指向空文件名。
             if (cert_file.empty() || key_file.empty()) {
                 NETFW_LOG(LogLevel::Error,
                     "tls_config: cert_file and key_file must be set "
@@ -344,10 +336,9 @@ std::unique_ptr<net::ssl::context> tls_config::make_context(
             }
         }
 
-        // 修复 CRYPTO-003：主机名校验。verify_peer=true 且配置了
-        // server_name 时，注册回调在链校验之外额外绑定证书身份。
-        // 注意：server_name 为空时不强制主机名校验（保持向后兼容），
-        // 但会记录一次警告，提示部署者显式配置。
+        // 主机名校验：verify_peer 且配置了 server_name 时，在链校验之外
+        // 额外绑定证书身份。server_name 为空则不强制（向后兼容），只记一条
+        // 警告提示部署者显式配置。
         if (verify_peer && !server_name.empty()) {
             const std::string expected = server_name;
             ctx->set_verify_callback(

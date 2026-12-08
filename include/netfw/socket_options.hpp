@@ -35,22 +35,11 @@ struct tls_config {
     // 客户端侧：用于校验服务端证书的信任锚。
     std::string ca_file;
 
-    // 额外的信任锚（PEM 文件），用于"服务端信任多把 CA 签发的客户端证书"
-    // 或"客户端信任多把 CA 签发的服务端证书"的场景。
-    // 与 ca_file 的关系：两者都会加载，且是累加关系（OpenSSL 的
-    // SSL_CTX_load_verify_locations 每次调用把证书追加到信任库），
-    // 等价于把这些文件里的 CA 证书拼成一个 bundle 文件后交给 ca_file。
-    // 保留 ca_file 单值字段是为了向后兼容；只信任一把 CA 时仍用它即可，
-    // 需要多把 CA 时填本字段（两者可同时设置）。
-    //
-    // 语义约定：
-    //   - 空字符串元素会被跳过（不视为错误）；
-    //   - 任一文件加载失败（路径不存在 / 格式错误）→ make_context 返回
-    //     nullptr（fail-closed），错误日志中带具体路径；
-    //   - 重复文件是幂等的（X509_STORE 对同一证书去重），无需手动去重；
-    //   - 证书链中任一 CA 命中本列表即视为链可信；若还需按客户端身份
-    //     限制访问，应在业务层依据对端证书的 CN/SAN 做授权（本字段只
-    //     回答"证书是否由可信 CA 签发"，不回答"是否为特定客户端"）。
+    // 额外的信任锚（PEM 文件），与 ca_file 累加（等价于把所有文件拼成
+    // bundle 后交给 ca_file）。保留 ca_file 单值字段只为向后兼容。
+    // 语义：空字符串元素跳过；任一文件加载失败 → make_context 返回 nullptr
+    //（fail-closed，日志带路径）；重复文件幂等；证书链中任一 CA 命中即视为
+    // 可信。按客户端身份做授权需业务层依据 CN/SAN 另行判断。
     std::vector<std::string> ca_files;
 
     // 身份（服务端侧，或双向 TLS 的客户端侧）。
@@ -62,12 +51,10 @@ struct tls_config {
     // 用于证书校验 / SNI 的主机名。
     std::string server_name;
 
-    // 修复 LOGIC-014：TLS 版本策略。默认 false = 使用库支持的最高
-    // 版本（tlsv1_* 方法，含 TLS 1.3）；true = 显式钉在 TLS 1.2
-    // （tlsv12_* 方法，用于与只支持 1.2 的对端互操作）。
-    // 注意：如果链接的 OpenSSL 构建禁用了 TLS 1.0-1.1（现代发行版
-    // 常见），tlsv1_* 方法可能报 "no protocols available"——此时
-    // 应显式设置 pin_tls12 = true。
+    // TLS 版本策略：false = 用库支持的最高版本（tlsv1_*，含 TLS 1.3）；
+    // true = 钉在 TLS 1.2（tlsv12_*，用于与只支持 1.2 的对端互操作）。
+    // 若链接的 OpenSSL 禁用了 TLS 1.0-1.1（现代发行版常见），tlsv1_* 可能
+    // 报 "no protocols available"，此时应设 pin_tls12 = true。
     bool pin_tls12 = false;
 
 #ifdef NETFW_HAS_TLS

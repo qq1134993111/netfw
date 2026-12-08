@@ -59,14 +59,11 @@ void io_context_pool::start() {
 }
 
 void io_context_pool::stop() {
-    // 修复 F2：整个 stop（含 join/clear）必须在 mutex_ 内完成。
-    // 旧实现在释放锁之后才 join 并 clear workers_/guards_，而 start()
-    // 在锁内会 clear + emplace_back 同一批 vector：并发 start/stop 时
-    // 会同时读写 workers_（数据竞争），并可能析构正在被 join 的
-    // std::thread 对象。
-    // worker 线程运行 run_context() 不获取 mutex_，因此在锁内 join
-    // 不会死锁。约束：start()/stop() 不得从 io worker 的 handler 内
-    // 调用（否则自 join）；这与线程池的既有使用方式一致。
+    // 整个 stop（含 join/clear）都在 mutex_ 内完成：start() 会在锁内
+    // clear + emplace_back workers_/guards_，并发 start/stop 时不能同时
+    // 读写这些 vector，也不能析构正在被 join 的 std::thread。
+    // worker 线程不获取 mutex_，锁内 join 不会死锁；但 start()/stop()
+    // 不能从 io worker 的 handler 里调用（会自 join）。
     std::lock_guard<std::mutex> guard(mutex_);
     if (!running_.exchange(false))
         return;

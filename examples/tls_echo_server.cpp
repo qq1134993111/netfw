@@ -44,9 +44,9 @@ int main(int argc, char** argv) {
     tls.enabled = true;
     tls.cert_file = cert;
     tls.key_file = key;
-    // 修复 CRYPTO-001：默认开启对端证书校验（与 tls_config 的默认值
-    // verify_peer=true 一致），避免示例被当作"匿名 TLS"模板复制进产品。
-    // 需要双向 TLS（要求客户端证书）时，追加第三个参数 ca_file：
+    // 默认开启对端证书校验（与 tls_config 默认值 verify_peer=true 一致），
+    // 避免示例被当作"匿名 TLS"模板复制进产品。需要双向 TLS 时追加第三个
+    // 参数 ca_file，服务端会用它校验客户端证书链：
     //   tls_echo_server <cert.pem> <key.pem> [port] [ca_file]
     // 提供 ca_file 后服务端会校验客户端证书链。
     tls.verify_peer = true;

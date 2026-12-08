@@ -55,15 +55,11 @@ public:
     // 包模式 matcher（设计文档 3.3 模式 2）。为空 = 流模式。
     void set_matcher(matcher_fn matcher);
 
-    // 清除所有用户提供的回调/函数对象（on_connected、on_connect_failed、
-    // on_disconnected、on_data、matcher、reconnect 策略、心跳内容函数），
-    // 用于断开"回调里按值捕获了 client 自身 shared_ptr"形成的引用环——
-    // 那种环会让 Client 永远不析构，直到回调被清空或替换。
-    //
-    // 实现是纯赋值、不加锁：因此必须遵守与 setter 相同的约束，只能在对象
-    // 停止后、且没有回调正在执行时调用（最稳妥的时机是 pool.stop() 之后，
-    // 或对象从未 start()）。不要在回调内部调用——那会销毁正在执行的回调
-    // 对象。清除后对象回到未配置回调的初始状态（matcher 为空 = 流模式）。
+    // 清除所有用户回调/函数对象（含 on_data、matcher、重连与心跳策略），
+    // 用于断开"回调按值捕获了 client 自身 shared_ptr"形成的引用环——那种环
+    // 会让 Client 永远不析构。纯赋值、不加锁：只能在停止后、没有回调执行时
+    // 调用（最稳妥的时机是 pool.stop() 之后）；不要在回调内部调用，那会销毁
+    // 正在执行的回调对象。清除后 matcher 为空 = 流模式。
     void clear_callbacks();
 
     // ---- 配置与回调（必须在 start() 之前设置一次，之后只读）----
@@ -82,11 +78,9 @@ public:
     void set_connect_timeout(int millis);       // 0 = 禁用
 
     // streambuf 收缩策略（语义同 Session::set_shrink_policy，设计文档 3.4）：
-    // 交付过一条至少 threshold 字节的消息后，若连续 below_count 条消息都低于
-    // 该阈值，则释放内部缓冲区。**默认关闭**，显式设置后对客户端建立的每个
-    // 会话生效——包括断线重连后的新会话。
-    // threshold == 0 或 below_count <= 0 表示不收缩。
-    // 与其它配置一样：必须在 start() 之前设置，运行期由 io 线程无锁读取。
+    // 交付过一条至少 threshold 字节的消息后，连续 below_count 条都低于该阈值
+    // 就释放内部缓冲区。默认关闭；设置后对每个新会话（含重连）生效。
+    // threshold == 0 或 below_count <= 0 表示不收缩。必须在 start() 之前设置。
     void set_shrink_policy(std::size_t threshold, int below_count);
 
     void set_socket_options(socket_options opts);
@@ -105,8 +99,8 @@ public:
     bool is_connected() const;
 
     // 便捷方法：通过当前会话发送（未连接时丢弃）。std::string 重载按值
-    // 接收负载，右值调用方（如 send(line + "\n")）直接 move 通过；
-    // 左值调用方仍然拷贝，与之前行为完全一致。
+    // 接收负载，右值调用方（如 send(line + "\n")）直接 move 通过，左值
+    // 调用方拷贝一次。
     void send(std::string data);
     void send(const std::uint8_t* data, std::size_t len);
 

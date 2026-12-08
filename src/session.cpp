@@ -19,10 +19,9 @@ namespace {
 
 std::atomic<std::uint64_t> g_next_session_id{1};
 
-// 修复 DOS-001：包模式下单个包的字节上限。无分隔符的对端不能无限
-// 撑大 streambuf；超过此值主动关闭会话（net::error::message_size）。
-// 注意这是"单包"上限，不是"缓冲区总量"上限——get 区里已匹配的包
-// 加上尾部溢出字节总量可能略大于此值（asio 按 64 KiB 粒度增长）。
+// 包模式下单个包的上限：无分隔符的对端不能无限撑大 streambuf，超过就关闭
+// 会话（message_size）。这是"单包"上限，不是缓冲区总量（get 区里已匹配的包
+// 加上尾部溢出会略大于此值，asio 按 64 KiB 粒度增长）。
 constexpr std::size_t kMaxPacketBytes = 16 * 1024 * 1024; // 16 MiB
 
 } // namespace
@@ -54,17 +53,14 @@ void Session::attach_socket(net::ip::tcp::socket&& socket) {
     assert(static_cast<const void*>(&socket.get_executor().context()) ==
            static_cast<const void*>(&io_));
 #endif
-    // 修复 ERR-002：socket_options::apply 的返回值此前被丢弃，TCP_NODELAY
-    // / SO_KEEPALIVE 设置失败会被静默忽略。现在记录日志（不拒绝会话——
-    // 这些是性能/保活优化，失败不应阻断连接，但必须可见）。
+    // 选项失败不拒绝会话（它们只是性能/保活优化），但要留痕。
     if (!socket_options::apply(socket, opts_))
         NETFW_LOG(LogLevel::Warn, "session " << id_
             << ": some socket options could not be applied");
 #ifdef NETFW_HAS_TLS
     if (tls_.enabled) {
-        // 修复 LOGIC-014：默认使用库支持的最高版本（tlsv1_*，含 TLS 1.3），
-        // 不再静默钉死 TLS 1.2。需要与只支持 1.2 的对端互操作时，
-        // 显式设置 tls.pin_tls12 = true。
+        // 默认用库支持的最高版本（tlsv1_*，含 TLS 1.3）；需要和只支持
+        // 1.2 的对端互操作时显式 pin_tls12。
         auto method = tls_.pin_tls12
             ? (tls_client_role_ ? net::ssl::context::tlsv12_client
                                    : net::ssl::context::tlsv12_server)
@@ -77,9 +73,8 @@ void Session::attach_socket(net::ip::tcp::socket&& socket) {
         } else {
             NETFW_LOG(LogLevel::Error, "session " << id_
                 << ": TLS context creation failed, closing session");
-            // 修复 STATEINV-001：失败分支必须把会话驱动到终态并触发
-            // on_closed 恰好一次（session.hpp:90 的契约）。此前只关
-            // socket 就 return，会话停留在 Disconnected 且从不通知。
+            // 失败也必须把会话驱动到终态并通知 on_closed（恰好一次），
+            // 不能只关 socket 就返回。
             error_code ec;
             socket.close(ec);
             state_.store(SessionState::Closed, std::memory_order_release);
@@ -109,9 +104,8 @@ void Session::attach_socket(net::ip::tcp::socket&& socket) {
 void Session::start() {
     weak_self_ = weak_from_this();
     auto weak = weak_from_this();
-    // dispatch 而不是 post：从会话自己的 io 线程调用时（Server 的
-    // setup_session、Client 的 on_connected_success 都是）直接就地执行，
-    // 不再多绕一圈事件循环；从其他线程调用时行为与 post 相同。
+    // dispatch 而非 post：从会话自己的 io 线程调用时（Server/Client 的
+    // 回调路径）就地执行，其他线程调用等价于 post。
     net::dispatch(io_, [weak] {
         auto s = weak.lock();
         if (!s) return;
@@ -167,8 +161,7 @@ void Session::send(std::string data) {
     bool kick = false;
     {
         std::lock_guard<std::mutex> lock(send_mutex_);
-        // 把调用方的负载 move 进队列（右值调用方少一次拷贝；
-        // 左值调用方的 `data` 本来就已经是一次拷贝）。
+        // 右值调用方的负载直接 move 进队列。
         send_queue_.emplace_back(std::move(data));
         if (!writing_) {
             writing_ = true;
@@ -176,10 +169,8 @@ void Session::send(std::string data) {
         }
     }
     if (kick) {
-        // 与 buffer 重载相同的 weak_ptr 模式：投递出去的任务可能比
-        // Session 活得久，绝不从其中持有强引用。
-        // dispatch：从 io 线程上的回调里调用 send()（最常见的回声场景）
-        // 时同步启动写，省掉一次事件循环往返。
+        // handler 只持弱引用（任务可能比 Session 活得久）；dispatch 让
+        // io 线程上发起的 send() 直接开写，省一次事件循环往返。
         auto weak = weak_from_this();
         net::dispatch(io_, [weak] {
             if (auto s = weak.lock())
@@ -325,15 +316,13 @@ int Session::recv_timeout() const {
 void Session::set_heartbeat(int millis, std::string content) {
     hb_interval_ms_.store(millis);
     auto weak = weak_from_this();
-    // 修复 RACE-001（方案 A）：hb_content 的写入也在 io 线程完成，
-    // 与 hb_fire / heartbeat_content() 的读取串行，无需互斥。
+    // hb_content 的写入在 io 线程完成，和 hb_fire 的读取串行，无需加锁。
     // dispatch 而非 post：从 on_connect 回调里设置心跳时就地生效。
     net::dispatch(io_, [weak, millis, content = std::move(content)] {
         auto s = weak.lock();
         if (!s) return;
         s->hb_content_ = std::move(content);
-        // 修复 F3：同步刷新快照，使任意线程调用的 getter 读到一致值。
-        // 写入与 getter 都持锁；hb_fire 仍只读 io 线程独占的 hb_content。
+        // 同步刷新快照：任意线程调用的 heartbeat_content() 读的是它。
         {
             std::lock_guard<std::mutex> lock(s->hb_snapshot_mutex_);
             s->hb_content_snapshot_ = s->hb_content_;
@@ -354,17 +343,14 @@ int Session::heartbeat_interval() const {
 }
 
 std::string Session::heartbeat_content() const {
-    // 修复 F3：读快照（mutex 保护），可从任意线程安全调用。
-    // hb_fire 的热路径仍走无锁的 hb_content，不受此锁影响。
+    // 任意线程可调：读快照，不碰 hb_fire 的无锁读取路径。
     std::lock_guard<std::mutex> lock(hb_snapshot_mutex_);
     return hb_content_snapshot_;
 }
 
 void Session::set_shrink_policy(std::size_t threshold, int below_count) {
-    // 修复 THREAD-001：shrink_threshold / shrink_below_count 是普通字段，
-    // io 线程在 maybe_shrink 中每条消息都读。此前在调用者线程无同步写，
-    // 构成数据竞争。改为归位到 io 线程写入（dispatch：已在 io 线程时
-    // 就地写）。
+    // 两个字段由 io 线程在 maybe_shrink 中无锁读取，所以写入要归位到
+    // io 线程（dispatch：已在 io 线程时就地写）。
     auto weak = weak_from_this();
     net::dispatch(io_, [weak, threshold, below_count] {
         if (auto s = weak.lock()) {
@@ -382,22 +368,16 @@ void Session::do_read() {
     if (state_.load(std::memory_order_acquire) == SessionState::Closed ||
         !transport_ || !buf_)
         return;
-    // 挂起的异步操作本身不会让 Session 保持存活：asio 会存储 completion
-    // handler，但对拥有 stream/streambuf 的对象不持有任何引用。因此捕获
-    // 一个 shared_ptr，使 Session（连同其 transport、ssl::stream 和 SSL
-    // 对象）在整个操作期间保持存活。如果在读还在进行时销毁 Session，
-    // IOCP 的完成回调会对已释放的 SSL 对象执行 SSL_read（use-after-free /
-    // 访问违规）。
-    auto self = shared_from_this();
-    // 不再 post 回 `io`：socket 在创建时就绑定了本会话的 io_context，
-    // completion 本来就在本线程派发，这一跳纯属多余。asio 保证 handler
-    // 不会在 async_read_some / async_read_until 的调用栈内被调用
-    //（即使操作立即完成也是"等价于 post"），因此这里不会自我递归。
+    // 挂起的异步操作不会让 Session 保持存活，所以 handler 捕获 self，
+    // 让 Session（连同 transport / ssl::stream / SSL 对象）活到操作结束。
+    // 不必 post 回 io：socket 已绑定本会话的 io_context，completion 本来
+    // 就在本线程派发；asio 也保证 handler 不会在 async_read 的调用栈内
+    // 被调用，不会自我递归。
     //
-    // 启动阶段不捕获异常：异步链路上没有 throw_error（错误一律走 handler
-    // 的 error_code），唯一可能抛的是分配操作对象失败（bad_alloc）。那是
-    // 进程级的内存枯竭，不做会话级处理——异常会展开到
-    // io_context::run()，由 io_context_pool::run_context 记日志并继续。
+    // 启动阶段不捕获异常：错误都走 handler 的 error_code，唯一可能抛的是
+    // 分配操作对象失败（bad_alloc），按进程级内存枯竭处理——异常展开到
+    // io_context::run()，由 io_context_pool 记日志后继续。
+    auto self = shared_from_this();
     if (matcher_) {
         transport_->async_read_until(*buf_, matcher_,
             [self](const error_code& ec, std::size_t n) {
@@ -430,14 +410,10 @@ void Session::on_read_some_done(const error_code& ec, std::size_t n) {
     buf_->commit(n);
     arm_recv_timer();
 
-    // asio::streambuf 的 get 区是一块连续数组（见 Asio 文档），且 data()
-    // 返回单段的 const_buffers_1，因此缓冲的字节可以直接交给回调——
-    // 无需拷贝。
-    // 修复 NULL-003：len == 0 时给回调一个有效的空指针而不是 nullptr
-    // （回调可能把 ptr 交给 std::string(ptr, len) 或日志函数）。
-    // 修复 SNPRINTF-001：on_data 的返回通道是 int32，len 是 size_t；
-    // 超过 INT32_MAX 的 get 区在转换处静默截断，可能被下游解释为负数
-    // （致命解码错误）。主动拒绝超限负载。
+    // get 区连续，data() 是单段 const_buffers_1，可以直接交给回调，无需拷贝。
+    // len == 0 时给回调一个有效的空指针（回调可能做 string(ptr, len)）。
+    // on_data 的返回通道是 int32：超过 INT32_MAX 会被截断成负数（被当成
+    // 解码错误），这里主动拒绝。
     static const std::uint8_t s_kEmptyByte = 0;
     const std::uint8_t* ptr = &s_kEmptyByte;
     const std::size_t len = buf_->size();
@@ -508,11 +484,8 @@ void Session::on_read_until_done(const error_code& ec, std::size_t matched) {
     }
     arm_recv_timer();
 
-    // 修复 OOBREAD-001：长度必须钳制到 get 区实际字节数。matched 来自
-    // asio 报告的匹配长度，而 ptr 来自 buf->data()（get 区起点）；当
-    // 上一轮 on_data 短消费/返回 0 留下残留字节、或 read_some 的 commit
-    // 不完整时，[ptr, ptr+matched) 会越过已提交字节读到未初始化堆内存。
-    // buf->size() 是让"指针起点"与"长度"在构造上一致的唯一手段。
+    // matched 来自 asio，ptr 指向 get 区起点；钳制到 buf->size()，避免
+    // 上一轮残留/短消费时 [ptr, ptr+matched) 越过已提交字节读到未初始化内存。
     const std::size_t avail = buf_->size();
     if (matched > avail) {
         NETFW_LOG(LogLevel::Warn, "session " << id_
@@ -520,8 +493,7 @@ void Session::on_read_until_done(const error_code& ec, std::size_t matched) {
             << ", clamping (possible desync)");
         matched = avail;
     }
-    // 修复 DOS-001：无分隔符的对端可无限撑大 streambuf。上限之外主动
-    // 关闭会话，而不是让 asio 一直 prepare/grow。
+    // 无分隔符的对端可能无限撑大 streambuf；超过单包上限直接关闭。
     if (matched > kMaxPacketBytes) {
         NETFW_LOG(LogLevel::Error, "session " << id_
             << " packet exceeds limit (" << matched << " > " << kMaxPacketBytes
@@ -530,10 +502,8 @@ void Session::on_read_until_done(const error_code& ec, std::size_t matched) {
         return;
     }
 
-    // asio::streambuf 的 get 区是一块连续数组，且 data() 返回单段的
-    // const_buffers_1，因此已匹配的包可以直接交给回调——无需拷贝。
-    // 修复 NULL-003：matched 钳制后仍可能为 0（avail==0 的防御路径），
-    // 此时给回调一个有效的空指针而不是 nullptr。
+    // get 区连续、data() 为单段，已匹配的包可直接交给回调（无需拷贝）。
+    // matched 仍可能为 0（avail==0 的防御路径），给回调一个有效空指针。
     static const std::uint8_t s_kEmptyByte = 0;
     const std::uint8_t* ptr = &s_kEmptyByte;
     if (matched > 0) {
@@ -541,10 +511,8 @@ void Session::on_read_until_done(const error_code& ec, std::size_t matched) {
         ptr = net::buffer_cast<const std::uint8_t*>(bufs);
     }
 
-    // 修复 SNPRINTF-001：on_data 的返回通道是 int32，len 是 size_t。
-    // 超过 INT32_MAX 的负载在转换处静默截断，可能被下游解释为负数
-    // （致命解码错误）。kMaxPacketBytes 已在上方拒绝超限包，这里再
-    // 显式夹紧一次，保证 cast 永不出界。
+    // 返回通道是 int32：夹紧到 INT32_MAX，保证下面的 cast 不出界
+    //（更大的包已在上面被 kMaxPacketBytes 拒绝）。
     std::int32_t ret;
     if (on_data_) {
         try {
@@ -588,16 +556,11 @@ void Session::do_write() {
         writing_ = false;
         return;
     }
-    // 直接写发送队列的队首，不把消息搬出来，也不额外用 shared_ptr 保活。
-    //
-    // 依据：std::deque 在 push_back/push_front 时**不失效已有元素的引用和
-    // 指针**（失效的只有迭代器，这是标准保证）。所以队首的地址在整个异步
-    // 写期间都是稳定的：`send()` 在别的线程 push_back 不会让 out 悬垂。
-    // 队首元素由 completion handler 弹掉，天然覆盖了"缓冲区必须活到
-    // handler 被调用"的 asio 要求，不需要再分配一个 shared_ptr。
-    //
-    // 配套约束：任何清空队列的路径都必须留下队首（见 close_internal），
-    // 否则会释放仍被飞行中的 async_write 引用的内存。
+    // 直接写队首，不搬出消息、也不额外用 shared_ptr 保活：deque 的
+    // push_back/push_front 不失效已有元素的引用（标准保证），所以异步写
+    // 期间队首地址稳定；队首由完成回调弹出，正好覆盖 asio "缓冲区必须
+    // 活到 handler 被调用"的要求。
+    // 配套约束：任何清队列的路径都必须留下队首（见 close_internal）。
     const std::string* out = nullptr;
     {
         // 取 front() 要读容器内部状态，必须在锁内；取到之后只剩元素的
@@ -610,15 +573,10 @@ void Session::do_write() {
         out = &send_queue_.front();
     }
 
-    // 让整个写操作期间 Session 保持存活（理由见 do_read）：asio 只存
-    // completion handler，不持有对象引用；handler 持有 self，~Session
-    // 就不可能在写进行中发生，队列里的缓冲区也就不会被提前释放。
+    // handler 持有 self，保证写期间 Session 及其队列不会析构（同 do_read）。
     auto self = shared_from_this();
 
-    // 启动阶段不捕获异常：异步链路上没有 throw_error（错误一律走 handler
-    // 的 error_code），唯一可能抛的是分配 socket 操作对象失败（bad_alloc）。
-    // 那是进程级的内存枯竭，不做会话级处理——异常会展开到
-    // io_context::run()，由 io_context_pool::run_context 记日志并继续。
+    // 同 do_read：启动阶段的 bad_alloc 交给 io_context::run() 处理。
     transport_->async_write(
         net::const_buffer(out->data(), out->size()),
         // 写完成本来就派发在本会话的 io 线程上（socket 绑定该上下文），
@@ -648,18 +606,14 @@ void Session::close_internal(const error_code& ec) {
         return;
     NETFW_LOG(LogLevel::Info, "session closing: " << (ec ? ec.message()
                                                          : std::string("ok")));
-    // 关闭路径不能因为取消失败而中断：下面还有 socket 关闭和 on_closed
-    // 通知，漏掉任何一个都会让会话卡在 Closed 状态、泄漏且不上报。
-    // cancel_timer 内部用错误码重载并忽略错误。
+    // 取消失败不能中断关闭流程：后面还有 socket 关闭和 on_closed 通知。
     detail::cancel_timer(recv_timer_);
     detail::cancel_timer(hb_timer_);
     {
         std::lock_guard<std::mutex> lock(send_mutex_);
-        // 队首可能正是飞行中 async_write 的缓冲区（见 do_write）：asio 要求
-        // 缓冲区在 completion handler 被调用前一直有效，所以这里不能整队
-        // clear()，只丢掉队首之后的消息，队首留给完成 handler 弹出。
-        // writing 为真表示"有一次排空在路上或正在写"，保守地保留队首；
-        // 若只是排空任务还没跑，多留一条消息到会话析构，无副作用。
+        // 队首可能正在被 async_write 引用，必须留给完成回调弹出；这里只
+        // 丢掉它之后的消息。writing_ 为真只表示"排空在路上或正在写"，
+        // 保守保留一条到会话析构没有副作用。
         if (writing_ && !send_queue_.empty())
             send_queue_.erase(send_queue_.begin() + 1, send_queue_.end());
         else
@@ -667,36 +621,26 @@ void Session::close_internal(const error_code& ec) {
         writing_ = false;
     }
     if (transport_) {
-        // 关闭 socket 以停止 IO 并取消挂起的操作，但不要在这里销毁
-        // transport / streambuf。挂起的异步读或写可能仍引用它们，而
-        // 其 completion handler（持有本 Session 的 shared_ptr）正是让
-        // 它们保持存活的依据。它们在 ~Session 中销毁——届时所有 handler
-        // 都已排空完毕。
+        // 只关 socket、取消挂起的操作；transport / streambuf 留给 ~Session
+        // 销毁——挂起的 handler 还引用它们，而 handler 持有 Session 的
+        // shared_ptr，所以那时它们一定已经排空。
         transport_->shutdown_and_close();
     }
     notify_closed(ec);
 }
 
 void Session::notify_closed(const error_code& ec) {
-    // 修复 LOGIC-019：原子 test-and-set，保证 on_closed 恰好触发一次。
+    // 原子 test-and-set：on_closed 恰好触发一次。
     bool expected = false;
     if (!closed_notified_.compare_exchange_strong(expected, true))
         return;
-    // 顺序：先摘除再通知。这样"管理器里只有活着的会话"在所有可观察点都
-    // 成立——尤其是用户回调里：用户在 on_close 里遍历 sessions() 做统计/
-    // 广播时不会撞见自己这个已关闭的会话；回调里若重入
-    // close_session(id)，find() 已查不到，退化为 no-op，而不是把自己再
-    // dispatch 一遍。
-    // 反向顺序（先通知再摘除）唯一的好处是"回调期间管理器仍持有会话"，
-    // 但这层保活由调用栈提供：close_internal 的每个入口都持有会话强引用
-    //（do_read/do_write 的 self、close() 的 dispatch lambda、teardown 的
-    // 局部 sess、close_all 的快照），所以 remove 不会在回调前析构会话。
+    // 先摘除再通知：用户回调里遍历 sessions() 时不会看到自己这个已关闭的
+    // 会话，回调里重入 close_session(id) 也只会是 no-op。回调期间的保活由
+    // 调用栈上的强引用提供（close_internal 的所有入口都持有会话）。
     if (auto m = mgr_.lock())
         m->remove(id_);
-    // 直接调用成员，不拷贝也不加锁：本函数运行在会话 io 线程上，而
-    // on_closed 由属主在会话开始收发之前一次性设置（Server 在
-    // setup_session 里、Client 在 do_connect 里，都在同一个 io 线程），
-    // 写与这里的读天然串行。约束见 session.hpp 的 set_on_closed 注释。
+    // 直接调用成员、不加锁：本函数在会话 io 线程上，on_closed 由属主在
+    // 开始收发前一次性设置（约束见 session.hpp）。
     if (on_closed_) {
         try {
             on_closed_(ec);
@@ -715,11 +659,9 @@ void Session::arm_recv_timer() {
         if (!recv_timer_)
             return; // 降级：本会话没有接收超时
     }
+    // handler 用弱引用：已取消的定时器仍会派发一次（operation_aborted），
+    // 那次派发可能与 ~Session 竞争，weak 让它安全地变成 no-op。
     auto weak = weak_self_;
-    // 捕获 weak_self 而不是 `this`：已取消的 timer 仍会派发其 handler
-    //（带 operation_aborted），该派发可能与 ~Session 竞争。weak 守卫使迟到
-    // 的触发变成 no-op。timer 建在 `io` 上，handler 本来就在本线程，
-    // 直接处理即可。
     detail::arm_timer(*recv_timer_, ms, [weak](const error_code& ec) {
         if (ec)
             return; // 已取消 / 已关闭
@@ -769,12 +711,10 @@ void Session::hb_fire() {
         std::lock_guard<std::mutex> lock(send_mutex_);
         idle = send_queue_.empty();
     }
-    // 拷贝：hb_content 是未来每一次心跳的持久模板；send(std::string)
-    // 按值接收负载，所以这里必须传左值拷贝（move 会耗尽心跳内容）。
-    // 修复 RACE-001（方案 A）：写入（set_heartbeat 的 post lambda）与
-    // 本读取都在 io 线程串行，直接无锁拷贝。
-    // 这里"检查空队列 → send()"之间没有持锁：若此时别的线程刚好入队，
-    // 心跳会被追加到队尾（send 只会 emplace_back），顺序仍然正确。
+    // 拷贝而不是 move：hb_content 是每次心跳的持久模板，move 会把它掏空。
+    // 读取在 io 线程、与 set_heartbeat 的写入串行，无需加锁。
+    // "检查空队列 → send()"之间不持锁：这期间别人的入队只会追加到队尾，
+    // 顺序仍然正确。
     if (idle)
         send(hb_content_);
     arm_hb_timer(); // 串联下一次心跳
@@ -796,8 +736,8 @@ void Session::maybe_shrink(std::size_t delivered) {
     saw_big_message_ = false;
     if (!buf_ || buf_->size() != 0)
         return; // 还有残留数据；保留分配
-    // 收缩前的容量是这一轮缓冲区的峰值分配；新 buffer 惰性分配，容量为 0，
-    // 下一次 prepare 时按需增长。
+    // 收缩前的容量就是这一轮的峰值分配；新 buffer 只保留 asio 的初始
+    // 预留容量，之后按需增长。
     const std::size_t old_capacity = buf_->capacity();
     buf_ = std::make_unique<streambuf>();
     NETFW_LOG(LogLevel::Info, "session " << id_

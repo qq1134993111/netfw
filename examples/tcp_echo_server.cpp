@@ -12,8 +12,8 @@
 #include <thread>
 
 int main(int argc, char** argv) {
-    // 修复 ERR-001：用 strtol 严格解析端口，拒绝非法输入与超范围值，
-    // 避免 atoi 的静默截断（"abc"->0、"65536"->0、"9000x"->9000）。
+    // 用 strtol 严格解析端口：拒绝非法输入与超范围值，避免 atoi 的静默截断
+    //（"abc"->0、"65536"->0、"9000x"->9000）。
     std::uint16_t port = 9000;
     if (argc > 1) {
         char* end = nullptr;

@@ -845,7 +845,7 @@ static void test_tls_echo() {
     std::remove(key.c_str());
 }
 
-// 修复 F1/F4：主机名校验的端到端测试。
+// 主机名校验的端到端测试。
 // 证书 SAN=*.example.com、CN=localhost：
 //   - a.example.com       -> 单级通配符命中，握手成功
 //   - a.b.example.com     -> 跨级，通配符不得命中，握手失败
@@ -1308,7 +1308,7 @@ static void test_tls_config_errors() {
         // ① ca_file 不存在 → load_verify_file 失败
         CHECK(!tls_handshake_probe(pool, port,
               tls_client_cfg("./no-such-ca.pem", "localhost")).connected_);
-        // ② cert/key 只设一个 → LOGIC-023 配对校验
+        // ② cert/key 只设一个 → 配对校验
         auto half = tls_client_cfg(main_cert.first, "localhost");
         half.cert_file = main_cert.first;
         CHECK(!tls_handshake_probe(pool, port, half).connected_);
@@ -1498,13 +1498,12 @@ static void test_tls_data_and_heartbeat() {
 #endif
 
 // ---------------------------------------------------------------------------
-// 12. TSan/ASan 压力测试（修复 P3-3）
+// 12. TSan/ASan 压力测试
 //
-// 两种互补的压力模式，针对 P1/P2 修复所涉及的清理路径：
-//   (a) 顺序的快速连接/销毁循环——覆盖 ~Client 向即将停止的池 post
-//       teardown；
-//   (b) 多客户端并发作用于一个会话——覆盖真实并发下
-//       suppress_session_close 与 session_closed_on_io 的竞争（修复 P1-1）。
+// 两种互补的压力模式：
+//   (a) 顺序的快速连接/销毁循环——覆盖析构时 post 到即将停止的池的清理任务；
+//   (b) 多客户端并发作用于一个会话——覆盖 suppress_session_close 与
+//       session_closed_on_io 的竞争、以及写期间关闭的路径。
 // 设计为在 ThreadSanitizer / AddressSanitizer 下运行。
 // ---------------------------------------------------------------------------
 
@@ -1691,10 +1690,9 @@ static void test_stress_rapid_connect_disconnect() {
                 accept_count.load(), close_count.load());
 }
 
-// (b) 多个客户端共享同一个会话对象。每个客户端把收到的内容回显给
-// 服务端，因此服务端会话被来自多个 io 线程的并发 send()/close() 路径
-// 轮番轰击——正是修复 P1-1 所关闭的竞争窗口（suppress_session_close
-// 对 session_closed_on_io / 写期间关闭）。
+// (b) 多个客户端共享同一个会话对象。客户端把收到的内容回显给服务端，
+// 因此服务端会话会被并发 send()/close() 路径反复轰击，覆盖
+// suppress_session_close 与 session_closed_on_io、写期间关闭等竞争窗口。
 static void test_stress_concurrent_on_one_session() {
     std::printf("[test] stress: concurrent clients on one session\n");
 
@@ -1836,8 +1834,8 @@ int main() {
     test_client_requires_target();             // set_endpoint 校验
     test_clear_callbacks();                    // 回调引用环 / clear_callbacks
     test_destroy_without_stop();               // 不 stop() 直接析构
-    test_stress_rapid_connect_disconnect();    // 修复 P3-3：新增压力测试
-    test_stress_concurrent_on_one_session();   // 第二轮评审：并发压力测试
+    test_stress_rapid_connect_disconnect();    // 快速连接/销毁压力
+    test_stress_concurrent_on_one_session();   // 并发压力
 
     std::printf("\n%s: %d/%d checks passed\n",
                 g_failures == 0 ? "ALL TESTS PASSED" : "FAILURES PRESENT",

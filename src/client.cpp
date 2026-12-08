@@ -136,15 +136,13 @@ void Client::start() {
             "client start: endpoint not set (call set_endpoint() first)");
         return;
     }
-    // exchange 保证并发 start() 只有一个生效；原先由 mutex 保证的
-    // "检查 + 复位"原子性现在由一次原子交换完成。
+    // 原子 exchange 保证并发 start() 只有一个生效。
     if (started_.exchange(true))
         return;
     user_stop_ = false;
     attempts_ = 0;
     ever_connected_ = false;
     connecting_ = false;
-    // 修复 LOGIC-007：running_ 在 start() 置位、stop()/析构中清除。
     running_.store(true);
     net::io_context& io = pool_.next();
     io_.store(&io);
@@ -162,7 +160,6 @@ void Client::stop() {
     if (!started_.exchange(false))
         return;
     user_stop_ = true;
-    // 修复 LOGIC-007：stop() 后不再运行。
     running_.store(false);
     if (net::io_context* io = io_.load()) {
         auto weak = weak_from_this();
@@ -304,9 +301,8 @@ void Client::do_connect(
     std::vector<net::ip::tcp::endpoint> endpoints(results.begin(),
                                                   results.end());
 
-    // 修复 LOGIC-008：results 在 connect_flow_start 中已检查非空，但
-    // do_connect 是独立入口，空 results 会在这里对空 vector 调用
-    // front()（UB）。防御性再查一次。
+    // results 在 connect_flow_start 已检查非空，但 do_connect 也可单独进入；
+    // 空 vector 上不能调 front()。
     if (endpoints.empty()) {
         NETFW_LOG(LogLevel::Warn, "client resolve returned no endpoints");
         handle_error(net::error::host_not_found);
@@ -479,11 +475,8 @@ bool Client::decide_reconnect() {
     if (stopped)
         return false;
     if (fn) {
-        // 修复 LOGIC-009：策略 fn 报告 {false, wait} 表示"不再重连"
-        // （例如达到最大尝试次数）。此前无条件返回 result.first，导致
-        // 策略 fn 的上限被忽略、客户端无限重连，且传给用户的
-        // will_reconnect 参数与用户意图不符。现在同时尊重策略结果与
-        // 配置的上限（max_a > 0 时 current < max_a 才允许重连）。
+        // 策略函数返回 want=false 表示"不再重连"（例如达到最大次数）；
+        // 配置的上限（max_a > 0 时 current < max_a）同样要满足。
         bool want = false;
         int wait = 0;
         try {
@@ -498,9 +491,7 @@ bool Client::decide_reconnect() {
             return false;
         if (max_a > 0 && current >= max_a)
             return false; // 配置的上限优先于策略 fn 的"想重连"
-        // decide_reconnect / schedule_reconnect 都在同一个 io 线程上运行，
-        // last_wait_ms 是 io 独占状态，不需要 mutex。
-        // 修复 LOGIC-010：负值夹紧到 0（0 表示用默认 interval）。
+        // last_wait_ms 是 io 独占状态，不需要 mutex；负值按 0（默认间隔）处理。
         if (wait < 0)
             wait = 0;
         last_wait_ms_ = wait;
@@ -514,8 +505,7 @@ bool Client::decide_reconnect() {
 void Client::schedule_reconnect() {
     // 两者都由 io 线程独占访问（配置在 start() 前固定），不需要 mutex。
     int wait = last_wait_ms_ > 0 ? last_wait_ms_ : reconnect_interval_ms_;
-    // 修复 LOGIC-010：负 interval（用户配置错误）夹紧到 0，避免把负值
-    // 传给 steady_timer::expires_after（语义未定义）。
+    // 负 interval（用户配置错误）按 0 处理，避免传给 expires_after。
     if (wait < 0)
         wait = 0;
     NETFW_LOG(LogLevel::Info, "client will reconnect in " << wait << " ms");

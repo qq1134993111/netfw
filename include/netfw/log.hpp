@@ -8,8 +8,7 @@
 #include <stdint.h>
 #include <string>
 
-// 修复 P3-2：新增编译期开关，可彻底禁用日志
-// 定义 NETFW_DISABLE_LOG 即可在编译期完全移除日志代码
+// 定义 NETFW_DISABLE_LOG 可在编译期完全移除日志代码（宏展开为空）。
 #ifdef NETFW_DISABLE_LOG
 #define NETFW_LOG(level, ...) ((void)0)
 #else
@@ -83,10 +82,8 @@
 
     inline log_builder& log_stream() {
         thread_local log_builder s_builder;
-        // 修复 LOGIC-013：此前还调用 oss.clear()，它会清除 bad/eof/fail 位。
-        // 若某次流格式化（如自定义 operator<< 抛异常或写失败）把流置为
-        // fail 状态，后续所有 NETFW_LOG 会因 bad() 而静默丢弃且不再报错。
-        // str("") 重置内容并清除 failbit 已足够。
+        // 只重置内容，不要用 oss.clear()（会连 badbit/failbit 一起清掉，
+        // 掩盖一次格式化失败）。
         s_builder.oss_.str("");
         return s_builder;
     }

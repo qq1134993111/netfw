@@ -22,17 +22,10 @@ inline std::unique_ptr<net::steady_timer> make_timer(net::io_context& io) {
     }
 }
 
-// 设定相对到期时间并挂起一个等待。
-//
-// 两个调用都不做异常保护：
-// - expires_after 实际不会失败（service 的 expires_at 既不分配内存，结尾还会
-//   把错误码清零，throw_error 永远拿到 success）；
-// - async_wait 唯一的异常是分配操作对象失败（bad_alloc），那是进程级的内存
-//   枯竭，不做会话级处理——异常会展开到 io_context::run()，由
-//   io_context_pool::run_context 记日志并继续。
-//
-// 语义说明：expires_after() 自身会取消该定时器上挂起的等待（内部先 cancel，
-// 被取消的 handler 收到 operation_aborted），因此调用方不需要先 cancel()。
+// 设置相对到期时间并挂起等待。不做异常保护：expires_after 不会失败，
+// async_wait 只可能因分配操作对象抛 bad_alloc——那属于进程级内存枯竭，
+// 交给 io_context::run() 处理。expires_after() 自身会取消该定时器上挂起
+// 的等待（被取消的 handler 收到 operation_aborted），调用方无需先 cancel()。
 template <typename Handler>
 void arm_timer(net::steady_timer& timer, int millis, Handler&& handler) {
     timer.expires_after(std::chrono::milliseconds(millis));

@@ -150,9 +150,7 @@ bool Server::do_listen(const std::string& host, std::uint16_t port) {
         return true;
 
     error_code ec;
-    // 修复 NULL-002：accept_io 在 listen() 中被设置，但 do_listen 也可能
-    // 在 post 之后、accept_io 赋值之前被调用（理论上），或池已停止时
-    // accept_io 为空。解引用前必须检查。
+    // 池已停止时 listen() 可能没来得及设置 accept_io_，解引用前先检查。
     net::io_context* accept_io_ptr = accept_io_.load();
     if (!accept_io_ptr) {
         NETFW_LOG(LogLevel::Error, "server do_listen: accept_io is null");
@@ -207,12 +205,9 @@ void Server::do_accept() {
     if (!listening_.load() || !acceptor_)
         return;
 
-    // 关键：目标 io_context 必须在 accept 之前选定，新 socket 直接用它构造。
-    // asio 的 I/O 对象在构造时就把执行上下文固化进自己的 executor，之后
-    // 一路 move（attach_socket → Transport）也不会换绑。如果用 accept_io
-    // 构造，新连接的所有读写都会注册在 accept_io 的反应堆上、completion
-    // 也派发回 accept_io，池的轮询分发就只剩"会话对象挂在别的线程"这一层，
-    // 反而为每次 I/O 完成多付出一次跨线程跳转。
+    // 目标 io_context 必须在 accept 之前选定：asio 的 I/O 对象在构造时就把
+    // 执行上下文固化进 executor，之后 move 也不换绑。用 accept_io 构造会让
+    // 新连接的所有 I/O 都挤在 accept_io 上，池的轮询分发就失效了。
     const std::size_t idx = pool_.next_index();
     auto socket = std::make_shared<net::ip::tcp::socket>(pool_.at(idx));
 
@@ -223,13 +218,10 @@ void Server::do_accept() {
                 return; // Server 已析构：socket 随本 handler 一起释放
 
             if (!ec) {
-                // 修复 P1-3：accept 成功时重置错误计数
                 self->consecutive_accept_errors_ = 0;
                 if (self->listening_.load()) {
-                    // 这一跳无法省掉：accept 的 completion 总是派发在
-                    // acceptor 的 executor（accept_io）上，而会话状态机
-                    // 必须从它自己的 io 线程起步。好在它是每连接一次，
-                    // 不是每 I/O 一次（socket 已经绑在目标上下文上了）。
+                    // accept 的 completion 派发在 accept_io 上，而会话必须
+                    // 从自己的 io 线程起步，所以每连接 post 一次。
                     net::post(self->pool_.at(idx), [weak, socket, idx] {
                         if (auto s = weak.lock())
                             s->setup_session(std::move(*socket),
@@ -244,9 +236,7 @@ void Server::do_accept() {
                 ec == net::error::operation_aborted)
                 return;
 
-            // 修复 P1-3：为持续性 accept 错误实现退避。
-            // 计数器饱和封顶：长期运行的 server 不能让它无限增长
-            // （进而溢出）。
+            // 连续 accept 错误：计数饱和封顶后进入退避。
             const int errors = ++self->consecutive_accept_errors_;
             if (errors >= s_kMaxConsecutiveErrors) {
                 self->consecutive_accept_errors_ = s_kMaxConsecutiveErrors;
@@ -254,11 +244,9 @@ void Server::do_accept() {
                     << s_kMaxConsecutiveErrors << "): " << ec.message()
                     << ", backing off for " << s_kBackoffDelayMs << "ms");
 
-                // 用成员 timer 延迟重试，而不是忙循环。timer 由 Server 拥有，
-                // 并被 teardown()/do_listen() 取消，因此不可能比 server
-                // 活得久。定时器创建失败（OOM）不能让 accept 循环停摆——那
-                // 会让服务端静默地再也不接受连接。此时清零计数并立即重试，
-                // 退化为"没有退避"，但 accept 继续跑。
+                // 用成员 timer 延迟重试，避免忙循环；timer 由 Server 拥有，
+                // teardown()/do_listen() 会取消它。分配失败（OOM）时不能
+                // 让 accept 停摆：清零计数、立即重试，退化为没有退避。
                 if (!self->backoff_timer_)
                     self->backoff_timer_ =
                         detail::make_timer(*self->accept_io_.load());
@@ -270,8 +258,6 @@ void Server::do_accept() {
                             auto s = weak.lock();
                             if (!s)
                                 return;
-                            // 退避后重置计数；下一轮错误流重新获得
-                            // 100 次错误的预算。
                             s->consecutive_accept_errors_ = 0;
                             s->do_accept();
                         });
@@ -419,9 +405,8 @@ void Server::session_gone(const session_ptr& sess, const error_code& ec) {
 }
 
 void Server::teardown() {
-    // 修复 MAJOR（第二轮评审）：先取消任何挂起的 accept 错误退避
-    // timer，使其绝不可能在 teardown 之后触发（或在 stop() + listen()
-    // 之后触发到后续的监听阶段）。
+    // 先取消退避 timer：它若在关闭/重新 listen 之后触发，会对着新的
+    // 监听阶段再跑一次 accept。
     if (backoff_timer_) {
         error_code tec;
         backoff_timer_->cancel(tec);

@@ -41,14 +41,12 @@ using session_data_callback =
 using client_data_callback =
     std::function<std::int32_t(const std::uint8_t*, std::size_t)>;
 
-// 同时表示客户端连接与服务端会话的统一对象。所有内部读/写/定时器工作
-// 都绑定在同一个 io_context 上（设计文档 7.1）——socket 在创建时就与该
-// io_context 绑定（服务端由 Server 在 accept 之前选定目标上下文，客户端
-// 用自己的上下文）。由于 io_context_pool 每个 io_context 只由一个线程运行，
-// asio 的 completion 派发已经串行化了回调——既不使用 strand，也不需要把
-// handler post 回自己（见下方"会话内部状态"注释）。
-// send()/start()/close() 及各个 setter 可以从任意线程调用：已在会话 io
-// 线程上时就地执行，否则投递。数据入队到由 send_mutex 保护的异步发送队列。
+// 同时表示客户端连接与服务端会话的统一对象。所有读/写/定时器都绑定在同一个
+// io_context 上（socket 在创建时就绑定它，见设计文档 7.1）。io_context_pool
+// 保证每个 io_context 只由一个线程 run，所以 asio 的 completion 派发已经串行
+// 化了回调：不需要 strand，也不需要把 handler post 回自己。
+// send()/start()/close() 及各个 setter 可以从任意线程调用：已在会话 io 线程
+// 上时就地执行，否则投递。
 class Session : public std::enable_shared_from_this<Session> {
 public:
     // `tls` 选择传输方式；`mgr`（可选；客户端会话传空）把会话注册到管理器
@@ -61,13 +59,10 @@ public:
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
 
-    // ---- 生命周期 -------------------------------------------------------
-    // 挂接一个已 accept 的 socket（服务端侧）；客户端侧的打开+连接
-    // 由 Client 负责。
-    // 约束：socket 必须是用本会话的 io_context 构造的。asio 的 I/O 对象
-    // 在构造时就把执行上下文固化进 executor，move 不会换绑；传进来一个
-    // 绑在别的 io_context 上的 socket，会让它的反应堆注册和 completion
-    // 派发都留在那个上下文里，会话的串行化前提（见类注释）随之失效。
+    // 挂接一个已 accept 的 socket（服务端侧）；客户端侧的打开+连接由
+    // Client 负责。约束：socket 必须用本会话的 io_context 构造——asio 在
+    // 构造时就把执行上下文固化进 executor，move 不会换绑，绑错上下文会
+    // 破坏本会话"所有 I/O 在同一线程串行"的前提。
     void attach_socket(net::ip::tcp::socket&& socket);
 
     // 启动接收循环和定时器（接收超时 / 心跳）。
@@ -86,30 +81,22 @@ public:
     void set_tls_client_role(bool as_client);
 
     // ---- 数据 ------------------------------------------------------------
-    // send() 重载按值接收 `std::string`：当调用方持有右值时（例如
-    // client.send(line + "\n") 本来就会构造临时对象），负载直接 move
-    // 进发送队列而不再拷贝。传左值仍然可用，但会退化为一次拷贝，
-    // 与之前行为完全一致。
+    // 按值接收负载：右值调用方（如 send(line + "\n")）直接 move 进队列，
+    // 左值调用方退化为一次拷贝。
     void send(std::string data);
     void send(const std::uint8_t* data, std::size_t len);
 
-    // 解码回调（设计文档 3）。
-    // 服务端签名接收会话参数；客户端包装时忽略会话参数。
-    // 约束同 set_on_closed：开始收发之前设置一次，之后只读；不要在
-    // on_data 回调内部替换（会销毁正在执行的回调对象）。on_data 是每次
-    // 读都走的路径，因此这里刻意不加锁、不做拷贝。
+    // 解码回调（设计文档 3）。服务端签名带会话参数，客户端包装时忽略。
+    // 约束：开始收发前设置一次，之后只读；不要在 on_data 内部替换（会
+    // 销毁正在执行的回调对象）。on_data 每次读都走，因此不加锁、不拷贝。
     void set_on_data(session_data_callback callback);
 
     // 包模式：设置 matcher 后，框架只在 matcher 报告完整包时才交付数据
     // （设计文档 3.3 模式 2）。约束同 set_on_data。
     void set_matcher(matcher_fn matcher);
 
-    // 会话最终关闭时恰好调用一次（属主钩子）。
-    // 约束（这也是本 setter 不加锁的理由）：必须在会话开始收发之前设置
-    // 一次，之后只读。框架侧（Server/Client）都在会话自己的 io 线程上设置，
-    // 与 notify_closed 的读取天然串行；调用方若从其他线程设置，需自行保证
-    // 读写之间有 happens-before（例如先 post 到会话 io 线程）。
-    // 不要在 on_closed 回调内部调用本函数——那会销毁正在执行的回调对象。
+    // 会话最终关闭时恰好调用一次（属主钩子）。约束同 set_on_data：开始
+    // 收发前设置一次、之后只读；不要在 on_closed 回调内部调用。
     void set_on_closed(std::function<void(const error_code&)> callback);
 
     // ---- 信息 ------------------------------------------------------------
@@ -159,16 +146,10 @@ public:
 
 private:
     // ------------------------------------------------------------------
-    // 会话内部状态（原 Session::Impl）。Session 只以 shared_ptr 存在，
-    // 异步回调通过 weak_from_this()/shared_from_this() 保活，因此内部
-    // 状态直接作为成员，不再套一层 pimpl。
-    //
-    // 绝大部分成员只由会话的 io 线程访问：socket 在创建时就绑定了本会话
-    // 的 io_context，定时器也建在它上面，而 io_context_pool 保证每个
-    // io_context 只由一个线程 run，completion handler 的派发天然串行。
-    // 切勿在多个线程上 run 同一个 io_context，除非在这里重新引入 strand
-    //（或等效的串行化机制）。需要跨线程访问的字段单独用原子量或 mutex
-    // 保护，见各字段注释。
+    // 绝大部分成员只由会话 io 线程访问（socket、定时器都绑定在该
+    // io_context 上，且它只被一个线程 run）。切勿多线程 run 同一个
+    // io_context，除非重新引入 strand 之类的串行化。需要跨线程访问的
+    // 字段用原子量或 mutex，见各字段注释。
     // ------------------------------------------------------------------
     net::io_context& io_;
     std::weak_ptr<SessionManager> mgr_; // 未被管理时为空（客户端侧）
@@ -196,27 +177,16 @@ private:
     session_data_callback on_data_;
     matcher_fn matcher_;
     std::function<void(const error_code&)> on_closed_;
-    // 修复 LOGIC-019：closed_notified 此前是普通 bool，notify_closed 的
-    // check-then-set 在存在非 io 线程关闭路径时构成竞态（可能触发
-    // on_closed 两次，违反 session.hpp 中"恰好一次"的契约）。改为 atomic
-    // 并用 exchange 做原子 test-and-set。
+    // 原子 test-and-set，保证 on_closed 恰好触发一次（可能从非 io 线程关闭）。
     std::atomic<bool> closed_notified_{false};
 
     // ---- 异步发送队列（线程安全入口）----
     std::mutex send_mutex_;
     std::deque<std::string> send_queue_;
-    // `writing` = "有一次排空在途"：已经 kick 出去但还没跑的 do_write，
-    // 或者正在等 completion 的那次 async_write。用 atomic 是因为它也会被
-    // 不持有 send_mutex 的路径清除（do_write 的提前返回、写错误）。
-    //
-    // 为什么不能用"队列是否为空"代替：从 do_write 直接把队首当缓冲区写
-    // 之后，**飞行中的那条消息仍留在队首**，于是"队列非空"同时表示
-    // "有一条正在写"和"有待写的消息"，两者无法区分。任何多出来的一次
-    // do_write 都只会再次取到同一个队首、对同一块缓冲区发起第二次
-    // async_write —— 对端收到重复字节，且两次写交错会撕裂消息。而"多出
-    // 来的一次"是真实存在的：send() 的 kick 在跨线程调用时是 post，队首
-    // 状态在它跑之前还会变化；启动失败的重试 post 也可能与 send() 的
-    // kick 撞在一起。
+    // `writing_` = "有一次排空在途"：do_write 已 kick 但还没跑，或正在等
+    // async_write 完成。不能改用"队列是否为空"判断——飞行中的消息仍留在
+    // 队首，队列非空无法区分"正在写"和"有待写"。少了这个标志，多出来的一次
+    // do_write 会对同一块缓冲区再发起一次写（重复字节/撕裂消息）。
     std::atomic<bool> writing_{false};
 
     // ---- 定时器 ----
@@ -224,14 +194,9 @@ private:
     std::unique_ptr<net::steady_timer> hb_timer_;
     std::atomic<int> recv_timeout_ms_{0};
     std::atomic<int> hb_interval_ms_{0};
-    // 修复 RACE-001（方案 A）：hb_content 的写入（set_heartbeat）通过
-    // post 到会话 io 线程完成，读取（hb_fire）也在 io 线程，二者串行，
-    // 因此无需互斥。heartbeat_content() 作为任意线程可调的 public
-    // getter，读的是下方受 mutex 保护的快照（修复 F3）。
+    // hb_content_ 只在 io 线程读写（set_heartbeat 也 post 过去），无需加锁；
+    // heartbeat_content() 可从任意线程调用，读的是下面的快照。
     std::string hb_content_;
-    // 修复 F3：getter 可从任意线程调用，不能无锁读 io 线程独占的
-    // hb_content。写入方（io 线程）在更新 hb_content 后同步刷新此快照；
-    // getter 只读快照，不阻塞 hb_fire 的无锁路径。
     mutable std::mutex hb_snapshot_mutex_;
     std::string hb_content_snapshot_;
 
