@@ -5,13 +5,20 @@
 #include "netfw/socket_options.hpp"
 
 #include <atomic>
+#include <cstddef>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 
 namespace netfw {
 
 class SessionManager;
+
+namespace detail {
+class Transport; // 定义在 netfw/detail/transport.hpp，不引入公共头
+}
 
 enum class SessionState {
     Disconnected, // 已创建，尚未建立连接
@@ -39,7 +46,7 @@ using client_data_callback =
 // io_context 绑定（服务端由 Server 在 accept 之前选定目标上下文，客户端
 // 用自己的上下文）。由于 io_context_pool 每个 io_context 只由一个线程运行，
 // asio 的 completion 派发已经串行化了回调——既不使用 strand，也不需要把
-// handler post 回自己（见 src/session.cpp 中的串行化说明）。
+// handler post 回自己（见下方"会话内部状态"注释）。
 // send()/start()/close() 及各个 setter 可以从任意线程调用：已在会话 io
 // 线程上时就地执行，否则投递。数据入队到由 send_mutex 保护的异步发送队列。
 class Session : public std::enable_shared_from_this<Session> {
@@ -149,10 +156,102 @@ public:
     static std::uint64_t next_id();
 
 private:
-    struct Impl;
-    std::unique_ptr<Impl> d_;
+    // ------------------------------------------------------------------
+    // 会话内部状态（原 Session::Impl）。Session 只以 shared_ptr 存在，
+    // 异步回调通过 weak_from_this()/shared_from_this() 保活，因此内部
+    // 状态直接作为成员，不再套一层 pimpl。
+    //
+    // 绝大部分成员只由会话的 io 线程访问：socket 在创建时就绑定了本会话
+    // 的 io_context，定时器也建在它上面，而 io_context_pool 保证每个
+    // io_context 只由一个线程 run，completion handler 的派发天然串行。
+    // 切勿在多个线程上 run 同一个 io_context，除非在这里重新引入 strand
+    //（或等效的串行化机制）。需要跨线程访问的字段单独用原子量或 mutex
+    // 保护，见各字段注释。
+    // ------------------------------------------------------------------
+    net::io_context& io_;
+    std::weak_ptr<SessionManager> mgr_; // 未被管理时为空（客户端侧）
+    socket_options opts_;
+    tls_config tls_;
+    bool tls_client_role_ = false; // 通过 Session::set_tls_client_role 设置
+
+    // 下面三个字段的初值来自 session.cpp 里的默认值常量，因此在构造函数
+    // 初始化列表里赋值，不把 detail 常量和默认值复制进公共头。
+    std::atomic<std::size_t> read_chunk_; // 流模式单次读块大小，见 set_read_chunk
+    std::size_t shrink_threshold_;        // streambuf 收缩策略，见 set_shrink_policy
+    int shrink_below_count_;
 
     std::uint64_t id_;
+
+    std::unique_ptr<detail::Transport> transport_;
+    std::unique_ptr<streambuf> buf_;
+
+    std::atomic<SessionState> state_{SessionState::Disconnected};
+    std::atomic<void*> user_data_{nullptr};
+    std::atomic<bool> reading_{false};
+    std::weak_ptr<Session> weak_self_; // 由 attach_socket()/start() 设置
+
+    session_data_callback on_data_;
+    matcher_fn matcher_;
+    std::function<void(const error_code&)> on_closed_;
+    // 修复 LOGIC-019：closed_notified 此前是普通 bool，notify_closed 的
+    // check-then-set 在存在非 io 线程关闭路径时构成竞态（可能触发
+    // on_closed 两次，违反 session.hpp 中"恰好一次"的契约）。改为 atomic
+    // 并用 exchange 做原子 test-and-set。
+    std::atomic<bool> closed_notified_{false};
+
+    // ---- 异步发送队列（线程安全入口）----
+    std::mutex send_mutex_;
+    std::deque<std::string> send_queue_;
+    // `writing` = "有一次排空在途"：已经 kick 出去但还没跑的 do_write，
+    // 或者正在等 completion 的那次 async_write。用 atomic 是因为它也会被
+    // 不持有 send_mutex 的路径清除（do_write 的提前返回、写错误）。
+    //
+    // 为什么不能用"队列是否为空"代替：从 do_write 直接把队首当缓冲区写
+    // 之后，**飞行中的那条消息仍留在队首**，于是"队列非空"同时表示
+    // "有一条正在写"和"有待写的消息"，两者无法区分。任何多出来的一次
+    // do_write 都只会再次取到同一个队首、对同一块缓冲区发起第二次
+    // async_write —— 对端收到重复字节，且两次写交错会撕裂消息。而"多出
+    // 来的一次"是真实存在的：send() 的 kick 在跨线程调用时是 post，队首
+    // 状态在它跑之前还会变化；启动失败的重试 post 也可能与 send() 的
+    // kick 撞在一起。
+    std::atomic<bool> writing_{false};
+
+    // ---- 定时器 ----
+    std::unique_ptr<net::steady_timer> recv_timer_;
+    std::unique_ptr<net::steady_timer> hb_timer_;
+    // 修复 STATEINV-002：半包（on_data 返回 0）后延迟重读用的 timer。
+    // 必须是成员（不能是栈上局部），否则 async_wait 挂起后函数返回、
+    // timer 析构会取消挂起的等待。
+    std::unique_ptr<net::steady_timer> resume_timer_;
+    std::atomic<int> recv_timeout_ms_{0};
+    std::atomic<int> hb_interval_ms_{0};
+    // 修复 RACE-001（方案 A）：hb_content 的写入（set_heartbeat）通过
+    // post 到会话 io 线程完成，读取（hb_fire）也在 io 线程，二者串行，
+    // 因此无需互斥。heartbeat_content() 作为任意线程可调的 public
+    // getter，读的是下方受 mutex 保护的快照（修复 F3）。
+    std::string hb_content_;
+    // 修复 F3：getter 可从任意线程调用，不能无锁读 io 线程独占的
+    // hb_content。写入方（io 线程）在更新 hb_content 后同步刷新此快照；
+    // getter 只读快照，不阻塞 hb_fire 的无锁路径。
+    mutable std::mutex hb_snapshot_mutex_;
+    std::string hb_content_snapshot_;
+
+    // ---- streambuf 收缩策略（设计文档 3.4）----
+    bool saw_big_message_ = false;
+    int below_streak_ = 0;
+
+    // ---- 内部实现（定义在 src/session.cpp）----
+    void do_read();
+    void on_read_some_done(const error_code& ec, std::size_t n);
+    void on_read_until_done(const error_code& ec, std::size_t matched);
+    void do_write();
+    void close_internal(const error_code& ec);
+    void notify_closed(const error_code& ec);
+    void arm_recv_timer();
+    void on_recv_timeout();
+    void arm_hb_timer();
+    void hb_fire();
+    void maybe_shrink(std::size_t delivered);
 };
 
 } // namespace netfw
