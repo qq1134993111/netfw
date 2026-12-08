@@ -80,6 +80,15 @@ public:
                        heartbeat_content_fn fn = {});
     void set_recv_timeout(int millis);          // 0 = 禁用
     void set_connect_timeout(int millis);       // 0 = 禁用
+
+    // streambuf 收缩策略（语义同 Session::set_shrink_policy，设计文档 3.4）：
+    // 交付过一条至少 threshold 字节的消息后，若连续 below_count 条消息都低于
+    // 该阈值，则释放内部缓冲区。**默认关闭**，显式设置后对客户端建立的每个
+    // 会话生效——包括断线重连后的新会话。
+    // threshold == 0 或 below_count <= 0 表示不收缩。
+    // 与其它配置一样：必须在 start() 之前设置，运行期由 io 线程无锁读取。
+    void set_shrink_policy(std::size_t threshold, int below_count);
+
     void set_socket_options(socket_options opts);
     void set_tls_config(tls_config config);     // enabled 标志生效
     void set_user_data(void* data);             // 心跳回调可见
@@ -139,6 +148,9 @@ private:
     heartbeat_content_fn hb_fn_;
     int recv_timeout_ms_ = 0;
     int connect_timeout_ms_ = 0;
+    // streambuf 收缩策略：默认关闭（0/0），显式 set_shrink_policy 才启用。
+    std::size_t shrink_threshold_ = 0;
+    int shrink_below_count_ = 0;
     socket_options sock_opts_;
     tls_config tls_cfg_;
     void* user_data_ = nullptr;

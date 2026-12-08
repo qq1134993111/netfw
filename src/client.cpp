@@ -110,6 +110,11 @@ void Client::set_connect_timeout(int millis) {
     connect_timeout_ms_ = millis;
 }
 
+void Client::set_shrink_policy(std::size_t threshold, int below_count) {
+    shrink_threshold_ = threshold;
+    shrink_below_count_ = below_count;
+}
+
 void Client::set_socket_options(socket_options opts) {
     sock_opts_ = std::move(opts);
 }
@@ -244,6 +249,8 @@ void Client::do_connect(
         sess->set_matcher(matcher_);
     if (recv_timeout_ms_ > 0)
         sess->set_recv_timeout(recv_timeout_ms_);
+    // streambuf 收缩策略：默认 0/0 = 关闭；这里无条件下发（0 也代表关闭）。
+    sess->set_shrink_policy(shrink_threshold_, shrink_below_count_);
     // connecting 是 atomic；session 走原子快照发布给用户线程。
     std::atomic_store_explicit(&session_, sess, std::memory_order_release);
     connecting_ = true;

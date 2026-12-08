@@ -85,6 +85,7 @@
       ### 3.4 `streambuf` 内存收缩优化
       - 当接收到超大消息导致 `streambuf` 内存剧增后，如果后续收到消息较小，就应该收缩内存。
       - 比如收到的消息大小达到阈值后，后续连续N条消息都没有再达到阈值就收缩。这个阈值和消息数目都可以从外部设置。
+      - **默认关闭**：不显式设置收缩策略时不会收缩；需要时用 `Session::set_shrink_policy()` / `Client::set_shrink_policy()` / `SessionManager::set_default_shrink_policy()` 启用。
       
       ---
       

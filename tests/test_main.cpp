@@ -481,6 +481,103 @@ static void test_heartbeat() {
 // 7. 重连：固定间隔，服务端晚出现
 // ---------------------------------------------------------------------------
 
+// 客户端级的 streambuf 收缩策略：必须真正下发到它建立的会话（以及重连后的
+// 新会话）。这里用日志探针验证"收缩确实发生了"。
+static void test_client_shrink_policy() {
+    std::printf("[test] client shrink policy\n");
+
+    std::mutex log_mutex;
+    std::vector<std::string> logs;
+    set_logger([&](LogLevel, const std::string& m, const char*, const char*,
+                   uint32_t) {
+        std::lock_guard<std::mutex> lock(log_mutex);
+        logs.push_back(m);
+    });
+
+    io_context_pool pool(2);
+    pool.start();
+    auto server = Server::create(pool);
+    const uint16_t port = free_port();
+    CHECK(server->listen("127.0.0.1", port));
+    server->set_on_connect([](const session_ptr& s) {
+        s->set_on_data([](const session_ptr& sess, const std::uint8_t* d,
+                          std::size_t n) -> std::int32_t {
+            sess->send(d, n);
+            return static_cast<std::int32_t>(n);
+        });
+    });
+
+    auto has_shrunk_log = [&] {
+        std::lock_guard<std::mutex> lock(log_mutex);
+        for (const auto& m : logs) {
+            if (m.find("streambuf shrunk") != std::string::npos)
+                return true;
+        }
+        return false;
+    };
+    auto clear_logs = [&] {
+        std::lock_guard<std::mutex> lock(log_mutex);
+        logs.clear();
+    };
+
+    // 阶段 1：默认关闭。不调用 set_shrink_policy() 时，即使发同样的
+    // 大包 + 小包也不应出现收缩日志。
+    {
+        auto client = Client::create(pool);
+        client->set_endpoint("127.0.0.1", port);
+        std::atomic<int> echoes{0};
+        client->set_on_data(
+            [&](const std::uint8_t*, std::size_t n) -> std::int32_t {
+                ++echoes;
+                return static_cast<std::int32_t>(n);
+            });
+        client->start();
+        CHECK(wait_until([&] { return client->is_connected(); }));
+        client->send(std::string(64, 'a') + "\n");
+        CHECK(wait_until([&] { return echoes.load() >= 1; }));
+        client->send("x\n");
+        CHECK(wait_until([&] { return echoes.load() >= 2; }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        CHECK(!has_shrunk_log());
+        client->stop();
+        clear_logs();
+    }
+
+    // 阶段 2：显式设置 (32, 1)。收到 >=32B 的包之后再来一条 <32B 的包
+    // 就触发收缩（日志作为可观测证据）。
+    {
+        auto client = Client::create(pool);
+        client->set_endpoint("127.0.0.1", port);
+        client->set_shrink_policy(32, 1);
+        std::atomic<int> echoes{0};
+        client->set_on_data(
+            [&](const std::uint8_t*, std::size_t n) -> std::int32_t {
+                ++echoes;
+                return static_cast<std::int32_t>(n);
+            });
+        client->start();
+        CHECK(wait_until([&] { return client->is_connected(); }));
+        client->send(std::string(64, 'a') + "\n"); // 大包
+        CHECK(wait_until([&] { return echoes.load() >= 1; }));
+        client->send("x\n"); // 小包 -> 触发收缩
+        CHECK(wait_until([&] { return echoes.load() >= 2; }));
+
+        bool saw_shrunk = false;
+        for (int i = 0; i < 200 && !saw_shrunk; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            saw_shrunk = has_shrunk_log();
+        }
+        CHECK(saw_shrunk);
+        client->stop();
+    }
+    server->stop();
+    pool.stop();
+
+    // 恢复静默 logger（与 test_log_location 相同的约定）。
+    set_logger([](LogLevel, const std::string&, const char*, const char*,
+                  uint32_t) {});
+}
+
 static void test_reconnect() {
     std::printf("[test] reconnect after server appears\n");
     io_context_pool pool(2);
@@ -1724,6 +1821,7 @@ int main() {
     test_decode_error_closes();
     test_recv_timeout();
     test_heartbeat();
+    test_client_shrink_policy();
     test_reconnect();
     test_reconnect_exhausted();
     test_stop_and_restart();

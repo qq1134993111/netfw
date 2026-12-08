@@ -228,6 +228,7 @@ pool.stop();                             // 停止并 join 所有线程
 | `set_reconnect(max, interval_ms, fn={})` | 重连策略。`max=0` 表示无限次。`fn(current, max, default_wait_ms) -> (是否重连, 等待毫秒)` 可自定义（如退避）。 |
 | `set_heartbeat(interval_ms, content, fn={})` | 心跳。`fn(void* user_data) -> string` 可动态生成内容。 |
 | `set_recv_timeout(millis)` / `set_connect_timeout(millis)` | 接收 / 连接超时，`0` = 禁用。 |
+| `set_shrink_policy(threshold, below_count)` | streambuf 收缩策略（语义同 `Session`）：交付过 `threshold` 字节的大包后，连续 `below_count` 条小包就释放内部缓冲区。**默认关闭**；设置后对客户端建立的每个会话生效（含重连后的新会话）；`threshold == 0` 或 `below_count <= 0` 表示不收缩。 |
 | `set_tls_config(cfg)` / `set_socket_options(opts)` / `set_user_data(p)` | TLS、socket 选项、用户数据。 |
 | `start()` / `stop()` | 可重复调用形成循环；`stop()` 触发 `on_disconnected(operation_aborted, false)` 且**不再自动重连**。 |
 | `clear_callbacks()` | 清除所有用户回调/函数对象（含 `on_data`、`matcher`、重连与心跳策略函数），用于断开回调捕获自身 `shared_ptr` 形成的引用环。纯赋值无锁，只能在停止后、没有回调执行时调用（`pool.stop()` 之后最稳妥）。 |

@@ -150,6 +150,8 @@ public:
     // streambuf 内存收缩策略（设计文档 3.4）：在交付过一条至少
     // `threshold` 字节的消息之后，若连续 `below_count` 条消息都低于
     // 该阈值，则释放内部缓冲区。
+    // **默认关闭**（threshold == 0 或 below_count <= 0 时不收缩）；
+    // 需要时显式调用启用。
     void set_shrink_policy(std::size_t threshold, int below_count);
 
     // SessionManager 使用的会话 id。
@@ -174,11 +176,12 @@ private:
     tls_config tls_;
     bool tls_client_role_ = false; // 通过 Session::set_tls_client_role 设置
 
-    // 下面三个字段的初值来自 session.cpp 里的默认值常量，因此在构造函数
-    // 初始化列表里赋值，不把 detail 常量和默认值复制进公共头。
+    // read_chunk_ 的初值来自 session.cpp 里的 detail::kDefaultReadChunk，
+    // 因此在构造函数初始化列表里赋值，不把 detail 常量复制进公共头。
     std::atomic<std::size_t> read_chunk_; // 流模式单次读块大小，见 set_read_chunk
-    std::size_t shrink_threshold_;        // streambuf 收缩策略，见 set_shrink_policy
-    int shrink_below_count_;
+    // streambuf 收缩策略：默认关闭，显式 set_shrink_policy 才启用。
+    std::size_t shrink_threshold_ = 0;
+    int shrink_below_count_ = 0;
 
     std::uint64_t id_;
 

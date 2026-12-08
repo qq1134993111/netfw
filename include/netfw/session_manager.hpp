@@ -47,6 +47,7 @@ public:
     void set_session_heartbeat(std::uint64_t id, int millis, std::string content);
 
     // streambuf 收缩策略的全局默认值（设计文档 3.4）。
+    // 默认不启用（0）；对之后注册的会话生效。
     void set_default_shrink_policy(std::size_t threshold, int below_count);
 
     // 主动关闭一个会话。
@@ -59,7 +60,7 @@ private:
     int  default_recv_timeout_ = 0;
     int  default_heartbeat_ = 0;
     std::string default_heartbeat_content_;
-    std::size_t default_shrink_threshold_ = 0; // 0 = 沿用会话默认值
+    std::size_t default_shrink_threshold_ = 0; // 0 = 不启用收缩
     int default_shrink_below_count_ = 0;
 };
 

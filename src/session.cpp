@@ -19,9 +19,6 @@ namespace {
 
 std::atomic<std::uint64_t> g_next_session_id{1};
 
-constexpr std::size_t kDefaultShrinkThreshold = 256 * 1024;
-constexpr int kDefaultShrinkBelowCount = 16;
-
 // 修复 DOS-001：包模式下单个包的字节上限。无分隔符的对端不能无限
 // 撑大 streambuf；超过此值主动关闭会话（net::error::message_size）。
 // 注意这是"单包"上限，不是"缓冲区总量"上限——get 区里已匹配的包
@@ -47,8 +44,6 @@ Session::Session(net::io_context& io, const std::shared_ptr<SessionManager>& mgr
                  const socket_options& opts, const tls_config& tls)
     : io_(io), mgr_(mgr), opts_(opts), tls_(tls),
       read_chunk_(detail::kDefaultReadChunk),
-      shrink_threshold_(kDefaultShrinkThreshold),
-      shrink_below_count_(kDefaultShrinkBelowCount),
       id_(next_id()) {
 }
 
