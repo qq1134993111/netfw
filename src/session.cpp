@@ -25,11 +25,6 @@ std::atomic<std::uint64_t> g_next_session_id{1};
 // 加上尾部溢出字节总量可能略大于此值（asio 按 64 KiB 粒度增长）。
 constexpr std::size_t kMaxPacketBytes = 16 * 1024 * 1024; // 16 MiB
 
-// 修复 STATEINV-002：on_data 返回 0（半包）后延迟重读的间隔。
-// 5ms 足够让正常半包场景（对端继续发送）在下一次重读时拿到完整包，
-// 同时封死"对端无新数据 + 回调恒返回 0"的忙循环。
-constexpr int kHalfPacketResumeDelayMs = 5;
-
 } // namespace
 
 std::uint64_t Session::next_id() {
@@ -486,42 +481,9 @@ void Session::on_read_some_done(const error_code& ec, std::size_t n) {
         buf_->consume(consume_n);
     maybe_shrink(len);
 
-    // 修复 STATEINV-002：on_data 返回 0（半包契约，session.hpp:28）时
-    // consume_n == 0，get 区字节保留。如果立刻重发 async_read_some，
-    // 在"对端持续无新数据"的场景下（例如对端挂起、或回调实现有 bug
-    // 始终返回 0），每次重发都会立即以 0 字节完成并再次触发回调——
-    // 形成忙循环打满 io 线程。多连接并发时更严重：每个返回 0 的会话
-    // 都占着一个挂起的 async_receive（fd / 内核资源耗尽类 DoS）。
-    //
-    // 正确语义：返回 0 = "数据不完整，等更多字节"。延迟一小段时间再
-    // 重读：对端正常发送时（半包测试场景），新数据到达后重读立即拿到
-    // 完整包，只增加一个延迟周期的耗时；对端无新数据时，重读被推迟，
-    // 忙循环被封死，挂起的 async_receive 槽位也得到释放。
-    //
-    // 注意：resume_timer 必须是 Session 成员而不是栈上局部——async_wait
-    // 挂起后本函数即返回，局部 timer 析构会取消挂起的等待，导致永远
-    // 不重读（半包数据卡死）。成员 timer 由 Session 持有，close_internal
-    // 中统一取消。
-    if (consume_n == 0) {
-        auto self = shared_from_this();
-        if (!resume_timer_) {
-            resume_timer_ = detail::make_timer(io_);
-            if (!resume_timer_)
-                return; // 定时器不可用（OOM）：本轮不续读，不做会话级处理
-        }
-        // timer 建在 `io` 上，handler 本来就在本线程，直接续读。
-        detail::arm_timer(*resume_timer_, kHalfPacketResumeDelayMs,
-            [self](const error_code& tec) {
-                if (tec)
-                    return; // 已取消（会话关闭）
-                if (self->state_.load(std::memory_order_acquire) ==
-                        SessionState::Closed ||
-                    !self->transport_ || !self->buf_)
-                    return;
-                self->do_read();
-            });
-        return;
-    }
+    // on_data 返回 0（半包）时不消费、保留 get 区数据，立刻继续读：
+    // async_read_some 只在内核收到新字节时才完成，对端没有新数据就挂起，
+    // 不会忙循环；有新数据时与保留的半包拼在一起再交给 on_data。
     do_read();
 }
 
@@ -691,7 +653,6 @@ void Session::close_internal(const error_code& ec) {
     // cancel_timer 内部用错误码重载并忽略错误。
     detail::cancel_timer(recv_timer_);
     detail::cancel_timer(hb_timer_);
-    detail::cancel_timer(resume_timer_);
     {
         std::lock_guard<std::mutex> lock(send_mutex_);
         // 队首可能正是飞行中 async_write 的缓冲区（见 do_write）：asio 要求
@@ -835,9 +796,15 @@ void Session::maybe_shrink(std::size_t delivered) {
     saw_big_message_ = false;
     if (!buf_ || buf_->size() != 0)
         return; // 还有残留数据；保留分配
+    // 收缩前的容量是这一轮缓冲区的峰值分配；新 buffer 惰性分配，容量为 0，
+    // 下一次 prepare 时按需增长。
+    const std::size_t old_capacity = buf_->capacity();
     buf_ = std::make_unique<streambuf>();
-    NETFW_LOG(LogLevel::Info, "session streambuf shrunk after "
-        << shrink_below_count_ << " small messages");
+    NETFW_LOG(LogLevel::Info, "session " << id_
+        << " streambuf shrunk: shrink_threshold=" << shrink_threshold_
+        << ", shrink_below_count=" << shrink_below_count_
+        << ", capacity " << old_capacity << " -> " << buf_->capacity()
+        << " bytes");
 }
 
 } // namespace netfw

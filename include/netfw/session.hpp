@@ -222,10 +222,6 @@ private:
     // ---- 定时器 ----
     std::unique_ptr<net::steady_timer> recv_timer_;
     std::unique_ptr<net::steady_timer> hb_timer_;
-    // 修复 STATEINV-002：半包（on_data 返回 0）后延迟重读用的 timer。
-    // 必须是成员（不能是栈上局部），否则 async_wait 挂起后函数返回、
-    // timer 析构会取消挂起的等待。
-    std::unique_ptr<net::steady_timer> resume_timer_;
     std::atomic<int> recv_timeout_ms_{0};
     std::atomic<int> hb_interval_ms_{0};
     // 修复 RACE-001（方案 A）：hb_content 的写入（set_heartbeat）通过
