@@ -170,6 +170,41 @@ client->stop();   // 停止后不再自动重连
 > 最后一个 `shared_ptr` 释放时对象立即析构，acceptor、定时器、resolver
 > 和会话的清理会 post 回各自所属的 io_context 线程执行。
 
+### 回调与引用环（重要）
+
+`Client` / `Server` 的回调保存在对象内部（`on_connected_` 等成员）。如果回调
+**按值捕获了对象自身的 `shared_ptr`**，就会形成引用环：
+
+```cpp
+// 错误：client -> on_connected_ -> lambda -> shared_ptr<Client> -> client
+client->set_on_connected([client] { client->send("hi\n"); });
+```
+
+这个环会让对象**永远不会析构**（`stop()` 也打不破它），析构里的清理不会执行，
+LeakSanitizer 会报泄漏。两种安全写法：
+
+```cpp
+// 1) 捕获 weak_ptr，使用时 lock（推荐）
+std::weak_ptr<netfw::Client> weak = client;
+client->set_on_connected([weak] {
+    if (auto c = weak.lock())
+        c->send("hi\n");
+});
+
+// 2) 停止后清空回调，再释放最后一个 shared_ptr
+client->stop();
+// ... 等 stop() 触发的回调跑完；最稳妥的时机是 pool.stop() 之后
+client->clear_callbacks();
+client.reset();
+```
+
+`clear_callbacks()` 会清掉该对象上所有用户回调/函数对象，本身不新增锁
+（`Client` 纯赋值；`Server` 复用已有的配置锁，回调仍是取副本后执行）。它不能
+在回调内部调用（会销毁正在执行的回调对象），也不要在 io 线程还可能调用回调时
+调用——先停止（`pool.stop()` 之后调用最安全）。`Session` 的回调同理：不要在
+`on_data` / `on_closed` 里按值捕获 `session_ptr`，用 `weak_ptr` 或在会话关闭后
+用 setter 清空。
+
 ### io_context_pool
 
 ```cpp
@@ -195,6 +230,7 @@ pool.stop();                             // 停止并 join 所有线程
 | `set_recv_timeout(millis)` / `set_connect_timeout(millis)` | 接收 / 连接超时，`0` = 禁用。 |
 | `set_tls_config(cfg)` / `set_socket_options(opts)` / `set_user_data(p)` | TLS、socket 选项、用户数据。 |
 | `start()` / `stop()` | 可重复调用形成循环；`stop()` 触发 `on_disconnected(operation_aborted, false)` 且**不再自动重连**。 |
+| `clear_callbacks()` | 清除所有用户回调/函数对象（含 `on_data`、`matcher`、重连与心跳策略函数），用于断开回调捕获自身 `shared_ptr` 形成的引用环。纯赋值无锁，只能在停止后、没有回调执行时调用（`pool.stop()` 之后最稳妥）。 |
 | `send(str)` / `send(ptr, len)` | 经当前会话发送（未连接时丢弃）。 |
 
 ### Server
@@ -207,6 +243,7 @@ pool.stop();                             // 停止并 join 所有线程
 | `set_on_close(ec, session_ptr)` | 会话关闭。 |
 | `listen(host, port)` | 阻塞直至监听建立（成功返回 `true`）。 |
 | `stop()` | 停止监听并关闭所有会话。 |
+| `clear_callbacks()` | 清除 4 个用户回调，用于断开回调捕获自身 `shared_ptr` 形成的引用环。不新增锁（复用已有配置锁），任意线程可调用；在飞的回调会正常跑完。 |
 | `sessions()` | 返回 `SessionManager&`（由 `Server` 持有，生命周期同 `Server`），可遍历/关闭会话、设置全局默认与单会话覆盖。 |
 
 ### Session

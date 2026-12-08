@@ -1390,6 +1390,40 @@ static void test_tls_data_and_heartbeat() {
 // 设计为在 ThreadSanitizer / AddressSanitizer 下运行。
 // ---------------------------------------------------------------------------
 
+// 回归测试：回调里按值捕获对象自身的 shared_ptr 会形成引用环（对象永不
+// 析构）；clear_callbacks() 在用户仍持有 shared_ptr 时调用即可断开环，
+// 最后一个引用释放后正常析构。
+static void test_clear_callbacks() {
+    std::printf("[test] clear_callbacks breaks reference cycle\n");
+
+    io_context_pool pool(2);
+    pool.start();
+
+    {
+        auto client = Client::create(pool);
+        client->set_on_connected([client] {});
+        std::weak_ptr<Client> weak = client;
+        CHECK(weak.use_count() == 2); // 用户 + 回调
+        client->clear_callbacks();
+        CHECK(weak.use_count() == 1); // 只剩用户
+        client.reset();
+        CHECK(weak.expired());
+    }
+
+    {
+        auto server = Server::create(pool);
+        server->set_on_connect([server](const session_ptr&) {});
+        std::weak_ptr<Server> weak = server;
+        CHECK(weak.use_count() == 2);
+        server->clear_callbacks();
+        CHECK(weak.use_count() == 1);
+        server.reset();
+        CHECK(weak.expired());
+    }
+
+    pool.stop();
+}
+
 // 回归测试：连接目标改为 set_endpoint() 之后，未设置目标时 start() 必须
 // 记录错误并直接返回（不启动、不解引用空 host），补全配置后仍可启动。
 static void test_client_requires_target() {
@@ -1681,6 +1715,7 @@ int main() {
     test_tls_config_errors();            // 配置错误 fail-closed
     test_tls_data_and_heartbeat();       // 数据面/心跳/回调
     test_client_requires_target();             // set_endpoint 校验
+    test_clear_callbacks();                    // 回调引用环 / clear_callbacks
     test_destroy_without_stop();               // 不 stop() 直接析构
     test_stress_rapid_connect_disconnect();    // 修复 P3-3：新增压力测试
     test_stress_concurrent_on_one_session();   // 第二轮评审：并发压力测试

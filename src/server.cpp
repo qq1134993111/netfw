@@ -82,6 +82,15 @@ void Server::set_on_close(
     on_close_ = std::move(callback);
 }
 
+void Server::clear_callbacks() {
+    // 不加新锁：复用已有的 mutex_（回调本来就是"取副本后在锁外执行"）。
+    std::lock_guard<std::mutex> lock(mutex_);
+    on_accept_ = {};
+    on_tls_handshake_ = {};
+    on_connect_ = {};
+    on_close_ = {};
+}
+
 void Server::set_socket_options(socket_options opts) {
     std::lock_guard<std::mutex> lock(mutex_);
     sock_opts_ = std::move(opts);

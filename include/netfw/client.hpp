@@ -55,6 +55,17 @@ public:
     // 包模式 matcher（设计文档 3.3 模式 2）。为空 = 流模式。
     void set_matcher(matcher_fn matcher);
 
+    // 清除所有用户提供的回调/函数对象（on_connected、on_connect_failed、
+    // on_disconnected、on_data、matcher、reconnect 策略、心跳内容函数），
+    // 用于断开"回调里按值捕获了 client 自身 shared_ptr"形成的引用环——
+    // 那种环会让 Client 永远不析构，直到回调被清空或替换。
+    //
+    // 实现是纯赋值、不加锁：因此必须遵守与 setter 相同的约束，只能在对象
+    // 停止后、且没有回调正在执行时调用（最稳妥的时机是 pool.stop() 之后，
+    // 或对象从未 start()）。不要在回调内部调用——那会销毁正在执行的回调
+    // 对象。清除后对象回到未配置回调的初始状态（matcher 为空 = 流模式）。
+    void clear_callbacks();
+
     // ---- 配置与回调（必须在 start() 之前设置一次，之后只读）----
     // io 线程直接读取这些字段、不加锁；因此上面的约束是正确性要求，
     // start() 之后调用 setter 会构成数据竞争。

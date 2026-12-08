@@ -72,6 +72,17 @@ void Client::set_matcher(matcher_fn matcher) {
     matcher_ = std::move(matcher);
 }
 
+void Client::clear_callbacks() {
+    // 纯赋值、不加锁：约束同 setter——只能在停止后、没有回调执行时调用。
+    on_connected_ = {};
+    on_connect_failed_ = {};
+    on_disconnected_ = {};
+    on_data_ = {};
+    matcher_ = {};
+    reconnect_fn_ = {};
+    hb_fn_ = {};
+}
+
 void Client::set_endpoint(std::string host, std::uint16_t port) {
     host_ = std::move(host);
     port_ = port;

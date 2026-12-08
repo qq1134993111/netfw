@@ -180,6 +180,7 @@
       1. **异步串行化**：同一个 `Session` 内部的读、写、定时器操作必须绑定到同一个 `io_context`（或使用 `strand`），避免并发竞争。
       2. **生命周期管理**：使用 `shared_ptr` 和 `weak_ptr` 结合 Asio 的异步回调机制，确保在 `Session` 销毁后，不会触发悬空回调。`Server` / `Client` 本身也必须由 `std::shared_ptr` 持有，只能通过 `Server::create()` / `Client::create()` 工厂创建（构造函数私有），客户端的目标地址用 `set_endpoint(host, port)` 在 `start()` 前配置：它们的异步回调只持 `weak_ptr`，最后一个 `shared_ptr` 释放时对象析构，并把 acceptor、定时器、resolver、会话的清理 post 回各自所属的 `io_context`。
       3. **安全关闭**：调用 `close()` 或 `stop()` 时，必须取消所有关联的 `async_read`, `async_write`, `timer` 操作。
+      4. **回调引用环**：用户回调保存在 `Client` / `Server` / `Session` 对象内部；按值捕获对象自身的 `shared_ptr` 会形成引用环，使对象永不析构（`stop()` 也不能打破）。推荐用 `weak_ptr` 捕获；已经形成环的，可以在对象停止后用 `clear_callbacks()` 断开（该方法不新增锁）。
       
       ---
       

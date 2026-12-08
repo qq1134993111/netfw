@@ -44,6 +44,15 @@ public:
     // 连接完全关闭（任何原因）。
     void set_on_close(std::function<void(const error_code&, const session_ptr&)> callback);
 
+    // 清除所有用户回调（on_accept / on_tls_handshake / on_connect / on_close），
+    // 用于断开"回调里按值捕获了 server 自身 shared_ptr"形成的引用环——那种
+    // 环会让 Server 永远不析构。
+    //
+    // 不新增锁：这里只复用已有的 mutex_（与 setter 相同的那把），回调调用
+    // 路径不变——仍然是"在 mutex_ 下取副本、在锁外执行"，因此可以从任意
+    // 线程调用；已经在执行的回调会正常跑完，之后不再产生新通知。
+    void clear_callbacks();
+
     // 应用到每个已接受会话的全局 socket 选项。
     void set_socket_options(socket_options opts);
     // TLS 配置（服务端证书等）。必须在 listen() 之前设置；构建不支持
