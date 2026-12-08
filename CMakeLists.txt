@@ -37,6 +37,7 @@ add_library(netfw
     src/io_context_pool.cpp
     src/socket_options.cpp
     src/transport.cpp
+    src/send_core.cpp
     src/session.cpp
     src/session_manager.cpp
     src/client.cpp

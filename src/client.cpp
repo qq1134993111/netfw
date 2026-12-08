@@ -1,6 +1,7 @@
 // netfw/client.cpp - 客户端实现（设计文档 4）
 #include "netfw/client.hpp"
 
+#include "netfw/detail/send_core.hpp"
 #include "netfw/detail/timer.hpp"
 #include "netfw/io_context_pool.hpp"
 #include "netfw/log.hpp"
@@ -14,7 +15,8 @@ namespace netfw {
 // Client 公共 API
 // ---------------------------------------------------------------------------
 
-Client::Client(io_context_pool& pool) : pool_(pool) {}
+Client::Client(io_context_pool& pool)
+    : pool_(pool), send_core_(std::make_shared<detail::send_core>()) {}
 
 std::shared_ptr<Client> Client::create(io_context_pool& pool) {
     // 构造函数私有，std::make_shared 无法访问；同 Server::create()。
@@ -177,25 +179,14 @@ bool Client::is_connected() const {
 }
 
 void Client::send(std::string data) {
-    // 原子快照：拿到 shared_ptr 后，即便 io 线程同时摘除 session，
-    // 这份强引用也会让它活到本次 send 结束。
-    session_ptr sess = std::atomic_load_explicit(&session_,
-                                                std::memory_order_acquire);
-    if (sess) {
-        // `data` 是私有的按值参数，在这里 move 它不可能与其他线程
-        // 对它的访问竞争。
-        sess->send(std::move(data));
-    } else {
+    // 直接写入跨连接复用的发送队列：只有队列锁，不需要再取 session 的
+    // 共享引用（send_core 的生命周期与 Client 相同）。
+    if (!send_core_->enqueue(std::move(data)))
         NETFW_LOG(LogLevel::Debug, "client send dropped (no active session)");
-    }
 }
 
 void Client::send(const std::uint8_t* data, std::size_t len) {
-    session_ptr sess = std::atomic_load_explicit(&session_,
-                                                std::memory_order_acquire);
-    if (sess)
-        sess->send(data, len);
-    else
+    if (!send_core_->enqueue(data, len))
         NETFW_LOG(LogLevel::Debug, "client send dropped (no active session)");
 }
 
@@ -238,8 +229,11 @@ void Client::connect_flow_start() {
 void Client::do_connect(
     const net::ip::tcp::resolver::results_type& results) {
     // 配置/回调在 start() 前已固定，io 线程直接读，不需要 mutex。
+    // 发送队列复用 Client 持有的 send_core：每次连接只是换一个 attach 的
+    // Session，Client::send() 无需关心当前是哪一个会话。
     session_ptr sess = std::make_shared<Session>(*io_.load(), nullptr,
-                                                  sock_opts_, tls_cfg_);
+                                                  sock_opts_, tls_cfg_,
+                                                  send_core_);
     sess->set_tls_client_role(true);
     sess->set_user_data(user_data_);
     if (matcher_)

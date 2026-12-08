@@ -15,6 +15,10 @@ namespace netfw {
 
 class io_context_pool;
 
+namespace detail {
+class send_core; // 跨连接的发送队列（src/../detail/send_core.hpp）
+}
+
 // TCP/TLS 客户端。**必须由 std::shared_ptr 持有**：所有异步回调都只持
 // weak_from_this()，最后一个 shared_ptr 释放时对象立即析构，定时器、
 // resolver、会话的清理会 post 到客户端自己的 io_context 上执行。
@@ -115,6 +119,9 @@ private:
     std::uint16_t port_ = 0;   // set_endpoint() 设置，start() 前固定
     std::atomic<net::io_context*> io_{nullptr}; // 由 start() 设置，跨线程读取
     std::unique_ptr<net::ip::tcp::resolver> resolver_; // 仅 io 线程访问
+    // 发送队列由 Client 持有、Session 每次连接 attach 进来：Client::send()
+    // 只碰这把队列锁，不需要再对 session_ 做 atomic load。
+    std::shared_ptr<detail::send_core> send_core_;
 
     // ---- 生命周期状态 ----
     // started_/user_stop_/attempts_/ever_connected_/connecting_ 由用户线程

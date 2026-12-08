@@ -1,6 +1,7 @@
 // netfw/session.cpp - Session 实现（设计文档 2 与 3）
 #include "netfw/session.hpp"
 
+#include "netfw/detail/send_core.hpp"
 #include "netfw/detail/timer.hpp"
 #include "netfw/detail/transport.hpp"
 #include "netfw/log.hpp"
@@ -8,8 +9,6 @@
 
 #include <atomic>
 #include <cassert>
-#include <chrono>
-#include <deque>
 #include <limits>
 #include <mutex>
 
@@ -35,13 +34,16 @@ std::uint64_t Session::next_id() {
 // ---------------------------------------------------------------------------
 
 Session::Session(net::io_context& io, const std::shared_ptr<SessionManager>& mgr,
-                 const socket_options& opts, const tls_config& tls)
+                 const socket_options& opts, const tls_config& tls,
+                 std::shared_ptr<detail::send_core> send_core)
     : io_(io), mgr_(mgr), opts_(opts), tls_(tls),
       read_chunk_(detail::kDefaultReadChunk),
-      id_(next_id()) {
+      id_(next_id()),
+      send_core_(send_core ? std::move(send_core)
+                           : std::make_shared<detail::send_core>()) {
 }
 
-Session::~Session() = default;
+Session::~Session() { send_core_->detach(this); }
 
 void Session::attach_socket(net::ip::tcp::socket&& socket) {
     weak_self_ = weak_from_this();
@@ -92,6 +94,14 @@ void Session::attach_socket(net::ip::tcp::socket&& socket) {
     if (transport_)
         transport_->set_read_chunk(
             read_chunk_.load(std::memory_order_relaxed));
+
+    // 绑定发送队列。kick 负责把 do_write 切回本会话的 io 线程；它可能在
+    // Client::send() 的用户线程上被调用，所以必须 dispatch 而不是直接调用。
+    auto weak = weak_from_this();
+    send_core_->attach(this, [weak] {
+        if (auto s = weak.lock())
+            net::dispatch(s->io_, [s] { s->do_write(); });
+    });
 
     state_.store(SessionState::Connected, std::memory_order_release);
     NETFW_LOG(LogLevel::Info, "session " << id_ << " attached (tls="
@@ -158,25 +168,11 @@ void Session::send(std::string data) {
                 << " send dropped (not connected)");
         return;
     }
-    bool kick = false;
-    {
-        std::lock_guard<std::mutex> lock(send_mutex_);
-        // 右值调用方的负载直接 move 进队列。
-        send_queue_.emplace_back(std::move(data));
-        if (!writing_) {
-            writing_ = true;
-            kick = true;
-        }
-    }
-    if (kick) {
-        // handler 只持弱引用（任务可能比 Session 活得久）；dispatch 让
-        // io 线程上发起的 send() 直接开写，省一次事件循环往返。
-        auto weak = weak_from_this();
-        net::dispatch(io_, [weak] {
-            if (auto s = weak.lock())
-                s->do_write();
-        });
-    }
+    // 队列由 send_core 持有（Client 场景下跨连接复用），入队/kick 在核心内
+    // 完成；Session 只负责"当前是否可写"的判断。
+    if (!send_core_->enqueue(std::move(data)))
+        NETFW_LOG(LogLevel::Debug, "session " << id_
+            << " send dropped (send queue detached)");
 }
 
 void Session::send(const std::uint8_t* data, std::size_t len) {
@@ -187,23 +183,9 @@ void Session::send(const std::uint8_t* data, std::size_t len) {
                 << " send dropped (not connected)");
         return;
     }
-    bool kick = false;
-    {
-        std::lock_guard<std::mutex> lock(send_mutex_);
-        send_queue_.emplace_back(reinterpret_cast<const char*>(data), len);
-        if (!writing_) {
-            writing_ = true;
-            kick = true;
-        }
-    }
-    if (kick) {
-        // 同上：已在 io 线程上时直接开写，否则投递。
-        auto weak = weak_from_this();
-        net::dispatch(io_, [weak] {
-            if (auto s = weak.lock())
-                s->do_write();
-        });
-    }
+    if (!send_core_->enqueue(data, len))
+        NETFW_LOG(LogLevel::Debug, "session " << id_
+            << " send dropped (send queue detached)");
 }
 
 void Session::set_on_data(session_data_callback callback) {
@@ -552,52 +534,31 @@ void Session::on_read_until_done(const error_code& ec, std::size_t matched) {
 
 void Session::do_write() {
     if (state_.load(std::memory_order_acquire) == SessionState::Closed ||
-        !transport_) {
-        writing_ = false;
+        !transport_)
+        return; // 已关闭（或已被新连接取代）的会话不碰共享队列
+
+    // 队首由 send_core 给出：deque 的 push 不失效已有元素引用，异步写期间
+    // 地址稳定；完成回调弹出队首后才释放缓冲区。
+    const std::string* out = send_core_->begin_write(this);
+    if (!out)
         return;
-    }
-    // 直接写队首，不搬出消息、也不额外用 shared_ptr 保活：deque 的
-    // push_back/push_front 不失效已有元素的引用（标准保证），所以异步写
-    // 期间队首地址稳定；队首由完成回调弹出，正好覆盖 asio "缓冲区必须
-    // 活到 handler 被调用"的要求。
-    // 配套约束：任何清队列的路径都必须留下队首（见 close_internal）。
-    const std::string* out = nullptr;
-    {
-        // 取 front() 要读容器内部状态，必须在锁内；取到之后只剩元素的
-        // 读写（元素本身不会被并发修改），可以在锁外使用。
-        std::lock_guard<std::mutex> lock(send_mutex_);
-        if (send_queue_.empty()) {
-            writing_ = false;
-            return;
-        }
-        out = &send_queue_.front();
-    }
 
-    // handler 持有 self，保证写期间 Session 及其队列不会析构（同 do_read）。
+    // handler 持有 self，保证写期间 Session 不会析构（同 do_read）。
     auto self = shared_from_this();
-
-    // 同 do_read：启动阶段的 bad_alloc 交给 io_context::run() 处理。
     transport_->async_write(
         net::const_buffer(out->data(), out->size()),
-        // 写完成本来就派发在本会话的 io 线程上（socket 绑定该上下文），
-        // 直接续走队列。asio 保证 handler 不会在 async_write 的调用
-        // 栈内被调用，所以这里也不会递归。
         [self](const error_code& ec) {
-            // 写结束（成功 / 失败 / 取消）才释放缓冲区：弹出队首。
-            // close_internal 特意保留队首不 clear，正是为了这一刻。
-            {
-                std::lock_guard<std::mutex> lock(self->send_mutex_);
-                if (!self->send_queue_.empty())
-                    self->send_queue_.pop_front();
-            }
+            // 先结束这次写：弹出队首；若连接已换，send_core 会唤醒新会话
+            // 继续排空（more == false 的情况）。
+            const bool more = self->send_core_->finish_write(self.get());
             if (ec && ec != net::error::operation_aborted) {
                 NETFW_LOG(LogLevel::Warn, "session " << self->id_
                     << " write error: " << ec.message());
-                self->writing_ = false;
                 self->close_internal(ec);
                 return;
             }
-            self->do_write();
+            if (more)
+                self->do_write();
         });
 }
 
@@ -609,17 +570,9 @@ void Session::close_internal(const error_code& ec) {
     // 取消失败不能中断关闭流程：后面还有 socket 关闭和 on_closed 通知。
     detail::cancel_timer(recv_timer_);
     detail::cancel_timer(hb_timer_);
-    {
-        std::lock_guard<std::mutex> lock(send_mutex_);
-        // 队首可能正在被 async_write 引用，必须留给完成回调弹出；这里只
-        // 丢掉它之后的消息。writing_ 为真只表示"排空在路上或正在写"，
-        // 保守保留一条到会话析构没有副作用。
-        if (writing_ && !send_queue_.empty())
-            send_queue_.erase(send_queue_.begin() + 1, send_queue_.end());
-        else
-            send_queue_.clear();
-        writing_ = false;
-    }
+    // 断开共享发送队列：在飞写的队首留给完成回调弹出，其余消息丢弃；
+    // 之后新连接可以 attach 到同一个 send_core 继续使用。
+    send_core_->detach(this);
     if (transport_) {
         // 只关 socket、取消挂起的操作；transport / streambuf 留给 ~Session
         // 销毁——挂起的 handler 还引用它们，而 handler 持有 Session 的
@@ -701,16 +654,10 @@ void Session::hb_fire() {
         return;
     if (hb_interval_ms_.load() <= 0)
         return;
-    // 只在发送队列空闲时发心跳：队列里还有业务数据（含正在写的那条，它
-    // 留在队首，见 do_write）时跳过这一轮，免得心跳挤在业务报文之间抢
-    // 带宽/打断对端的报文流。
-    // 队列非空本身说明链路有流量，对端不会因为静默而超时；下一次心跳照
-    // 常按原间隔重挂，所以跳过不会让心跳停摆。
-    bool idle = false;
-    {
-        std::lock_guard<std::mutex> lock(send_mutex_);
-        idle = send_queue_.empty();
-    }
+    // 只在发送队列空闲时发心跳：队列里还有业务数据（含正在写的那条）时
+    // 跳过这一轮，免得心跳挤在业务报文之间。队列非空本身说明链路有流量，
+    // 对端不会因静默超时；下一次心跳照常重挂，跳过不会让它停摆。
+    const bool idle = send_core_->empty();
     // 拷贝而不是 move：hb_content 是每次心跳的持久模板，move 会把它掏空。
     // 读取在 io 线程、与 set_heartbeat 的写入串行，无需加锁。
     // "检查空队列 → send()"之间不持锁：这期间别人的入队只会追加到队尾，

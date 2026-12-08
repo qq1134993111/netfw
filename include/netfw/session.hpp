@@ -6,7 +6,6 @@
 
 #include <atomic>
 #include <cstddef>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -18,6 +17,7 @@ class SessionManager;
 
 namespace detail {
 class Transport; // 定义在 netfw/detail/transport.hpp，不引入公共头
+class send_core;
 }
 
 enum class SessionState {
@@ -50,10 +50,12 @@ using client_data_callback =
 class Session : public std::enable_shared_from_this<Session> {
 public:
     // `tls` 选择传输方式；`mgr`（可选；客户端会话传空）把会话注册到管理器
-    // 以便管理（服务端侧）。会话对 manager 持有弱引用，因此会话永远不会
-    // 延长 manager 的生命周期，在服务端已消失后关闭会话也是安全的。
+    // 以便管理（服务端侧）。`send_core`（可选）是跨连接复用的发送队列：
+    // Client 传入自己持有的实例，使 Client::send() 不必再查/持有会话；
+    // 服务端会话传空，由 Session 自建。
     Session(net::io_context& io, const std::shared_ptr<SessionManager>& mgr,
-            const socket_options& opts, const tls_config& tls);
+            const socket_options& opts, const tls_config& tls,
+            std::shared_ptr<detail::send_core> send_core = nullptr);
     ~Session();
 
     Session(const Session&) = delete;
@@ -180,14 +182,10 @@ private:
     // 原子 test-and-set，保证 on_closed 恰好触发一次（可能从非 io 线程关闭）。
     std::atomic<bool> closed_notified_{false};
 
-    // ---- 异步发送队列（线程安全入口）----
-    std::mutex send_mutex_;
-    std::deque<std::string> send_queue_;
-    // `writing_` = "有一次排空在途"：do_write 已 kick 但还没跑，或正在等
-    // async_write 完成。不能改用"队列是否为空"判断——飞行中的消息仍留在
-    // 队首，队列非空无法区分"正在写"和"有待写"。少了这个标志，多出来的一次
-    // do_write 会对同一块缓冲区再发起一次写（重复字节/撕裂消息）。
-    std::atomic<bool> writing_{false};
+    // ---- 异步发送队列 ----
+    // 队列本身可以跨连接复用（Client 持有的 send_core）；Session 只在
+    // attach 期间拥有排空权。
+    std::shared_ptr<detail::send_core> send_core_;
 
     // ---- 定时器 ----
     std::unique_ptr<net::steady_timer> recv_timer_;
