@@ -5,6 +5,7 @@
 #include "netfw/detail/heartbeat.hpp"
 #include "netfw/detail/read_loop.hpp"
 #include "netfw/detail/recv_timeout.hpp"
+#include "netfw/detail/write_pump.hpp"
 #include "netfw/socket_options.hpp"
 
 #include <atomic>
@@ -179,11 +180,10 @@ private:
     std::atomic<bool> closed_notified_{false};
 
     // ---- 异步发送队列 ----
-    // 队列本身可以跨连接复用（Client 持有的 send_core）；Session 只在
-    // attach 期间拥有排空权。write_buf_ 是当前在飞消息的缓冲区（io 线程
-    // 独占）：地址稳定，asio 的 async_write 可以安全引用它直到完成回调。
+    // 队列本身可以跨连接复用（Client 持有的 send_core）；write_pump 负责
+    // 排空（在飞缓冲区是组件成员，地址稳定）。
     std::shared_ptr<detail::send_core> send_core_;
-    std::string write_buf_;
+    detail::write_pump write_pump_;
 
     // ---- 读取/解码循环 ----
     // 组件持有 streambuf、matcher、单次读块大小和收缩策略；Session 只负责
@@ -204,7 +204,6 @@ private:
 
     // ---- 内部实现（定义在 src/session.cpp）----
     std::int32_t handle_data(const std::uint8_t* data, std::size_t len);
-    void do_write();
     void close_internal(const error_code& ec);
     void notify_closed(const error_code& ec);
     void on_recv_timeout();

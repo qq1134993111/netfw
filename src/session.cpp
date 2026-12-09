@@ -34,11 +34,17 @@ Session::Session(net::io_context& io, const std::shared_ptr<SessionManager>& mgr
       id_(next_id()),
       send_core_(send_core ? std::move(send_core)
                            : std::make_shared<detail::send_core>()),
-      recv_timeout_(io), heartbeat_(io) {
+      write_pump_(send_core_),
+      recv_timeout_(io) {
     // 组件的定时器 handler 只在 weak owner（本 Session）仍存活时才回调，
     // 因此这里捕获裸 this 是安全的；回调本身只在 io 线程执行。
     recv_timeout_.set_on_timeout([this] { on_recv_timeout(); });
     heartbeat_.set_on_tick([this] { on_heartbeat(); });
+    write_pump_.set_on_error([this](const error_code& ec) {
+        NETFW_LOG(LogLevel::Warn, "session " << id_
+            << " write error: " << ec.message());
+        close_internal(ec);
+    });
     read_loop_.set_data_handler(
         [this](const std::uint8_t* p, std::size_t n) { return handle_data(p, n); });
     read_loop_.set_close_handler(
@@ -97,12 +103,15 @@ void Session::attach_socket(net::ip::tcp::socket&& socket) {
     if (transport_)
         transport_->set_read_chunk(read_loop_.read_chunk());
 
-    // 绑定发送队列。kick 负责把 do_write 切回本会话的 io 线程；它可能在
+    // 绑定发送队列。kick 负责把 write_pump 切回本会话的 io 线程；它可能在
     // Client::send() 的用户线程上被调用，所以必须 dispatch 而不是直接调用。
+    write_pump_.attach(*transport_, this, weak_self_);
     auto weak = weak_from_this();
     send_core_->attach(this, [weak] {
         if (auto s = weak.lock())
-            net::dispatch(s->io_, [s] { s->do_write(); });
+            net::dispatch(s->io_, [s] {
+                s->write_pump_.write(std::shared_ptr<void>(s));
+            });
     });
 
     state_.store(SessionState::Connected, std::memory_order_release);
@@ -131,9 +140,8 @@ void Session::start() {
         }
         NETFW_LOG(LogLevel::Debug, "session " << s->id_ << " reading started");
         s->recv_timeout_.bind(s->weak_self_);
-        s->heartbeat_.bind(s->weak_self_);
         s->recv_timeout_.start();
-        s->heartbeat_.start();
+        s->heartbeat_.start(s->io_, s->weak_self_);
         if (!s->transport_) {
             s->reading_.store(false);
             return;
@@ -355,31 +363,6 @@ std::int32_t Session::handle_data(const std::uint8_t* data, std::size_t len) {
     }
 }
 
-void Session::do_write() {
-    if (state_.load(std::memory_order_acquire) == SessionState::Closed ||
-        !transport_)
-        return; // 已关闭（或已被新连接取代）的会话不碰共享队列
-
-    // 把队首 move 到 write_buf_ 并从队列移除：完成回调里不再需要队列锁。
-    // write_buf_ 是会话成员、地址稳定，asio 的 async_write 可以一直引用它。
-    if (!send_core_->take_front(this, write_buf_))
-        return;
-
-    // handler 持有 self，保证写期间 Session（连同 write_buf_）不会析构。
-    auto self = shared_from_this();
-    transport_->async_write(
-        net::const_buffer(write_buf_.data(), write_buf_.size()),
-        [self](const error_code& ec) {
-            if (ec && ec != net::error::operation_aborted) {
-                NETFW_LOG(LogLevel::Warn, "session " << self->id_
-                    << " write error: " << ec.message());
-                self->close_internal(ec);
-                return;
-            }
-            self->do_write(); // 继续排空（没有消息时 take_front 会复位状态）
-        });
-}
-
 void Session::close_internal(const error_code& ec) {
     if (state_.exchange(SessionState::Closed) == SessionState::Closed)
         return;
@@ -389,8 +372,10 @@ void Session::close_internal(const error_code& ec) {
     read_loop_.stop();
     recv_timeout_.stop();
     heartbeat_.stop();
-    // 断开共享发送队列：未写消息立即丢弃；在飞消息已移入 write_buf_，
-    // 由完成回调和 ~Session 负责释放。之后新连接可以 attach 同一个 core。
+    // 断开共享发送队列：未写消息立即丢弃；在飞消息已移入 write_pump 的
+    // 缓冲区，由完成回调和 ~Session 负责释放。之后新连接可以 attach 同一
+    // 个 core。
+    write_pump_.detach();
     send_core_->detach(this);
     if (transport_) {
         // 只关 socket、取消挂起的操作；transport / streambuf 留给 ~Session
