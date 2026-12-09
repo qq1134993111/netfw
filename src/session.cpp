@@ -2,7 +2,6 @@
 #include "netfw/session.hpp"
 
 #include "netfw/detail/send_core.hpp"
-#include "netfw/detail/timer.hpp"
 #include "netfw/detail/transport.hpp"
 #include "netfw/log.hpp"
 #include "netfw/session_manager.hpp"
@@ -40,7 +39,12 @@ Session::Session(net::io_context& io, const std::shared_ptr<SessionManager>& mgr
       read_chunk_(detail::kDefaultReadChunk),
       id_(next_id()),
       send_core_(send_core ? std::move(send_core)
-                           : std::make_shared<detail::send_core>()) {
+                           : std::make_shared<detail::send_core>()),
+      recv_timeout_(io), heartbeat_(io) {
+    // 组件的定时器 handler 只在 weak owner（本 Session）仍存活时才回调，
+    // 因此这里捕获裸 this 是安全的；回调本身只在 io 线程执行。
+    recv_timeout_.set_on_timeout([this] { on_recv_timeout(); });
+    heartbeat_.set_on_tick([this] { on_heartbeat(); });
 }
 
 Session::~Session() { send_core_->detach(this); }
@@ -130,10 +134,10 @@ void Session::start() {
         if (!s->buf_)
             s->buf_ = std::make_unique<streambuf>();
         NETFW_LOG(LogLevel::Debug, "session " << s->id_ << " reading started");
-        if (s->recv_timeout_ms_.load() > 0)
-            s->arm_recv_timer();
-        if (s->hb_interval_ms_.load() > 0)
-            s->arm_hb_timer();
+        s->recv_timeout_.bind(s->weak_self_);
+        s->heartbeat_.bind(s->weak_self_);
+        s->recv_timeout_.start();
+        s->heartbeat_.start();
         s->do_read();
     });
 }
@@ -279,34 +283,26 @@ std::size_t Session::read_chunk() const {
 }
 
 void Session::set_recv_timeout(int millis) {
-    recv_timeout_ms_.store(millis);
+    recv_timeout_.set_interval(millis);
     auto weak = weak_from_this();
     // 配置写入必须归位到 io 线程（timer 归它独占）；dispatch 让
     // 从 on_connect 之类的回调里调用时直接生效。
-    net::dispatch(io_, [weak, millis] {
-        auto s = weak.lock();
-        if (!s) return;
-        if (millis <= 0) {
-            detail::cancel_timer(s->recv_timer_);
-            return;
-        }
-        if (s->state_.load(std::memory_order_acquire) == SessionState::Connected &&
-            s->reading_.load()) {
-            s->arm_recv_timer(); // 定时器由 arm_recv_timer 按需创建
-        }
+    net::dispatch(io_, [weak] {
+        if (auto s = weak.lock())
+            s->recv_timeout_.reload();
     });
 }
 
 int Session::recv_timeout() const {
-    return recv_timeout_ms_.load();
+    return recv_timeout_.interval();
 }
 
 void Session::set_heartbeat(int millis, std::string content) {
-    hb_interval_ms_.store(millis);
+    heartbeat_.set_interval(millis);
     auto weak = weak_from_this();
-    // hb_content 的写入在 io 线程完成，和 hb_fire 的读取串行，无需加锁。
+    // hb_content 的写入在 io 线程完成，和心跳回调的读取串行，无需加锁。
     // dispatch 而非 post：从 on_connect 回调里设置心跳时就地生效。
-    net::dispatch(io_, [weak, millis, content = std::move(content)] {
+    net::dispatch(io_, [weak, content = std::move(content)] {
         auto s = weak.lock();
         if (!s) return;
         s->hb_content_ = std::move(content);
@@ -315,36 +311,27 @@ void Session::set_heartbeat(int millis, std::string content) {
             std::lock_guard<std::mutex> lock(s->hb_snapshot_mutex_);
             s->hb_content_snapshot_ = s->hb_content_;
         }
-        if (millis <= 0) {
-            detail::cancel_timer(s->hb_timer_);
-            return;
-        }
-        if (s->state_.load(std::memory_order_acquire) == SessionState::Connected &&
-            s->reading_.load()) {
-            s->arm_hb_timer(); // 定时器由 arm_hb_timer 按需创建
-        }
+        s->heartbeat_.reload();
     });
 }
 
 int Session::heartbeat_interval() const {
-    return hb_interval_ms_.load();
+    return heartbeat_.interval();
 }
 
 std::string Session::heartbeat_content() const {
-    // 任意线程可调：读快照，不碰 hb_fire 的无锁读取路径。
+    // 任意线程可调：读快照，不碰心跳回调的无锁读取路径。
     std::lock_guard<std::mutex> lock(hb_snapshot_mutex_);
     return hb_content_snapshot_;
 }
 
 void Session::set_shrink_policy(std::size_t threshold, int below_count) {
-    // 两个字段由 io 线程在 maybe_shrink 中无锁读取，所以写入要归位到
+    // 收缩状态由 io 线程在 maybe_shrink 中无锁读写，所以写入要归位到
     // io 线程（dispatch：已在 io 线程时就地写）。
     auto weak = weak_from_this();
     net::dispatch(io_, [weak, threshold, below_count] {
-        if (auto s = weak.lock()) {
-            s->shrink_threshold_ = threshold;
-            s->shrink_below_count_ = below_count;
-        }
+        if (auto s = weak.lock())
+            s->shrink_.configure(threshold, below_count);
     });
 }
 
@@ -396,7 +383,7 @@ void Session::on_read_some_done(const error_code& ec, std::size_t n) {
     // async_read_some 不会自动 commit；把刚读到的字节移入 get 区，
     // 使其通过 buf->data() 可见。
     buf_->commit(n);
-    arm_recv_timer();
+    recv_timeout_.touch();
 
     // get 区连续，data() 是单段 const_buffers_1，可以直接交给回调，无需拷贝。
     // len == 0 时给回调一个有效的空指针（回调可能做 string(ptr, len)）。
@@ -470,7 +457,7 @@ void Session::on_read_until_done(const error_code& ec, std::size_t matched) {
         close_internal(net::error::eof);
         return;
     }
-    arm_recv_timer();
+    recv_timeout_.touch();
 
     // matched 来自 asio，ptr 指向 get 区起点；钳制到 buf->size()，避免
     // 上一轮残留/短消费时 [ptr, ptr+matched) 越过已提交字节读到未初始化内存。
@@ -569,8 +556,8 @@ void Session::close_internal(const error_code& ec) {
     NETFW_LOG(LogLevel::Info, "session closing: " << (ec ? ec.message()
                                                          : std::string("ok")));
     // 取消失败不能中断关闭流程：后面还有 socket 关闭和 on_closed 通知。
-    detail::cancel_timer(recv_timer_);
-    detail::cancel_timer(hb_timer_);
+    recv_timeout_.stop();
+    heartbeat_.stop();
     // 断开共享发送队列：未写消息立即丢弃；在飞消息已移入 write_buf_，
     // 由完成回调和 ~Session 负责释放。之后新连接可以 attach 同一个 core。
     send_core_->detach(this);
@@ -604,26 +591,6 @@ void Session::notify_closed(const error_code& ec) {
     }
 }
 
-void Session::arm_recv_timer() {
-    const int ms = recv_timeout_ms_.load();
-    if (ms <= 0)
-        return;
-    if (!recv_timer_) {
-        recv_timer_ = detail::make_timer(io_);
-        if (!recv_timer_)
-            return; // 降级：本会话没有接收超时
-    }
-    // handler 用弱引用：已取消的定时器仍会派发一次（operation_aborted），
-    // 那次派发可能与 ~Session 竞争，weak 让它安全地变成 no-op。
-    auto weak = weak_self_;
-    detail::arm_timer(*recv_timer_, ms, [weak](const error_code& ec) {
-        if (ec)
-            return; // 已取消 / 已关闭
-        if (auto s = weak.lock())
-            s->on_recv_timeout();
-    });
-}
-
 void Session::on_recv_timeout() {
     if (state_.load(std::memory_order_acquire) != SessionState::Connected)
         return;
@@ -631,29 +598,10 @@ void Session::on_recv_timeout() {
     close_internal(net::error::timed_out);
 }
 
-void Session::arm_hb_timer() {
-    const int ms = hb_interval_ms_.load();
-    if (ms <= 0)
-        return;
-    if (!hb_timer_) {
-        hb_timer_ = detail::make_timer(io_);
-        if (!hb_timer_)
-            return; // 降级：本会话没有心跳
-    }
-    auto weak = weak_self_;
-    // 捕获 weak_self 而非 `this`——见 arm_recv_timer()。
-    detail::arm_timer(*hb_timer_, ms, [weak](const error_code& ec) {
-        if (ec)
-            return;
-        if (auto s = weak.lock())
-            s->hb_fire();
-    });
-}
-
-void Session::hb_fire() {
+void Session::on_heartbeat() {
     if (state_.load(std::memory_order_acquire) != SessionState::Connected)
         return;
-    if (hb_interval_ms_.load() <= 0)
+    if (heartbeat_.interval() <= 0)
         return;
     // 只在发送队列空闲时发心跳：还有未写的业务数据就跳过这一轮，免得
     // 心跳挤在业务报文之间。队列非空本身说明链路有流量，对端不会因静默
@@ -667,23 +615,11 @@ void Session::hb_fire() {
     // 顺序仍然正确。
     if (idle)
         send(hb_content_);
-    arm_hb_timer(); // 串联下一次心跳
 }
 
 void Session::maybe_shrink(std::size_t delivered) {
-    if (shrink_threshold_ == 0 || shrink_below_count_ <= 0)
+    if (!shrink_.observe(delivered))
         return;
-    if (delivered >= shrink_threshold_) {
-        saw_big_message_ = true;
-        below_streak_ = 0;
-        return;
-    }
-    if (!saw_big_message_)
-        return;
-    if (++below_streak_ < shrink_below_count_)
-        return;
-    below_streak_ = 0;
-    saw_big_message_ = false;
     if (!buf_ || buf_->size() != 0)
         return; // 还有残留数据；保留分配
     // 收缩前的容量就是这一轮的峰值分配；新 buffer 只保留 asio 的初始
@@ -691,8 +627,8 @@ void Session::maybe_shrink(std::size_t delivered) {
     const std::size_t old_capacity = buf_->capacity();
     buf_ = std::make_unique<streambuf>();
     NETFW_LOG(LogLevel::Info, "session " << id_
-        << " streambuf shrunk: shrink_threshold=" << shrink_threshold_
-        << ", shrink_below_count=" << shrink_below_count_
+        << " streambuf shrunk: shrink_threshold=" << shrink_.threshold()
+        << ", shrink_below_count=" << shrink_.below_count()
         << ", capacity " << old_capacity << " -> " << buf_->capacity()
         << " bytes");
 }

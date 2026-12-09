@@ -38,6 +38,8 @@ add_library(netfw
     src/socket_options.cpp
     src/transport.cpp
     src/send_core.cpp
+    src/recv_timeout.cpp
+    src/heartbeat.cpp
     src/session.cpp
     src/session_manager.cpp
     src/client.cpp

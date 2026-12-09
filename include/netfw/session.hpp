@@ -2,6 +2,9 @@
 #pragma once
 
 #include "netfw/compat.hpp"
+#include "netfw/detail/heartbeat.hpp"
+#include "netfw/detail/recv_timeout.hpp"
+#include "netfw/detail/shrink_policy.hpp"
 #include "netfw/socket_options.hpp"
 
 #include <atomic>
@@ -163,9 +166,6 @@ private:
     // read_chunk_ 的初值来自 session.cpp 里的 detail::kDefaultReadChunk，
     // 因此在构造函数初始化列表里赋值，不把 detail 常量复制进公共头。
     std::atomic<std::size_t> read_chunk_; // 流模式单次读块大小，见 set_read_chunk
-    // streambuf 收缩策略：默认关闭，显式 set_shrink_policy 才启用。
-    std::size_t shrink_threshold_ = 0;
-    int shrink_below_count_ = 0;
 
     std::uint64_t id_;
 
@@ -190,20 +190,18 @@ private:
     std::shared_ptr<detail::send_core> send_core_;
     std::string write_buf_;
 
-    // ---- 定时器 ----
-    std::unique_ptr<net::steady_timer> recv_timer_;
-    std::unique_ptr<net::steady_timer> hb_timer_;
-    std::atomic<int> recv_timeout_ms_{0};
-    std::atomic<int> hb_interval_ms_{0};
-    // hb_content_ 只在 io 线程读写（set_heartbeat 也 post 过去），无需加锁；
+    // ---- 定时器/策略组件 ----
+    // 组件是值成员，生命周期跟随 Session；定时器 handler 捕获 weak owner，
+    // 会话析构后迟到的回调安全地变成 no-op。
+    detail::recv_timeout recv_timeout_;
+    detail::heartbeat heartbeat_;
+    detail::shrink_policy shrink_;
+
+    // 心跳内容只在 io 线程读写（set_heartbeat 也 post 过去），无需加锁；
     // heartbeat_content() 可从任意线程调用，读的是下面的快照。
     std::string hb_content_;
     mutable std::mutex hb_snapshot_mutex_;
     std::string hb_content_snapshot_;
-
-    // ---- streambuf 收缩策略（设计文档 3.4）----
-    bool saw_big_message_ = false;
-    int below_streak_ = 0;
 
     // ---- 内部实现（定义在 src/session.cpp）----
     void do_read();
@@ -212,10 +210,8 @@ private:
     void do_write();
     void close_internal(const error_code& ec);
     void notify_closed(const error_code& ec);
-    void arm_recv_timer();
     void on_recv_timeout();
-    void arm_hb_timer();
-    void hb_fire();
+    void on_heartbeat();
     void maybe_shrink(std::size_t delivered);
 };
 
