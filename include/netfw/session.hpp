@@ -21,7 +21,7 @@ class SessionManager;
 
 namespace detail {
 class Transport; // 定义在 netfw/detail/transport.hpp，不引入公共头
-class send_core;
+class send_queue;
 }
 
 enum class SessionState {
@@ -54,12 +54,12 @@ using client_data_callback =
 class Session : public std::enable_shared_from_this<Session> {
 public:
     // `tls` 选择传输方式；`mgr`（可选；客户端会话传空）把会话注册到管理器
-    // 以便管理（服务端侧）。`send_core`（可选）是跨连接复用的发送队列：
+    // 以便管理（服务端侧）。`send_queue`（可选）是跨连接复用的发送队列：
     // Client 传入自己持有的实例，使 Client::send() 不必再查/持有会话；
     // 服务端会话传空，由 Session 自建。
     Session(net::io_context& io, const std::shared_ptr<SessionManager>& mgr,
             const socket_options& opts, const tls_config& tls,
-            std::shared_ptr<detail::send_core> send_core = nullptr);
+            std::shared_ptr<detail::send_queue> send_queue = nullptr);
     ~Session();
 
     Session(const Session&) = delete;
@@ -180,9 +180,9 @@ private:
     std::atomic<bool> closed_notified_{false};
 
     // ---- 异步发送队列 ----
-    // 队列本身可以跨连接复用（Client 持有的 send_core）；write_pump 负责
+    // 队列本身可以跨连接复用（Client 持有的 send_queue）；write_pump 负责
     // 排空（在飞缓冲区是组件成员，地址稳定）。
-    std::shared_ptr<detail::send_core> send_core_;
+    std::shared_ptr<detail::send_queue> send_queue_;
     detail::write_pump write_pump_;
 
     // ---- 读取/解码循环 ----

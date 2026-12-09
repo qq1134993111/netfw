@@ -1,10 +1,10 @@
-// netfw/detail/send_core.cpp - 跨连接发送队列实现（内部）
-#include "netfw/detail/send_core.hpp"
+// netfw/detail/send_queue.cpp - 跨连接发送队列实现（内部）
+#include "netfw/detail/send_queue.hpp"
 
 namespace netfw {
 namespace detail {
 
-bool send_core::enqueue(std::string data) {
+bool send_queue::enqueue(std::string data) {
     std::unique_lock<std::mutex> lock(mutex_);
     if (!attached_)
         return false;
@@ -23,16 +23,16 @@ bool send_core::enqueue(std::string data) {
     return true;
 }
 
-bool send_core::enqueue(const void* data, std::size_t len) {
+bool send_queue::enqueue(const void* data, std::size_t len) {
     return enqueue(std::string(reinterpret_cast<const char*>(data), len));
 }
 
-bool send_core::empty() const {
+bool send_queue::empty() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return queue_.empty();
 }
 
-void send_core::attach(const void* owner, std::function<void()> kick) {
+void send_queue::attach(const void* owner, std::function<void()> kick) {
     std::unique_lock<std::mutex> lock(mutex_);
     // 旧连接没来得及 detach 就被新连接接管：它的未写消息直接丢弃
     //（在飞的那条不在队列里，由旧会话自己的 handler 持有）。
@@ -55,7 +55,7 @@ void send_core::attach(const void* owner, std::function<void()> kick) {
         kick_now();
 }
 
-void send_core::detach(const void* owner) {
+void send_queue::detach(const void* owner) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!attached_ || owner_ != owner)
         return;
@@ -67,7 +67,7 @@ void send_core::detach(const void* owner) {
     writing_ = false;
 }
 
-bool send_core::take_front(const void* owner, std::string& out) {
+bool send_queue::take_front(const void* owner, std::string& out) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!attached_ || owner_ != owner)
         return false; // 旧会话的迟到 kick：不能碰新连接的队列状态

@@ -1,4 +1,4 @@
-// netfw/detail/send_core.hpp - 跨连接复用的异步发送队列（内部）
+// netfw/detail/send_queue.hpp - 跨连接复用的异步发送队列（内部）
 #pragma once
 
 #include "netfw/compat.hpp"
@@ -17,7 +17,7 @@ namespace detail {
 //
 // 消息一旦被 take_front 取走就离开队列（在飞缓冲区由会话自己持有），所以
 // 连接切换时队列里只有未写消息，detach 可以无条件清空。
-class send_core {
+class send_queue {
 public:
     // 任意线程：入队。当前没有 attach 的连接时返回 false（消息丢弃）。
     bool enqueue(std::string data);

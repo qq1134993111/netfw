@@ -13,7 +13,7 @@
 namespace netfw {
 namespace detail {
 
-class send_core;
+class send_queue;
 
 // 客户端建会话时需要下发的配置。
 struct client_session_config {
@@ -35,7 +35,7 @@ using client_ready_handler = std::function<void(const session_ptr&)>;
 // 弱引用包装后传入，避免会话和 Client 形成引用环。
 session_ptr make_client_session(net::io_context& io,
                                 const client_session_config& config,
-                                std::shared_ptr<send_core> core,
+                                std::shared_ptr<send_queue> core,
                                 client_data_handler on_data,
                                 client_closed_handler on_closed);
 

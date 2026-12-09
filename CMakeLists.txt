@@ -37,7 +37,7 @@ add_library(netfw
     src/io_context_pool.cpp
     src/socket_options.cpp
     src/transport.cpp
-    src/send_core.cpp
+    src/send_queue.cpp
     src/recv_timeout.cpp
     src/heartbeat.cpp
     src/accept_loop.cpp

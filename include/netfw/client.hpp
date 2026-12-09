@@ -17,7 +17,7 @@ namespace netfw {
 class io_context_pool;
 
 namespace detail {
-class send_core;    // 跨连接的发送队列（detail/send_core.hpp）
+class send_queue;    // 跨连接的发送队列（detail/send_queue.hpp）
 class connect_flow; // 一次连接尝试（detail/connect_flow.hpp）
 class heartbeat;    // 客户端心跳定时器（detail/heartbeat.hpp）
 }
@@ -127,7 +127,7 @@ private:
     std::shared_ptr<detail::connect_flow> connector_;
     // 发送队列由 Client 持有、Session 每次连接 attach 进来：Client::send()
     // 只碰这把队列锁，不需要再对 session_ 做 atomic load。
-    std::shared_ptr<detail::send_core> send_core_;
+    std::shared_ptr<detail::send_queue> send_queue_;
 
     // ---- 生命周期状态 ----
     // started_/user_stop_/attempts_/ever_connected_/connecting_ 由用户线程

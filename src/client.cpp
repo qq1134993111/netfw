@@ -4,7 +4,7 @@
 #include "netfw/detail/connect_flow.hpp"
 #include "netfw/detail/session_bootstrap.hpp"
 #include "netfw/detail/heartbeat.hpp"
-#include "netfw/detail/send_core.hpp"
+#include "netfw/detail/send_queue.hpp"
 #include "netfw/io_context_pool.hpp"
 #include "netfw/log.hpp"
 
@@ -20,7 +20,7 @@ namespace netfw {
 Client::Client(io_context_pool& pool)
     : pool_(pool),
       connector_(std::make_shared<detail::connect_flow>()),
-      send_core_(std::make_shared<detail::send_core>()),
+      send_queue_(std::make_shared<detail::send_queue>()),
       heartbeat_(std::make_shared<detail::heartbeat>()) {
     reconnect_.set_on_timeout([this] { connect_flow_start(); });
 }
@@ -187,8 +187,8 @@ bool Client::send(std::string data) {
     if (data.empty())
         return false;
     // 直接写入跨连接复用的发送队列：只有队列锁，不需要再取 session 的
-    // 共享引用（send_core 的生命周期与 Client 相同）。
-    if (send_core_->enqueue(std::move(data)))
+    // 共享引用（send_queue 的生命周期与 Client 相同）。
+    if (send_queue_->enqueue(std::move(data)))
         return true;
     NETFW_LOG(LogLevel::Debug, "client send dropped (no active session)");
     return false;
@@ -197,7 +197,7 @@ bool Client::send(std::string data) {
 bool Client::send(const void* data, std::size_t len) {
     if (!data || len == 0)
         return false;
-    if (send_core_->enqueue(data, len))
+    if (send_queue_->enqueue(data, len))
         return true;
     NETFW_LOG(LogLevel::Debug, "client send dropped (no active session)");
     return false;
@@ -241,7 +241,7 @@ void Client::on_socket_ready(net::ip::tcp::socket&& socket) {
 
     auto weak = weak_from_this();
     session_ptr sess = detail::make_client_session(
-        *io_.load(), config, send_core_,
+        *io_.load(), config, send_queue_,
         [weak](const std::uint8_t* p, std::size_t n) -> std::int32_t {
             auto self = weak.lock();
             if (!self)

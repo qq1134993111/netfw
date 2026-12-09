@@ -1,7 +1,7 @@
 // netfw/session.cpp - Session 实现（设计文档 2 与 3）
 #include "netfw/session.hpp"
 
-#include "netfw/detail/send_core.hpp"
+#include "netfw/detail/send_queue.hpp"
 #include "netfw/detail/transport.hpp"
 #include "netfw/log.hpp"
 #include "netfw/session_manager.hpp"
@@ -29,12 +29,12 @@ std::uint64_t Session::next_id() {
 
 Session::Session(net::io_context& io, const std::shared_ptr<SessionManager>& mgr,
                  const socket_options& opts, const tls_config& tls,
-                 std::shared_ptr<detail::send_core> send_core)
+                 std::shared_ptr<detail::send_queue> send_queue)
     : io_(io), mgr_(mgr), opts_(opts), tls_(tls),
       id_(next_id()),
-      send_core_(send_core ? std::move(send_core)
-                           : std::make_shared<detail::send_core>()),
-      write_pump_(send_core_),
+      send_queue_(send_queue ? std::move(send_queue)
+                           : std::make_shared<detail::send_queue>()),
+      write_pump_(send_queue_),
       recv_timeout_(io) {
     // 组件的定时器 handler 只在 weak owner（本 Session）仍存活时才回调，
     // 因此这里捕获裸 this 是安全的；回调本身只在 io 线程执行。
@@ -52,7 +52,7 @@ Session::Session(net::io_context& io, const std::shared_ptr<SessionManager>& mgr
     read_loop_.set_activity_handler([this] { recv_timeout_.touch(); });
 }
 
-Session::~Session() { send_core_->detach(this); }
+Session::~Session() { send_queue_->detach(this); }
 
 void Session::attach_socket(net::ip::tcp::socket&& socket) {
     weak_self_ = weak_from_this();
@@ -107,7 +107,7 @@ void Session::attach_socket(net::ip::tcp::socket&& socket) {
     // Client::send() 的用户线程上被调用，所以必须 dispatch 而不是直接调用。
     write_pump_.attach(*transport_, this, weak_self_);
     auto weak = weak_from_this();
-    send_core_->attach(this, [weak] {
+    send_queue_->attach(this, [weak] {
         if (auto s = weak.lock())
             net::dispatch(s->io_, [s] {
                 s->write_pump_.write(std::shared_ptr<void>(s));
@@ -182,9 +182,9 @@ bool Session::send(std::string data) {
                 << " send dropped (not connected)");
         return false;
     }
-    // 队列由 send_core 持有（Client 场景下跨连接复用），入队/kick 在核心内
+    // 队列由 send_queue 持有（Client 场景下跨连接复用），入队/kick 在核心内
     // 完成；Session 只负责"当前是否可写"的判断。
-    if (!send_core_->enqueue(std::move(data))) {
+    if (!send_queue_->enqueue(std::move(data))) {
         NETFW_LOG(LogLevel::Debug, "session " << id_
             << " send dropped (send queue detached)");
         return false;
@@ -200,7 +200,7 @@ bool Session::send(const void* data, std::size_t len) {
                 << " send dropped (not connected)");
         return false;
     }
-    if (!send_core_->enqueue(data, len)) {
+    if (!send_queue_->enqueue(data, len)) {
         NETFW_LOG(LogLevel::Debug, "session " << id_
             << " send dropped (send queue detached)");
         return false;
@@ -376,7 +376,7 @@ void Session::close_internal(const error_code& ec) {
     // 缓冲区，由完成回调和 ~Session 负责释放。之后新连接可以 attach 同一
     // 个 core。
     write_pump_.detach();
-    send_core_->detach(this);
+    send_queue_->detach(this);
     if (transport_) {
         // 只关 socket、取消挂起的操作；transport / streambuf 留给 ~Session
         // 销毁——挂起的 handler 还引用它们，而 handler 持有 Session 的
@@ -424,7 +424,7 @@ void Session::on_heartbeat() {
     // 超时；下一次心跳照常重挂，跳过不会让它停摆。
     //（正在 async_write 的那条已经移出队列，因此它不会阻止心跳入队；
     // 心跳只会排在它之后发送，不会插到报文中间。）
-    const bool idle = send_core_->empty();
+    const bool idle = send_queue_->empty();
     // 拷贝而不是 move：hb_content 是每次心跳的持久模板，move 会把它掏空。
     // 读取在 io 线程、与 set_heartbeat 的写入串行，无需加锁。
     // "检查空队列 → send()"之间不持锁：这期间别人的入队只会追加到队尾，

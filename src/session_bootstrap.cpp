@@ -1,7 +1,7 @@
 // netfw/detail/session_bootstrap.cpp - 客户端会话装配实现（内部）
 #include "netfw/detail/session_bootstrap.hpp"
 
-#include "netfw/detail/send_core.hpp"
+#include "netfw/detail/send_queue.hpp"
 
 #include <utility>
 
@@ -10,7 +10,7 @@ namespace detail {
 
 session_ptr make_client_session(net::io_context& io,
                                 const client_session_config& config,
-                                std::shared_ptr<send_core> core,
+                                std::shared_ptr<send_queue> core,
                                 client_data_handler on_data,
                                 client_closed_handler on_closed) {
     auto sess = std::make_shared<Session>(io, nullptr, config.opts, config.tls,
