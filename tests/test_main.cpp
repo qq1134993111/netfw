@@ -399,6 +399,33 @@ struct test_frame {
     std::string body;
 };
 
+struct complex_header {
+    std::int16_t msg_type = 0;
+    std::array<char, 8> name{};
+    std::int32_t body_length = 0;
+};
+
+// 解析 14 字节头。依赖 asio::streambuf 的 get 区为单段连续 buffer
+//（data() 返回单个 const_buffer），所以 matcher 里可以把 begin 直接当
+// const char* 用；若换成多段 buffer 序列，必须改回 std::copy 到临时数组。
+bool parse_complex_header(const char* data, std::size_t len,
+                          complex_header& h) {
+    if (len < kComplexHeaderBytes)
+        return false;
+    h.msg_type = static_cast<std::int16_t>(
+        static_cast<std::uint16_t>(
+            (static_cast<std::uint8_t>(data[0]) << 8) |
+            static_cast<std::uint8_t>(data[1])));
+    std::memcpy(h.name.data(), data + 2, 8);
+    const std::uint32_t raw =
+        (static_cast<std::uint32_t>(static_cast<std::uint8_t>(data[10])) << 24) |
+        (static_cast<std::uint32_t>(static_cast<std::uint8_t>(data[11])) << 16) |
+        (static_cast<std::uint32_t>(static_cast<std::uint8_t>(data[12])) << 8) |
+        static_cast<std::uint32_t>(static_cast<std::uint8_t>(data[13]));
+    h.body_length = static_cast<std::int32_t>(raw);
+    return h.body_length >= 0;
+}
+
 std::array<char, 8> pad_name(const std::string& name) {
     std::array<char, 8> out{};
     std::memcpy(out.data(), name.data(), std::min<std::size_t>(name.size(), 8));
@@ -423,20 +450,15 @@ std::string build_complex_frame(std::int16_t msg_type, const std::string& name,
 }
 
 bool parse_complex_frame(const std::uint8_t* d, std::size_t n, test_frame& f) {
-    if (n < kComplexHeaderBytes)
+    complex_header h;
+    if (!parse_complex_header(reinterpret_cast<const char*>(d), n, h))
         return false;
-    f.msg_type = static_cast<std::int16_t>(
-        static_cast<std::uint16_t>((d[0] << 8) | d[1]));
-    std::memcpy(f.name.data(), d + 2, 8);
-    const std::uint32_t raw = (static_cast<std::uint32_t>(d[10]) << 24) |
-                              (static_cast<std::uint32_t>(d[11]) << 16) |
-                              (static_cast<std::uint32_t>(d[12]) << 8) |
-                              static_cast<std::uint32_t>(d[13]);
-    const auto len = static_cast<std::int32_t>(raw);
-    if (len < 0 || kComplexHeaderBytes + static_cast<std::size_t>(len) != n)
+    if (kComplexHeaderBytes + static_cast<std::size_t>(h.body_length) != n)
         return false;
+    f.msg_type = h.msg_type;
+    f.name = h.name;
     f.body.assign(reinterpret_cast<const char*>(d + kComplexHeaderBytes),
-                  static_cast<std::size_t>(len));
+                  static_cast<std::size_t>(h.body_length));
     return true;
 }
 
@@ -445,17 +467,17 @@ std::pair<streambuf_const_iter, bool> match_complex_header(
     const auto avail = static_cast<std::size_t>(end - begin);
     if (avail < kComplexHeaderBytes)
         return {begin, false}; // 头还没收全
-    const std::uint32_t raw =
-        (static_cast<std::uint32_t>(static_cast<std::uint8_t>(begin[10])) << 24) |
-        (static_cast<std::uint32_t>(static_cast<std::uint8_t>(begin[11])) << 16) |
-        (static_cast<std::uint32_t>(static_cast<std::uint8_t>(begin[12])) << 8) |
-        static_cast<std::uint32_t>(static_cast<std::uint8_t>(begin[13]));
-    const auto len = static_cast<std::int32_t>(raw);
-    if (len < 0)
+
+    // 单段 get 区：begin 可以直接当 const char* 用（见 parse_complex_header
+    // 上方的说明）。
+    const char* data = std::addressof(*begin);
+    complex_header h;
+    if (!parse_complex_header(data, kComplexHeaderBytes, h))
         return {begin, false}; // 非法长度：永远等不齐，最终由 read_until 上限关闭
-    if (static_cast<std::uint64_t>(len) + kComplexHeaderBytes > avail)
+    if (static_cast<std::uint64_t>(h.body_length) + kComplexHeaderBytes > avail)
         return {begin, false}; // body 还没收全
-    return {begin + static_cast<std::ptrdiff_t>(kComplexHeaderBytes + len),
+    return {begin + static_cast<std::ptrdiff_t>(kComplexHeaderBytes +
+                                                h.body_length),
             true};
 }
 
