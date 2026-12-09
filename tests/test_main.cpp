@@ -378,6 +378,115 @@ static void test_pure_components() {
 }
 
 // ---------------------------------------------------------------------------
+// 2d. 长度前缀分包：4 字节网络序长度 n + n 字节数据
+// ---------------------------------------------------------------------------
+
+static std::string length_frame(const std::string& payload) {
+    const auto n = static_cast<std::uint32_t>(payload.size());
+    std::string out;
+    out.push_back(static_cast<char>((n >> 24) & 0xFF));
+    out.push_back(static_cast<char>((n >> 16) & 0xFF));
+    out.push_back(static_cast<char>((n >> 8) & 0xFF));
+    out.push_back(static_cast<char>(n & 0xFF));
+    out += payload;
+    return out;
+}
+
+static std::pair<streambuf_const_iter, bool> match_length_prefix(
+    streambuf_const_iter begin, streambuf_const_iter end) {
+    const auto avail = static_cast<std::size_t>(end - begin);
+    if (avail < 4)
+        return {begin, false};
+    std::uint32_t n = 0;
+    for (int i = 0; i < 4; ++i)
+        n = (n << 8) | static_cast<std::uint8_t>(begin[i]);
+    if (static_cast<std::uint64_t>(n) + 4 > avail)
+        return {begin, false};
+    return {begin + static_cast<std::ptrdiff_t>(4 + n), true};
+}
+
+static void test_length_prefix_packets() {
+    std::printf("[test] length-prefixed packets\n");
+    io_context_pool pool(2);
+    pool.start();
+
+    auto server = Server::create(pool);
+    const uint16_t port = free_port();
+    server->set_on_connect([](const session_ptr& s) {
+        s->set_matcher(match_length_prefix);
+        s->set_on_data([](const session_ptr& sess, const std::uint8_t* d,
+                          std::size_t n) -> std::int32_t {
+            sess->send(d, n); // 原样回显整个帧
+            return static_cast<std::int32_t>(n);
+        });
+    });
+    CHECK(server->listen("127.0.0.1", port));
+
+    auto client = Client::create(pool);
+    client->set_endpoint("127.0.0.1", port);
+    client->set_matcher(match_length_prefix);
+
+    std::mutex got_mutex;
+    std::vector<std::string> got;
+    client->set_on_data([&](const std::uint8_t* d,
+                            std::size_t n) -> std::int32_t {
+        if (n < 4)
+            return -1;
+        std::uint32_t len = 0;
+        for (int i = 0; i < 4; ++i)
+            len = (len << 8) | d[i];
+        if (static_cast<std::size_t>(len) + 4 != n)
+            return -1;
+        std::lock_guard<std::mutex> lock(got_mutex);
+        got.emplace_back(reinterpret_cast<const char*>(d + 4), len);
+        return static_cast<std::int32_t>(n);
+    });
+    client->start();
+    CHECK(wait_until([&] { return client->is_connected(); }, 3000));
+
+    // 1) 普通帧；2) 空 payload；3) 两个帧合并成一次 send。
+    CHECK(client->send(length_frame("hello")));
+    CHECK(client->send(length_frame("")));
+    const std::string binary("a\0b", 3);
+    CHECK(client->send(length_frame("one") + length_frame(binary)));
+
+    // 4) 拆帧：先发 2 字节头，再发剩余头 + payload；5) 拆 payload。
+    const std::string split = length_frame("split-frame");
+    CHECK(client->send(split.substr(0, 2)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    CHECK(client->send(split.substr(2)));
+
+    const std::string partial = length_frame("partial-payload");
+    CHECK(client->send(partial.substr(0, 7))); // 4 字节头 + 3 字节 payload
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    CHECK(client->send(partial.substr(7)));
+
+    CHECK(wait_until(
+        [&] {
+            std::lock_guard<std::mutex> lock(got_mutex);
+            return got.size() >= 6;
+        },
+        5000));
+
+    std::vector<std::string> frames;
+    {
+        std::lock_guard<std::mutex> lock(got_mutex);
+        frames = got;
+    }
+    CHECK(frames.size() == 6);
+    CHECK(frames[0] == "hello");
+    CHECK(frames[1].empty());
+    CHECK(frames[2] == "one");
+    CHECK(frames[3] == binary);
+    CHECK(frames[4] == "split-frame");
+    CHECK(frames[5] == "partial-payload");
+
+    client->stop();
+    server->stop();
+    pool.stop();
+}
+
+// ---------------------------------------------------------------------------
 // 3. 流模式半包（on_data 返回值控制消费）
 // ---------------------------------------------------------------------------
 
@@ -2039,6 +2148,7 @@ int main() {
     test_plain_echo();
     test_send_return_value();
     test_pure_components();
+    test_length_prefix_packets();
     test_stream_half_packet();
     test_decode_error_closes();
     test_recv_timeout();
