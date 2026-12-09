@@ -263,9 +263,11 @@ pool.stop();                             // 停止并 join 所有线程
 | `set_on_tls_handshake(...)` | TLS 握手完成。 |
 | `set_on_connect(session_ptr)` | 会话业务就绪（流模式下握手/连接后即触发）。 |
 | `set_on_close(ec, session_ptr)` | 会话关闭。 |
+| `set_on_data(callback)` | 新会话的默认数据回调。在 `on_accept`/`on_connect` 之前下发，回调里可按会话覆盖；任意线程可设置，只影响之后建立的会话。 |
+| `set_matcher(matcher_fn)` | 新会话的默认分包器，语义同 `set_on_data`。 |
 | `listen(host, port)` | 阻塞直至监听建立（成功返回 `true`）。 |
 | `stop()` | 停止监听并关闭所有会话。 |
-| `clear_callbacks()` | 清除 4 个用户回调，用于断开回调捕获自身 `shared_ptr` 形成的引用环。不新增锁（复用已有配置锁），任意线程可调用；在飞的回调会正常跑完。 |
+| `clear_callbacks()` | 清除 4 个用户回调和默认 on_data/matcher，用于断开回调捕获自身 `shared_ptr` 形成的引用环。不新增锁（复用已有配置锁），任意线程可调用；在飞的回调会正常跑完。 |
 | `sessions()` | 返回 `SessionManager&`（由 `Server` 持有，生命周期同 `Server`），可遍历/关闭会话、设置全局默认与单会话覆盖。 |
 
 ### Session

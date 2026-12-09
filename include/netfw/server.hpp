@@ -46,6 +46,12 @@ public:
     // 连接完全关闭（任何原因）。
     void set_on_close(std::function<void(const error_code&, const session_ptr&)> callback);
 
+    // 默认的会话数据回调 / 分包器：应用到之后 accept 的每个新会话。
+    // 在 on_accept/on_connect 之前设置，因此回调里可以按会话覆盖。
+    // 可从任意线程调用；只影响之后建立的会话。
+    void set_on_data(session_data_callback callback);
+    void set_matcher(matcher_fn matcher);
+
     // 清除所有用户回调（on_accept / on_tls_handshake / on_connect / on_close），
     // 用于断开"回调里按值捕获了 server 自身 shared_ptr"形成的引用环——那种
     // 环会让 Server 永远不析构。
@@ -87,6 +93,9 @@ private:
 
     // 回调集合（自带锁；分发时取快照后在锁外调用）。
     detail::server_callbacks callbacks_;
+    // 新会话的默认数据回调/分包器（与 sock_opts_/tls_cfg_ 共用 mutex_）。
+    session_data_callback on_data_;
+    matcher_fn matcher_;
 
     // ---- accept 状态（仅最近一次 listen 选中的 accept_io 线程访问）----
     std::atomic<bool> listening_{false};

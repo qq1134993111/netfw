@@ -68,9 +68,23 @@ void Server::set_on_close(
     callbacks_.set_on_close(std::move(callback));
 }
 
+void Server::set_on_data(session_data_callback callback) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    on_data_ = std::move(callback);
+}
+
+void Server::set_matcher(matcher_fn matcher) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    matcher_ = std::move(matcher);
+}
+
 void Server::clear_callbacks() {
     // 组件内部一把锁；分发路径仍是"取快照后在锁外调用"。
     callbacks_.clear();
+    // 默认数据回调/分包器也属于用户回调，一并清掉（断开会话回调环）。
+    std::lock_guard<std::mutex> lock(mutex_);
+    on_data_ = {};
+    matcher_ = {};
 }
 
 void Server::set_socket_options(socket_options opts) {
@@ -164,15 +178,24 @@ void Server::setup_session(net::ip::tcp::socket&& socket,
                            net::io_context& target_io) {
     socket_options opts;
     tls_config tls;
+    session_data_callback default_on_data;
+    matcher_fn default_matcher;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         opts = sock_opts_;
         tls = tls_cfg_;
+        default_on_data = on_data_;
+        default_matcher = matcher_;
     }
     // 回调快照：组件内部取一次锁，之后全部在锁外使用。
     const auto cbs = callbacks_.get();
 
     auto sess = std::make_shared<Session>(target_io, mgr_, opts, tls);
+    // 先下发服务端默认值，on_accept/on_connect 里再按会话覆盖。
+    if (default_matcher)
+        sess->set_matcher(std::move(default_matcher));
+    if (default_on_data)
+        sess->set_on_data(std::move(default_on_data));
     std::weak_ptr<Session> weak_sess = sess;
     // 会话回调只持弱引用：Server 析构后回调变成 no-op，不会延长它的
     // 生命周期。

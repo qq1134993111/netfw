@@ -1656,6 +1656,82 @@ static void test_tls_data_and_heartbeat() {
 // 回归测试：回调里按值捕获对象自身的 shared_ptr 会形成引用环（对象永不
 // 析构）；clear_callbacks() 在用户仍持有 shared_ptr 时调用即可断开环，
 // 最后一个引用释放后正常析构。
+// 服务端默认 on_data / matcher：没有在 on_connect 里设置时生效；
+// on_connect 里的 per-session 设置会覆盖默认值。
+static std::pair<streambuf_const_iter, bool> match_line_packet(
+    streambuf_const_iter begin, streambuf_const_iter end) {
+    for (auto it = begin; it != end; ++it) {
+        if (*it == '\n') {
+            ++it;
+            return {it, true};
+        }
+    }
+    return {end, false};
+}
+
+static void test_server_default_data() {
+    std::printf("[test] server default on_data/matcher\n");
+    io_context_pool pool(2);
+    pool.start();
+
+    auto server = Server::create(pool);
+    const uint16_t port = free_port();
+    server->set_matcher(match_line_packet);
+
+    std::atomic<int> server_echoes{0};
+    server->set_on_data([&](const session_ptr& s, const std::uint8_t* d,
+                            std::size_t n) -> std::int32_t {
+        ++server_echoes;
+        s->send(d, n); // 默认回显
+        return static_cast<std::int32_t>(n);
+    });
+    CHECK(server->listen("127.0.0.1", port));
+
+    // 阶段 1：没有 on_connect，直接走 Server 默认 handler。
+    std::atomic<int> echoes_a{0};
+    auto a = Client::create(pool);
+    a->set_endpoint("127.0.0.1", port);
+    a->set_matcher(match_line_packet);
+    a->set_on_data([&](const std::uint8_t*, std::size_t len) -> std::int32_t {
+        echoes_a.fetch_add(1);
+        return static_cast<std::int32_t>(len);
+    });
+    a->start();
+    CHECK(wait_until([&] { return a->is_connected(); }, 3000));
+    CHECK(a->send("aa\n"));
+    CHECK(wait_until([&] { return echoes_a.load() >= 1; }));
+    CHECK(server_echoes.load() >= 1);
+
+    // 阶段 2：on_connect 里按会话覆盖默认 handler（加前缀 X）。
+    server->set_on_connect([](const session_ptr& s) {
+        s->set_on_data([](const session_ptr& sess, const std::uint8_t* d,
+                          std::size_t n) -> std::int32_t {
+            std::string out = "X";
+            out.append(reinterpret_cast<const char*>(d), n);
+            sess->send(out);
+            return static_cast<std::int32_t>(n);
+        });
+    });
+    std::atomic<bool> saw_prefix{false};
+    auto b = Client::create(pool);
+    b->set_endpoint("127.0.0.1", port);
+    b->set_matcher(match_line_packet);
+    b->set_on_data([&](const std::uint8_t* d, std::size_t len) -> std::int32_t {
+        if (len > 0 && d[0] == 'X')
+            saw_prefix.store(true);
+        return static_cast<std::int32_t>(len);
+    });
+    b->start();
+    CHECK(wait_until([&] { return b->is_connected(); }, 3000));
+    CHECK(b->send("bb\n"));
+    CHECK(wait_until([&] { return saw_prefix.load(); }));
+
+    a->stop();
+    b->stop();
+    server->stop();
+    pool.stop();
+}
+
 static void test_clear_callbacks() {
     std::printf("[test] clear_callbacks breaks reference cycle\n");
 
@@ -1981,6 +2057,7 @@ int main() {
     test_tls_config_errors();            // 配置错误 fail-closed
     test_tls_data_and_heartbeat();       // 数据面/心跳/回调
     test_client_requires_target();             // set_endpoint 校验
+    test_server_default_data();                // Server 默认 on_data/matcher
     test_clear_callbacks();                    // 回调引用环 / clear_callbacks
     test_destroy_without_stop();               // 不 stop() 直接析构
     test_stress_rapid_connect_disconnect();    // 快速连接/销毁压力
