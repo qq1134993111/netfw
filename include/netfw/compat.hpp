@@ -3,7 +3,6 @@
 // 支持：
 //   * standalone Asio        (asio::)         -> NETFW_USE_STANDALONE_ASIO
 //   * Boost.Asio（新版）     (boost::asio::)  -> NETFW_USE_BOOST_ASIO
-//   * Boost.Asio 1.62        (boost::asio::)  -> NETFW_USE_BOOST_ASIO + NETFW_BOOST_ASIO_162
 //
 // TLS 能力由能力宏 NETFW_HAS_TLS 控制（构建系统检测到 TLS 库时设置）。
 // 它与纯 TCP 支持并不互斥：有 TLS 时两者一起编译；没有时 TLS API 在运行时

@@ -46,11 +46,7 @@ void IoContextPool::Start() {
     guards_.reserve(contexts_.size());
     for (std::size_t i = 0; i < contexts_.size(); ++i) {
         net::io_context* ctx = contexts_[i].get();
-#if defined(NETFW_BOOST_ASIO_162)
-        guards_.push_back(std::make_unique<net::io_context::work>(*ctx));
-#else
         guards_.push_back(net::make_work_guard(*ctx));
-#endif
     }
     for (std::size_t i = 0; i < contexts_.size(); ++i) {
         net::io_context* ctx = contexts_[i].get();

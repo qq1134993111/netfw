@@ -68,11 +68,7 @@ private:
     std::vector<std::unique_ptr<PoolContext>> contexts_;
     // work guard 保持每个 io_context 存活（否则没有待处理任务时 run()
     // 会立即返回，工作线程随之退出）。
-#if defined(NETFW_BOOST_ASIO_162)
-    std::vector<std::unique_ptr<net::io_context::work>> guards_;
-#else
     std::vector<net::executor_work_guard<net::io_context::executor_type>> guards_;
-#endif
     std::vector<std::thread> workers_;
     std::atomic<std::size_t> cursor_{0};
     std::atomic<bool> running_{false};

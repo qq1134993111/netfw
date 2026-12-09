@@ -10,7 +10,7 @@ C++17 网络框架。它在 [Asio](https://www.asio.dev/)（standalone 或 Boost
 ## 特性
 
 - **io_context 线程池**：每个 `io_context` 由独立线程驱动，带 work guard，`run()` 不会因暂时无任务而提前退出；服务端 accept 后的会话以轮询（round-robin）方式分散到各线程。
-- **兼容层**：同一套代码可编译到 standalone Asio 或 Boost.Asio（1.62+）；TLS 能力（`NET_HAS_TLS`）在编译期自动探测 OpenSSL，找不到时**优雅降级**为纯 TCP。
+- **兼容层**：同一套代码可编译到 standalone Asio 或 Boost.Asio（新版，实测 1.90）；TLS 能力（`NET_HAS_TLS`）在编译期自动探测 OpenSSL，找不到时**优雅降级**为纯 TCP。
 - **统一会话模型**：`Session` 以 `shared_ptr` 管理，线程安全发送队列、`Close()`、连接信息 getters、`UserData`。
 - **两种解码模式**（设计文档 3.2 / 3.3）：
   - **流模式**：底层读到任意数据即触发 `on_data`，由用户通过返回值自行处理粘包/半包。
@@ -93,7 +93,7 @@ cmake --build build --config Release -- /m
 
 | 选项 | 取值 | 说明 |
 | --- | --- | --- |
-| `NETFW_ASIO_BACKEND` | `standalone`（默认）/ `boost` / `boost162` | 选择 Asio 后端。`boost162` 额外定义 `NETFW_BOOST_ASIO_162`（使用 `io_context::work` 而非 `executor_work_guard`）。 |
+| `NETFW_ASIO_BACKEND` | `standalone`（默认）/ `boost` | 选择 Asio 后端。 |
 | `NETFW_WITH_TLS` | `auto`（默认）/ `on` / `off` | TLS 支持。`auto` = 探测到 OpenSSL 则启用，否则降级为纯 TCP；`on` 找不到 OpenSSL 时报错；`off` 强制纯 TCP。 |
 | `NETFW_BUILD_TESTS` | `ON`（默认）/ `OFF` | 是否构建测试。 |
 | `NETFW_BUILD_EXAMPLES` | `ON`（默认）/ `OFF` | 是否构建示例。 |
