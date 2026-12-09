@@ -2,6 +2,7 @@
 #include "netfw/client.hpp"
 
 #include "netfw/detail/connect_flow.hpp"
+#include "netfw/detail/heartbeat.hpp"
 #include "netfw/detail/send_core.hpp"
 #include "netfw/detail/timer.hpp"
 #include "netfw/io_context_pool.hpp"
@@ -19,7 +20,8 @@ namespace netfw {
 Client::Client(io_context_pool& pool)
     : pool_(pool),
       connector_(std::make_shared<detail::connect_flow>()),
-      send_core_(std::make_shared<detail::send_core>()) {}
+      send_core_(std::make_shared<detail::send_core>()),
+      heartbeat_(std::make_shared<detail::heartbeat>()) {}
 
 std::shared_ptr<Client> Client::create(io_context_pool& pool) {
     // 构造函数私有，std::make_shared 无法访问；同 Server::create()。
@@ -36,18 +38,19 @@ Client::~Client() {
     // 而是把它们 move 进任务、post 回客户端自己的 io_context。任务不捕获
     // this，迟到的 handler 拿到的 weak_ptr 都已失效。
     auto connector = connector_;
+    auto heartbeat = heartbeat_;
     auto reconnect_timer = std::move(reconnect_timer_);
-    auto hb_timer = std::move(hb_timer_);
     auto sess = std::atomic_exchange_explicit(&session_, session_ptr{},
                                               std::memory_order_acq_rel);
     net::post(*io, [connector = std::move(connector),
+                    heartbeat = std::move(heartbeat),
                     reconnect_timer = std::move(reconnect_timer),
-                    hb_timer = std::move(hb_timer),
                     sess]() mutable {
         if (connector)
             connector->cancel();
+        if (heartbeat)
+            heartbeat->stop();
         detail::cancel_timer(reconnect_timer);
-        detail::cancel_timer(hb_timer);
         if (sess)
             sess->close();
     });
@@ -101,6 +104,7 @@ void Client::set_heartbeat(int interval_ms, std::string content,
     hb_interval_ms_ = interval_ms;
     hb_content_ = std::move(content);
     hb_fn_ = std::move(fn);
+    heartbeat_->set_interval(interval_ms);
 }
 
 void Client::set_recv_timeout(int millis) {
@@ -456,50 +460,36 @@ void Client::do_user_stop() {
 // ---- 心跳（客户端级，设计文档 4.4）----
 
 void Client::start_hb() {
-    const int interval = hb_interval_ms_;
-    if (interval <= 0)
+    if (heartbeat_->interval() <= 0)
         return;
-    if (!hb_timer_) {
-        hb_timer_ = detail::make_timer(*io_.load());
-        if (!hb_timer_)
-            return; // 降级：没有心跳
-    }
-    hb_tick();
+    // on_tick 里的裸 this 由组件的 weak owner 检查保证：只有 Client 仍存活
+    // 时才会回调。
+    heartbeat_->set_on_tick([this] { hb_tick(); });
+    heartbeat_->start(*io_.load(), weak_from_this());
 }
 
 void Client::hb_tick() {
     session_ptr sess = std::atomic_load_explicit(&session_,
                                                 std::memory_order_acquire);
-    if (sess && sess->is_open()) {
-        std::string content = hb_content_;
-        const heartbeat_content_fn fn = hb_fn_;
-        if (fn) {
-            try {
-                content = fn(sess->user_data());
-            } catch (const std::exception& e) {
-                NETFW_LOG(LogLevel::Error, "heartbeat fn threw: " << e.what());
-                content.clear();
-            }
-        }
-        if (!content.empty())
-            // `content` 是每次心跳的局部副本；move 进队列。
-            sess->send(std::move(content));
-    }
-    const int interval = hb_interval_ms_;
-    if (interval <= 0 || !hb_timer_)
+    if (!sess || !sess->is_open())
         return;
-    auto weak = weak_from_this();
-    detail::arm_timer(*hb_timer_, interval,
-        [weak](const error_code& ec) {
-            if (ec)
-                return;
-            if (auto self = weak.lock())
-                self->hb_tick();
-        });
+    std::string content = hb_content_;
+    const heartbeat_content_fn fn = hb_fn_;
+    if (fn) {
+        try {
+            content = fn(sess->user_data());
+        } catch (const std::exception& e) {
+            NETFW_LOG(LogLevel::Error, "heartbeat fn threw: " << e.what());
+            content.clear();
+        }
+    }
+    if (!content.empty())
+        // content 是每次心跳的局部副本；move 进队列。
+        sess->send(std::move(content));
 }
 
 void Client::stop_hb() {
-    detail::cancel_timer(hb_timer_);
+    heartbeat_->stop();
 }
 
 } // namespace netfw

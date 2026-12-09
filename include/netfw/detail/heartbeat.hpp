@@ -19,7 +19,7 @@ namespace detail {
 // 其余方法只在会话 io 线程上调用。
 class heartbeat {
 public:
-    explicit heartbeat(net::io_context& io) : io_(io) {}
+    heartbeat() = default;
 
     void set_interval(int millis) noexcept { interval_ms_.store(millis); }
     int interval() const noexcept { return interval_ms_.load(); }
@@ -28,11 +28,8 @@ public:
         on_tick_ = std::move(callback);
     }
 
-    // io 线程：绑定存活检测用的 owner。
-    void bind(std::weak_ptr<void> owner) { owner_ = std::move(owner); }
-
-    // io 线程：开始心跳（interval <= 0 时不挂）。
-    void start();
+    // io 线程：绑定 io_context 与存活检测 owner，开始心跳。
+    void start(net::io_context& io, std::weak_ptr<void> owner);
     // io 线程：interval 变更后重挂/取消。
     void reload();
     // io 线程：停止并解绑。
@@ -41,7 +38,7 @@ public:
 private:
     void arm();
 
-    net::io_context& io_;
+    net::io_context* io_ = nullptr;
     timer_slot timer_;
     std::atomic<int> interval_ms_{0};
     std::weak_ptr<void> owner_;

@@ -19,6 +19,7 @@ class io_context_pool;
 namespace detail {
 class send_core;    // 跨连接的发送队列（detail/send_core.hpp）
 class connect_flow; // 一次连接尝试（detail/connect_flow.hpp）
+class heartbeat;    // 客户端心跳定时器（detail/heartbeat.hpp）
 }
 
 // TCP/TLS 客户端。**必须由 std::shared_ptr 持有**：所有异步回调都只持
@@ -144,6 +145,8 @@ private:
     std::atomic<int> attempts_{0};
     int last_wait_ms_ = -1;
     std::atomic<bool> running_{false};
+    // 客户端心跳的定时器/周期驱动；内容函数与发送在 Client 侧。
+    std::shared_ptr<detail::heartbeat> heartbeat_;
 
     // ---- 配置（start() 前设置一次，之后只读）----
     detail::reconnect_policy reconnect_;
@@ -168,7 +171,6 @@ private:
 
     // ---- 定时器（仅 io 线程访问）----
     std::unique_ptr<net::steady_timer> reconnect_timer_;
-    std::unique_ptr<net::steady_timer> hb_timer_;
 
     // ---- 内部实现（定义在 src/client.cpp）----
     bool still_current(const session_ptr& sess);

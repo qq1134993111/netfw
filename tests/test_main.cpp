@@ -5,6 +5,8 @@
 // io_context 池，以及（构建带 TLS 时）完整的 TLS 回环往返。
 
 #include "netfw/client.hpp"
+#include "netfw/detail/reconnect_policy.hpp"
+#include "netfw/detail/shrink_policy.hpp"
 #include "netfw/io_context_pool.hpp"
 #include "netfw/log.hpp"
 #include "netfw/server.hpp"
@@ -21,6 +23,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef NETFW_HAS_TLS
@@ -339,6 +342,35 @@ static void test_send_return_value() {
 
     server->stop();
     pool.stop();
+}
+
+// ---------------------------------------------------------------------------
+// 2c. 纯逻辑组件：shrink_policy / reconnect_policy
+// ---------------------------------------------------------------------------
+
+static void test_pure_components() {
+    std::printf("[test] pure policy components\n");
+
+    netfw::detail::shrink_policy shrink;
+    CHECK(!shrink.observe(100)); // 默认关闭
+    shrink.configure(32, 2);
+    CHECK(!shrink.observe(100)); // 记录大包
+    CHECK(!shrink.observe(1));   // 第 1 条小包
+    CHECK(shrink.observe(1));    // 第 2 条小包 -> 触发
+    CHECK(!shrink.observe(1));   // 触发后状态已复位
+
+    netfw::detail::reconnect_policy reconnect;
+    reconnect.configure(2, 100, {});
+    CHECK(reconnect.decide(0, false).first);
+    CHECK(reconnect.decide(2, false).first == false);
+    CHECK(reconnect.decide(0, true).first == false);
+
+    reconnect.configure(5, 100, [](int current, int, int) {
+        return std::make_pair(true, current * 10);
+    });
+    const auto decided = reconnect.decide(3, false);
+    CHECK(decided.first);
+    CHECK(decided.second == 30);
 }
 
 // ---------------------------------------------------------------------------
@@ -1860,6 +1892,7 @@ int main() {
     test_pool_survives_handler_exception();
     test_plain_echo();
     test_send_return_value();
+    test_pure_components();
     test_stream_half_packet();
     test_decode_error_closes();
     test_recv_timeout();

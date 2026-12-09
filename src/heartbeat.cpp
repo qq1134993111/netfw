@@ -4,7 +4,9 @@
 namespace netfw {
 namespace detail {
 
-void heartbeat::start() {
+void heartbeat::start(net::io_context& io, std::weak_ptr<void> owner) {
+    io_ = &io;
+    owner_ = std::move(owner);
     running_ = true;
     arm();
 }
@@ -25,6 +27,8 @@ void heartbeat::stop() {
 }
 
 void heartbeat::arm() {
+    if (!io_)
+        return;
     const int ms = interval_ms_.load();
     if (!running_ || ms <= 0) {
         timer_.cancel();
@@ -32,7 +36,7 @@ void heartbeat::arm() {
     }
     // 必须 weak：周期定时器若捕获强 self 会形成自引用环，Session 永不析构。
     auto weak = owner_;
-    timer_.arm(io_, ms, [this, weak](const error_code& ec) {
+    timer_.arm(*io_, ms, [this, weak](const error_code& ec) {
         if (ec)
             return;
         // 必须把 lock 的结果存下来：临时 shared_ptr 在 if 条件结束后就析构，
