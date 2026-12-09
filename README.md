@@ -103,7 +103,8 @@ cmake --build build --config Release -- /m
 > **Boost 1.62 注意**：需要链接编译版 Boost.System（header-only 模式在 GCC/C++17 下会出现
 > `boost::system::throws` 重复定义和错误码 category 不一致），并定义 `BOOST_SYSTEM_NO_DEPRECATED`。
 > 纯 TCP 已通过全部测试；TLS 可编译运行，但在 Boost 1.62 + OpenSSL 3 下，mTLS 客户端证书校验的
-> 负向用例存在差异（服务端未按预期拒绝无证书/不受信证书），生产环境建议使用较新的 Boost。
+> 负向用例存在差异（服务端未按预期拒绝无证书/不受信证书），这些负向用例在
+> `NETFW_BOOST_ASIO_162` 下会跳过以避免测试误报；生产环境建议使用较新的 Boost。
 
 > **说明**：Windows 下以 Debug 配置运行测试需要对应的 OpenSSL **调试版** DLL 在 `PATH` 中；
 > 否则会因缺少调试运行库而无法启动。日常验证请使用 Release 配置。
