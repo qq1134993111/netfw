@@ -52,8 +52,8 @@ public:
     }
 
     // io 线程：按 decision 等待后触发 on_timeout。
-    // 返回 false 表示定时器分配失败（调用方应记录日志并停止重连链）。
-    bool arm(net::io_context& io, const decision& d,
+    // 定时器分配失败（OOM）按进程级异常处理，不在这里降级。
+    void arm(net::io_context& io, const decision& d,
              std::weak_ptr<void> owner);
 
     // io 线程：取消等待。

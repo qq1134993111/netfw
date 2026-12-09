@@ -380,12 +380,7 @@ void Client::finish_attempt(const error_code& ec) {
 
     NETFW_LOG(LogLevel::Info, "client will reconnect in "
         << reconnect_.wait_ms(plan) << " ms");
-    if (!reconnect_.arm(*io_.load(), plan, weak_from_this())) {
-        // 定时器分配失败：重连链条就此中断，必须留痕（否则客户端静默停在
-        // 断开状态，业务侧只看到一次 on_disconnected）。
-        NETFW_LOG(LogLevel::Error, "client reconnect timer unavailable, "
-            "reconnect chain stopped");
-    }
+    reconnect_.arm(*io_.load(), plan, weak_from_this());
 }
 
 void Client::do_user_stop() {

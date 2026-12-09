@@ -5,7 +5,6 @@
 #include "netfw/log.hpp"
 
 #include <chrono>
-#include <exception>
 
 namespace netfw {
 namespace detail {
@@ -50,14 +49,7 @@ bool accept_loop::start(net::io_context& io, const std::string& host,
 
     running_ = true;
     NETFW_LOG(LogLevel::Info, "server listening on " << host << ":" << port);
-    try {
-        do_accept();
-    } catch (const std::exception& e) {
-        // 监听已经建立：accept 循环启动失败（例如分配失败）只记录日志，
-        // 不让 listen() 误报失败。
-        NETFW_LOG(LogLevel::Error, "server accept loop start failed: "
-            << e.what());
-    }
+    do_accept();
     return true;
 }
 
@@ -121,23 +113,9 @@ void accept_loop::schedule_backoff() {
         return;
 
     // 用成员 timer 延迟重试，避免忙循环；timer 由本组件拥有，
-    // shutdown()/start() 会取消它。分配失败（OOM）时不能让 accept
-    // 停摆：清零计数、立即重试，退化为没有退避。
-    if (!backoff_timer_) {
-        try {
-            backoff_timer_ = std::make_unique<net::steady_timer>(*io_);
-        } catch (const std::exception& e) {
-            NETFW_LOG(LogLevel::Error, "server backoff timer allocation "
-                "failed: " << e.what());
-        }
-    }
-    if (!backoff_timer_) {
-        NETFW_LOG(LogLevel::Error, "server backoff timer "
-            "unavailable, retrying accept without backoff");
-        consecutive_errors_ = 0;
-        do_accept();
-        return;
-    }
+    // shutdown()/start() 会取消它。分配失败（OOM）不在这里捕获。
+    if (!backoff_timer_)
+        backoff_timer_ = std::make_unique<net::steady_timer>(*io_);
 
     auto self = shared_from_this();
     backoff_timer_->expires_after(std::chrono::milliseconds(kBackoffDelayMs));

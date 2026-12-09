@@ -2,17 +2,16 @@
 #pragma once
 
 #include "netfw/compat.hpp"
-#include "netfw/log.hpp"
 
 #include <chrono>
-#include <exception>
 #include <memory>
 #include <utility>
 
 namespace netfw {
 namespace detail {
 
-// 持有一个 steady_timer，首次 arm 时才创建（创建失败则安静降级）。
+// 持有一个 steady_timer，首次 arm 时才创建。分配失败（OOM）不在这里
+// 捕获：留给 io_context 的 runner 按进程级内存枯竭处理。
 //
 // arm() 是模板：handler 直接交给 async_wait，不经过 std::function——
 // type-erasure 会多一次堆分配和一次间接调用，而接收超时是每条读完成都会
@@ -28,15 +27,12 @@ public:
     timer_slot(timer_slot&&) = default;
     timer_slot& operator=(timer_slot&&) = default;
 
-    // 返回 false 表示定时器分配失败（调用方可据此决定是否降级/报错）。
     template <typename Handler>
-    bool arm(net::io_context& io, int millis, Handler&& handler) {
-        if (!timer_) 
-             timer_ = std::make_unique<net::steady_timer>(io);
-
+    void arm(net::io_context& io, int millis, Handler&& handler) {
+        if (!timer_)
+            timer_ = std::make_unique<net::steady_timer>(io);
         timer_->expires_after(std::chrono::milliseconds(millis));
         timer_->async_wait(std::forward<Handler>(handler));
-        return true;
     }
 
     // 取消挂起的等待并释放定时器（下次 arm 时重建）。
