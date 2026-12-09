@@ -131,4 +131,12 @@ if(NETFW_BUILD_TESTS)
         target_link_libraries(netfw_stress_5min
             PRIVATE OpenSSL::SSL OpenSSL::Crypto)
     endif()
+
+    # 断线自动重连演示（服务端每收 5 条主动断开）。
+    add_executable(netfw_reconnect_demo tests/reconnect_demo.cpp tests/test_cert.hpp)
+    target_link_libraries(netfw_reconnect_demo PRIVATE netfw)
+    if(NETFW_TLS_FOUND)
+        target_link_libraries(netfw_reconnect_demo
+            PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    endif()
 endif()
