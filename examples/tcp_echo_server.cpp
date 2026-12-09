@@ -8,7 +8,9 @@
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
+#include <cstddef>
 #include <iostream>
+#include <memory>
 #include <thread>
 
 int main(int argc, char** argv) {
@@ -44,12 +46,19 @@ int main(int argc, char** argv) {
     auto line_matcher =
         [](netfw::streambuf_const_iter begin,
            netfw::streambuf_const_iter end) {
-            auto it = begin;
-            while (it != end) {
-                if (*it++ == '\n')
-                    return std::make_pair(it, true);
+            const auto avail = static_cast<std::size_t>(end - begin);
+            if (avail == 0)
+                return std::make_pair(begin, false);
+
+            // asio::streambuf 的 get 区是单段连续 buffer，begin 可以直接
+            // 当 const char* 用；换成多段 buffer 时需要改回复制。
+            const char* data = std::addressof(*begin);
+            for (std::size_t i = 0; i < avail; ++i) {
+                if (data[i] == '\n')
+                    return std::make_pair(
+                        begin + static_cast<std::ptrdiff_t>(i + 1), true);
             }
-            return std::make_pair(end, false);
+            return std::make_pair(begin, false);
         };
 
     server->set_on_accept([&](const netfw::session_ptr& session) {
