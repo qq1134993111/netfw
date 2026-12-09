@@ -292,6 +292,13 @@ std::unique_ptr<net::ssl::context> TlsConfig::MakeContext(
             NETFW_LOG(LogLevel::Error, "ssl set_verify_mode failed: " << ec.message());
             return nullptr;
         }
+        // 已知差异（Boost 1.62 + OpenSSL 3）：上面的 verify_mode 本身是
+        // 生效的（实测 SSL_CTX_get_verify_mode() == SSL_VERIFY_PEER |
+        // SSL_VERIFY_FAIL_IF_NO_PEER_CERT），但旧版 Boost.Asio SSL 层与
+        // OpenSSL 3 配合时，服务端不会按预期拒绝“客户端不提供证书”或
+        // “客户端证书链不受信”的连接。纯 TCP 及现代 Boost.Asio 不受影响；
+        // 需要严格 mTLS 时请使用较新的 Boost（详见 README 的 1.62 说明）。
+        // 下面的 verify_callback 主机名校验不受该差异影响。
         // 信任锚加载：ca_file（单值，向后兼容）+ ca_files（多值）。
         // SSL_CTX_load_verify_locations 每次调用把文件中的证书追加到
         // X509_STORE，多次调用累积，等价于一个含所有 CA 的 bundle。

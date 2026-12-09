@@ -5,6 +5,11 @@
 //   * Boost.Asio（新版）     (boost::asio::)  -> NETFW_USE_BOOST_ASIO
 //   * Boost.Asio 1.62        (boost::asio::)  -> NETFW_USE_BOOST_ASIO + NETFW_BOOST_ASIO_162
 //
+// 注意：Boost 1.62 + OpenSSL 3 的 SSL 后端存在已知差异——服务端 mTLS 的
+// 负向校验（客户端无证书/证书链不受信）不会按预期拒绝连接。纯 TCP 不受
+// 影响；需要严格 mTLS 时请使用较新的 Boost。详见 socket_options.cpp 中
+// MakeContext() 的说明与 README 的 Boost 1.62 章节。
+//
 // TLS 能力由能力宏 NETFW_HAS_TLS 控制（构建系统检测到 TLS 库时设置）。
 // 它与纯 TCP 支持并不互斥：有 TLS 时两者一起编译；没有时 TLS API 在运行时
 // 降级为"不支持"，用户代码无需任何改动。
