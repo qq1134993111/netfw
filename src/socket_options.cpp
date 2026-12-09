@@ -27,7 +27,7 @@ namespace {
 
 // 单选项应用失败：记 WARN 并返回 false，由 Apply() 汇总结果。
 bool set_or_warn(net::ip::tcp::socket& socket, const net::socket_base::receive_buffer_size& so) {
-    net::error_code ec;
+    error_code ec;
     socket.set_option(so, ec);
     if (ec) {
         NETFW_LOG(LogLevel::Warn, "set SO_RCVBUF failed: " << ec.message());
@@ -37,7 +37,7 @@ bool set_or_warn(net::ip::tcp::socket& socket, const net::socket_base::receive_b
 }
 
 bool set_or_warn(net::ip::tcp::socket& socket, const net::socket_base::send_buffer_size& so) {
-    net::error_code ec;
+    error_code ec;
     socket.set_option(so, ec);
     if (ec) {
         NETFW_LOG(LogLevel::Warn, "set SO_SNDBUF failed: " << ec.message());
@@ -72,7 +72,7 @@ bool SocketOptions::Apply(net::ip::tcp::socket& socket, const SocketOptions& opt
         ok = false;
 
     if (opts.tcp_nodelay) {
-        net::error_code ec;
+        error_code ec;
         socket.set_option(net::ip::tcp::no_delay(true), ec);
         if (ec) {
             NETFW_LOG(LogLevel::Warn, "set TCP_NODELAY failed: " << ec.message());
@@ -81,7 +81,7 @@ bool SocketOptions::Apply(net::ip::tcp::socket& socket, const SocketOptions& opt
     }
 
     if (opts.keep_alive) {
-        net::error_code ec;
+        error_code ec;
         socket.set_option(socket_base::keep_alive(true), ec);
         if (ec) {
             NETFW_LOG(LogLevel::Warn, "set SO_KEEPALIVE failed: " << ec.message());
@@ -273,7 +273,7 @@ std::unique_ptr<net::ssl::context> TlsConfig::MakeContext(
         "local private key cannot be loaded; handshake will Fail");
 
     auto ctx = std::make_unique<net::ssl::context>(side);
-    net::error_code ec;
+    error_code ec;
     try {
         if (verify_peer) {
             // 服务端必须同时设置 SSL_VERIFY_FAIL_IF_NO_PEER_CERT：

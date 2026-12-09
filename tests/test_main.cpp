@@ -75,7 +75,7 @@ static uint16_t free_port() {
     acc.open(net::ip::tcp::v4());
     acc.bind(net::ip::tcp::endpoint(net::ip::tcp::v4(), 0));
     const uint16_t port = acc.local_endpoint().port();
-    std::error_code ec;
+    netfw::error_code ec;
     acc.close(ec);
     return port;
 }

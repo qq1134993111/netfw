@@ -26,6 +26,10 @@
 #  error "netfw: no Asio backend selected (define NETFW_USE_STANDALONE_ASIO or NETFW_USE_BOOST_ASIO)"
 #endif
 
+#if defined(NETFW_USE_BOOST_ASIO)
+#  include <boost/system/error_code.hpp>
+#endif
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -38,8 +42,33 @@ namespace netfw {
 // 统一的命名空间别名，屏蔽底层差异
 namespace net = NETFW_ASIO_ROOT;
 
+// Boost.Asio 没有 asio::error_code：错误码类型是 boost::system::error_code；
+// standalone Asio 则是 asio::error_code。这里统一成 netfw::error_code。
+#if defined(NETFW_USE_BOOST_ASIO)
+using error_code = boost::system::error_code;
+#else
 using error_code = net::error_code;
+#endif
 using streambuf  = net::streambuf;
+
+namespace detail {
+
+// 取消定时器：standalone Asio 有 cancel(error_code&) 重载；Boost.Asio 1.90
+// 的 basic_waitable_timer 只剩抛异常版本，这里统一吞掉取消错误（关闭路径
+// 不能因为取消失败而中断）。
+inline void CancelTimer(net::steady_timer& timer) noexcept {
+#if defined(NETFW_USE_BOOST_ASIO)
+    try {
+        timer.cancel();
+    } catch (...) {
+    }
+#else
+    error_code ec;
+    timer.cancel(ec);
+#endif
+}
+
+} // namespace detail
 
 // 用户提供的匹配条件所使用的迭代器类型（设计文档 3.3）。
 // 必须与 asio::async_read_until 的 match-condition 重载传给 matcher 的

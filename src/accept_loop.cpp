@@ -17,8 +17,7 @@ bool AcceptLoop::Start(net::io_context& io, const std::string& host,
     // 上一轮监听阶段遗留的挂起退避已过时；丢弃它，使其既不会触发到
     // 本阶段，也不会在各轮之间累积。
     if (backoff_timer_) {
-        error_code tec;
-        backoff_timer_->cancel(tec);
+        CancelTimer(*backoff_timer_);
         backoff_timer_.reset();
     }
 
@@ -56,8 +55,7 @@ bool AcceptLoop::Start(net::io_context& io, const std::string& host,
 void AcceptLoop::Shutdown() {
     running_ = false;
     if (backoff_timer_) {
-        error_code tec;
-        backoff_timer_->cancel(tec);
+        CancelTimer(*backoff_timer_);
         backoff_timer_.reset();
     }
     if (acceptor_) {

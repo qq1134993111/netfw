@@ -40,8 +40,7 @@ public:
     void Cancel() {
         if (!timer_)
             return;
-        error_code ec;
-        timer_->cancel(ec);
+        CancelTimer(*timer_);
         timer_.reset();
     }
 

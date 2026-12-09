@@ -91,7 +91,7 @@ void ReadLoop::OnReadSomeDone(const error_code& ec, std::size_t n,
 
     auto bufs = buf_->data();
     const std::uint8_t* ptr =
-        net::buffer_cast<const std::uint8_t*>(bufs);
+        static_cast<const std::uint8_t*>(bufs.data());
     Deliver(ptr, len, std::move(keepalive));
 }
 
@@ -143,7 +143,7 @@ void ReadLoop::OnReadUntilDone(const error_code& ec, std::size_t matched,
 
     auto bufs = buf_->data();
     const std::uint8_t* ptr =
-        net::buffer_cast<const std::uint8_t*>(bufs);
+        static_cast<const std::uint8_t*>(bufs.data());
     Deliver(ptr, matched, std::move(keepalive));
 }
 
