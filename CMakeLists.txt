@@ -123,4 +123,12 @@ if(NETFW_BUILD_TESTS)
     endif()
     add_test(NAME netfw_tests COMMAND netfw_tests)
     set_tests_properties(netfw_tests PROPERTIES TIMEOUT 180)
+
+    # 长稳/压力测试工具（手动运行；默认 300 秒、4 个客户端）。
+    add_executable(netfw_stress_5min tests/stress_5min.cpp tests/test_cert.hpp)
+    target_link_libraries(netfw_stress_5min PRIVATE netfw)
+    if(NETFW_TLS_FOUND)
+        target_link_libraries(netfw_stress_5min
+            PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    endif()
 endif()

@@ -715,6 +715,72 @@ static void test_reconnect_exhausted() {
 }
 
 // ---------------------------------------------------------------------------
+// 8b. 重连 + 持续发送：验证跨连接的发送队列/写循环交接
+// ---------------------------------------------------------------------------
+
+static void test_reconnect_under_send_load() {
+    std::printf("[test] reconnect under send load\n");
+    io_context_pool pool(2);
+    pool.start();
+
+    const uint16_t port = free_port();
+    std::atomic<int> accepts{0};
+    std::atomic<int> server_closes{0};
+
+    auto server = Server::create(pool);
+    server->set_on_connect([&](const session_ptr& s) {
+        ++accepts;
+        auto count = std::make_shared<std::atomic<int>>(0);
+        s->set_on_data([&, count](const session_ptr& sess, const std::uint8_t* d,
+                                  std::size_t n) -> std::int32_t {
+            sess->send(d, n); // 回显
+            if (++*count >= 30) {
+                ++server_closes;
+                sess->close(); // 制造重连
+            }
+            return static_cast<std::int32_t>(n);
+        });
+    });
+    CHECK(server->listen("127.0.0.1", port));
+
+    auto client = Client::create(pool);
+    client->set_endpoint("127.0.0.1", port);
+    client->set_reconnect(0, 10);
+    client->set_recv_timeout(0);
+    std::atomic<std::uint64_t> echoes{0};
+    client->set_on_data(
+        [&](const std::uint8_t*, std::size_t n) -> std::int32_t {
+            echoes.fetch_add(1);
+            return static_cast<std::int32_t>(n);
+        });
+    client->start();
+    CHECK(wait_until([&] { return client->is_connected(); }, 3000));
+
+    std::atomic<bool> run{true};
+    std::thread sender([&] {
+        std::string msg(64, 'x');
+        msg += '\n';
+        while (run.load()) {
+            client->send(msg);
+            std::this_thread::sleep_for(1ms);
+        }
+    });
+
+    // 至少经历两次"服务端主动断开 -> 客户端重连"。
+    CHECK(wait_until([&] { return server_closes.load() >= 2; }, 8000));
+    run.store(false);
+    sender.join();
+
+    CHECK(echoes.load() > 0);
+    CHECK(wait_until([&] { return client->is_connected(); }, 3000));
+    CHECK(accepts.load() >= 3);
+
+    client->stop();
+    server->stop();
+    pool.stop();
+}
+
+// ---------------------------------------------------------------------------
 // 9. 动态重连策略 + 客户端 stop()/start() 循环
 // ---------------------------------------------------------------------------
 
@@ -1900,6 +1966,7 @@ int main() {
     test_client_shrink_policy();
     test_reconnect();
     test_reconnect_exhausted();
+    test_reconnect_under_send_load();
     test_stop_and_restart();
     test_session_manager();
     test_tls_echo();
