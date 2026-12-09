@@ -50,6 +50,16 @@ void IoContextPool::Start() {
     workers_.clear();
     guards_.clear();
     guards_.reserve(contexts_.size());
+    // Stop() 会对每个上下文调用 stop()；再次 Start() 必须先清除 stopped
+    // 状态（io_context::restart() / io_service::reset()），否则新线程里的
+    // run() 会立即返回，表现为 Running()==true 但 handler 不再执行。
+    for (auto& ctx : contexts_) {
+#if defined(NETFW_BOOST_ASIO_162)
+        ctx->reset();
+#else
+        ctx->restart();
+#endif
+    }
     for (std::size_t i = 0; i < contexts_.size(); ++i) {
         netfw::IoContext* ctx = contexts_[i].get();
 #if defined(NETFW_BOOST_ASIO_162)
