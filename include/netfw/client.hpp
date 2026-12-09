@@ -110,7 +110,7 @@ public:
     // 返回 true = 已放入发送队列；false = 当前没有可用连接（或空负载），
     // 消息被丢弃。返回值不代表已送达对端。
     bool send(std::string data);
-    bool send(const std::uint8_t* data, std::size_t len);
+    bool send(const void* data, std::size_t len);
 
     session_ptr session() const;
 

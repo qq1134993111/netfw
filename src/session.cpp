@@ -192,7 +192,7 @@ bool Session::send(std::string data) {
     return true;
 }
 
-bool Session::send(const std::uint8_t* data, std::size_t len) {
+bool Session::send(const void* data, std::size_t len) {
     if (state_.load(std::memory_order_acquire) != SessionState::Connected ||
         !transport_ || len == 0) {
         if (len > 0)

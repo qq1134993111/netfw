@@ -23,7 +23,7 @@ bool send_core::enqueue(std::string data) {
     return true;
 }
 
-bool send_core::enqueue(const std::uint8_t* data, std::size_t len) {
+bool send_core::enqueue(const void* data, std::size_t len) {
     return enqueue(std::string(reinterpret_cast<const char*>(data), len));
 }
 

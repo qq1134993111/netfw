@@ -45,7 +45,7 @@
       ```
 
       **`Session` 对象需具备以下能力：**
-      - **数据发送**：`void send(const uint8_t* data, size_t len);` / `void send(const std::string& data);` (内部维护异步发送队列，保证线程安全)。
+      - **数据发送**：`bool send(const void* data, size_t len);` / `bool send(std::string data);` (内部维护异步发送队列，保证线程安全)。
       - **连接控制**：`void close();` (主动关闭连接，取消所有未完成的异步操作)。
       - **信息获取**：获取远端 IP/Port、本地 IP/Port、是否 TLS、当前连接状态等。
       - **上下文绑定**：支持绑定用户自定义上下文 `void set_user_data(void*)` 和 `void* user_data()`。

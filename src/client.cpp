@@ -194,7 +194,7 @@ bool Client::send(std::string data) {
     return false;
 }
 
-bool Client::send(const std::uint8_t* data, std::size_t len) {
+bool Client::send(const void* data, std::size_t len) {
     if (!data || len == 0)
         return false;
     if (send_core_->enqueue(data, len))

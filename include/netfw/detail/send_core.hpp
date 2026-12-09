@@ -21,7 +21,7 @@ class send_core {
 public:
     // 任意线程：入队。当前没有 attach 的连接时返回 false（消息丢弃）。
     bool enqueue(std::string data);
-    bool enqueue(const std::uint8_t* data, std::size_t len);
+    bool enqueue(const void* data, std::size_t len);
 
     // io 线程：连接就绪时绑定 owner 与 kick；断开时解绑。
     // owner 用来区分"是不是本会话发起的写"；kick 在锁外调用，负责把
