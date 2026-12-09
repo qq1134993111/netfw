@@ -176,6 +176,8 @@ private:
     bool still_current(const session_ptr& sess);
     void connect_flow_start();
     void on_socket_ready(net::ip::tcp::socket&& socket);
+    void on_session_ready(const session_ptr& sess);
+    void on_session_failed(const session_ptr& sess, const error_code& ec);
     void on_connected_success(const session_ptr& sess);
     void handle_error(const error_code& ec);
     void session_closed_on_io(const error_code& ec);

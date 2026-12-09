@@ -25,20 +25,42 @@ C++17 网络框架。它在 [Asio](https://www.asio.dev/)（standalone 或 Boost
 
 ```
 include/netfw/
-  compat.hpp            # 兼容层：standalone / boost 别名、NET_HAS_TLS、streambuf_const_iter
-  log.hpp               # 日志接口（set_logger、LogLevel、NETFW_LOG）
-  io_context_pool.hpp   # io_context 线程池
-  socket_options.hpp    # TCP/TLS socket 选项、tls_config
-  detail/transport.hpp  # TCP/TLS 传输抽象（async_read_some / read_until / write / handshake）
-  session.hpp           # 会话
-  session_manager.hpp   # 会话管理器
-  client.hpp            # 客户端
-  server.hpp            # 服务端
-src/                    # 对应实现（*.cpp）
-examples/               # tcp/tls 的 echo server 与 client 示例
-tests/test_main.cpp     # 集成测试（11 个用例）
-tests/test_cert.hpp     # 运行期自签证书生成（供 TLS 测试使用）
+  compat.hpp             # 兼容层：standalone / boost 别名、NETFW_HAS_TLS、streambuf_const_iter
+  log.hpp                # 日志接口（set_logger、LogLevel、NETFW_LOG）
+  io_context_pool.hpp    # io_context 线程池
+  socket_options.hpp     # TCP/TLS socket 选项、tls_config
+  session.hpp            # 会话（状态机、配置、TLS 装配、关闭流程）
+  session_manager.hpp    # 会话管理器
+  client.hpp             # 客户端（生命周期、重连调度、回调）
+  server.hpp             # 服务端（listen/stop、SessionManager、握手分发）
+  detail/
+    transport.hpp        # TCP/TLS 传输抽象（async_read_some / read_until / write / handshake）
+    timer.hpp            # 定时器创建/武装/取消的底层工具
+    timer_slot.hpp       # 单个 steady_timer 的轻量封装（模板 arm，无 std::function）
+    send_core.hpp        # 跨连接复用的发送队列
+    recv_timeout.hpp     # 入站静默超时（接收看门狗）
+    heartbeat.hpp        # 周期性心跳驱动
+    shrink_policy.hpp    # streambuf 收缩策略（纯逻辑）
+    reconnect_policy.hpp # 重连决策（纯逻辑）
+    read_loop.hpp        # 读循环：stream/包模式、解码交付、半包、缓冲区收缩
+    write_pump.hpp       # 写循环：send_core 排空 + 在飞缓冲
+    accept_loop.hpp      # 服务端 accept/错误退避
+    server_callbacks.hpp # 服务端回调集合（锁内复制、锁外调用）
+    connect_flow.hpp     # 客户端一次连接尝试（resolve/open/connect/超时）
+    session_bootstrap.hpp# 客户端会话创建/配置/TLS 握手启动
+src/                     # 对应实现（*.cpp）
+examples/                # tcp/tls 的 echo server 与 client 示例
+tests/test_main.cpp      # 集成测试 + 纯逻辑组件单测
+tests/test_cert.hpp      # 运行期自签证书生成（供 TLS 测试使用）
 ```
+
+### 内部组件划分
+
+对外仍是 `Session` / `Client` / `Server` 三个类；内部按"共享组件 + 协议家族组件"组合：
+
+- **共享（协议无关）**：`timer_slot`、`recv_timeout`、`heartbeat`、`shrink_policy`、`reconnect_policy`、`send_core`、`session_manager`、`io_context_pool`。
+- **Stream 家族（TCP/TLS 共用）**：`read_loop`、`write_pump`、`transport`、`session_bootstrap`、`connect_flow`、`accept_loop`。TCP 与 TLS 在运行时由 `transport` 区分，不拆成两个编译期变体。
+- 以后接入 UDP 时新增 **Datagram 家族**（数据报读/写、peer endpoint），复用共享组件，不改动 Stream 家族。
 
 ---
 

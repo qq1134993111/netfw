@@ -2,6 +2,7 @@
 #include "netfw/client.hpp"
 
 #include "netfw/detail/connect_flow.hpp"
+#include "netfw/detail/session_bootstrap.hpp"
 #include "netfw/detail/heartbeat.hpp"
 #include "netfw/detail/send_core.hpp"
 #include "netfw/detail/timer.hpp"
@@ -226,35 +227,26 @@ void Client::connect_flow_start() {
 }
 
 void Client::on_socket_ready(net::ip::tcp::socket&& socket) {
-    // 配置/回调在 start() 前已固定，io 线程直接读，不需要 mutex。
-    // 发送队列复用 Client 持有的 send_core：每次连接只是换一个 attach 的
-    // Session，Client::send() 无需关心当前是哪一个会话。
-    session_ptr sess = std::make_shared<Session>(*io_.load(), nullptr,
-                                                  sock_opts_, tls_cfg_,
-                                                  send_core_);
-    sess->set_tls_client_role(true);
-    sess->set_user_data(user_data_);
-    if (matcher_)
-        sess->set_matcher(matcher_);
-    if (recv_timeout_ms_ > 0)
-        sess->set_recv_timeout(recv_timeout_ms_);
-    // streambuf 收缩策略：默认 0/0 = 关闭；这里无条件下发（0 也代表关闭）。
-    sess->set_shrink_policy(shrink_threshold_, shrink_below_count_);
-    // session 走原子快照发布给用户线程。
-    std::atomic_store_explicit(&session_, sess, std::memory_order_release);
-    connecting_ = true;
+    // 会话创建/配置/TLS 握手都交给 session_bootstrap；Client 只保留
+    // 发布、状态机与回调接线。
+    detail::client_session_config config;
+    config.opts = sock_opts_;
+    config.tls = tls_cfg_;
+    config.user_data = user_data_;
+    config.matcher = matcher_;
+    config.recv_timeout_ms = recv_timeout_ms_;
+    config.shrink_threshold = shrink_threshold_;
+    config.shrink_below_count = shrink_below_count_;
 
-    // 会话生命周期的回调只持弱引用：会话由 Client 的 session_ 强持有，
-    // 这里强捕获会构成引用循环。
-    sess->set_on_data(
-        [weak = weak_from_this()](const session_ptr&, const std::uint8_t* p,
-                   std::size_t n) -> std::int32_t {
+    auto weak = weak_from_this();
+    session_ptr sess = detail::make_client_session(
+        *io_.load(), config, send_core_,
+        [weak](const std::uint8_t* p, std::size_t n) -> std::int32_t {
             auto self = weak.lock();
             if (!self)
                 return 0;
             // 约束见 client.hpp::set_on_data：on_data 在 start() 之前设置
-            // 一次，之后只读。这里直接调用，不加锁、不拷贝 std::function
-            // （每次收到数据都走这条路径，拷贝的引用计数开销不小）。
+            // 一次，之后只读。这里直接调用，不加锁、不拷贝 std::function。
             if (!self->on_data_)
                 return 0;
             try {
@@ -266,43 +258,44 @@ void Client::on_socket_ready(net::ip::tcp::socket&& socket) {
                 NETFW_LOG(LogLevel::Error, "client on_data threw ");
                 return -1;
             }
+        },
+        [weak](const error_code& ec) {
+            if (auto self = weak.lock())
+                self->session_closed_on_io(ec);
         });
-    sess->set_on_closed([weak = weak_from_this()](const error_code& ec) {
-        if (auto self = weak.lock())
-            self->session_closed_on_io(ec);
-    });
 
-    sess->attach_socket(std::move(socket));
-    if (!sess->is_open() && sess->state() != SessionState::Connecting) {
-        // 例如 TLS context 创建失败
-        NETFW_LOG(LogLevel::Error, "client session setup failed");
-        handle_error(net::error::operation_not_supported);
+    // 发布给用户线程：之后的 stop / 会话关闭都通过这个快照识别。
+    std::atomic_store_explicit(&session_, sess, std::memory_order_release);
+    connecting_ = true;
+
+    detail::start_client_session(
+        sess, std::move(socket),
+        [weak, sess](const session_ptr&) {
+            if (auto self = weak.lock())
+                self->on_session_ready(sess);
+        },
+        [weak, sess](const error_code& ec) {
+            if (auto self = weak.lock())
+                self->on_session_failed(sess, ec);
+        });
+}
+
+void Client::on_session_ready(const session_ptr& sess) {
+    if (!still_current(sess))
         return;
-    }
+    connecting_ = false;
+    on_connected_success(sess);
+}
 
-    auto weak = weak_from_this();
-    if (sess->is_tls()) {
-        // 握手完成本来就派发在本 io 线程上（socket 在 connect_flow 里用
-        // 客户端的 io_context 构造），不需要再 post 绕一圈。
-        sess->async_handshake([weak, sess](const error_code& hec) {
-            auto s = weak.lock();
-            if (!s)
-                return;
-            if (!s->still_current(sess))
-                return;
-            s->connecting_ = false;
-            if (hec) {
-                NETFW_LOG(LogLevel::Warn,
-                    "client TLS handshake failed: " << hec.message());
-                s->handle_error(hec);
-                return;
-            }
-            s->on_connected_success(sess);
-        });
-    } else {
-        connecting_ = false;
-        on_connected_success(sess);
+void Client::on_session_failed(const session_ptr& sess, const error_code& ec) {
+    if (!still_current(sess))
+        return;
+    connecting_ = false;
+    if (sess->is_tls() && ec != net::error::operation_not_supported) {
+        NETFW_LOG(LogLevel::Warn,
+            "client TLS handshake failed: " << ec.message());
     }
+    handle_error(ec);
 }
 
 bool Client::still_current(const session_ptr& sess) {

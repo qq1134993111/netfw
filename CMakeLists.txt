@@ -45,6 +45,7 @@ add_library(netfw
     src/reconnect_policy.cpp
     src/read_loop.cpp
     src/write_pump.cpp
+    src/session_bootstrap.cpp
     src/session.cpp
     src/session_manager.cpp
     src/client.cpp
