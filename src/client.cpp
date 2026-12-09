@@ -178,16 +178,24 @@ bool Client::is_connected() const {
     return sess && sess->is_open();
 }
 
-void Client::send(std::string data) {
+bool Client::send(std::string data) {
+    if (data.empty())
+        return false;
     // 直接写入跨连接复用的发送队列：只有队列锁，不需要再取 session 的
     // 共享引用（send_core 的生命周期与 Client 相同）。
-    if (!send_core_->enqueue(std::move(data)))
-        NETFW_LOG(LogLevel::Debug, "client send dropped (no active session)");
+    if (send_core_->enqueue(std::move(data)))
+        return true;
+    NETFW_LOG(LogLevel::Debug, "client send dropped (no active session)");
+    return false;
 }
 
-void Client::send(const std::uint8_t* data, std::size_t len) {
-    if (!send_core_->enqueue(data, len))
-        NETFW_LOG(LogLevel::Debug, "client send dropped (no active session)");
+bool Client::send(const std::uint8_t* data, std::size_t len) {
+    if (!data || len == 0)
+        return false;
+    if (send_core_->enqueue(data, len))
+        return true;
+    NETFW_LOG(LogLevel::Debug, "client send dropped (no active session)");
+    return false;
 }
 
 session_ptr Client::session() const {

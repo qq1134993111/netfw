@@ -232,7 +232,7 @@ pool.stop();                             // 停止并 join 所有线程
 | `set_tls_config(cfg)` / `set_socket_options(opts)` / `set_user_data(p)` | TLS、socket 选项、用户数据。 |
 | `start()` / `stop()` | 可重复调用形成循环；`stop()` 触发 `on_disconnected(operation_aborted, false)` 且**不再自动重连**。 |
 | `clear_callbacks()` | 清除所有用户回调/函数对象（含 `on_data`、`matcher`、重连与心跳策略函数），用于断开回调捕获自身 `shared_ptr` 形成的引用环。纯赋值无锁，只能在停止后、没有回调执行时调用（`pool.stop()` 之后最稳妥）。 |
-| `send(str)` / `send(ptr, len)` | 经当前会话发送（未连接时丢弃）。 |
+| `send(str)` / `send(ptr, len)` | 经当前连接发送。返回 `bool`：`true` = 已放入发送队列，`false` = 当前无可用连接/空负载被丢弃。返回值不代表已送达。 |
 
 ### Server
 
@@ -252,7 +252,7 @@ pool.stop();                             // 停止并 join 所有线程
 - `set_matcher(fn)` / `set_on_data(cb)`：解码模式与数据回调。服务端回调签名为
   `(const session_ptr&, const std::uint8_t*, std::size_t) -> std::int32_t`（客户端为
   `(const std::uint8_t*, std::size_t) -> std::int32_t`，因客户端只有单一会话）。
-- `send(...)`：线程安全入队发送。
+- `send(...)`：线程安全入队发送。返回 `bool`：`true` = 已入队，`false` = 未连接/正在关闭/空负载。
 - `close()`：主动关闭（线程安全；已在会话 io 线程上时就地执行，否则投递）。
 - `id()` / `remote_ip()` / `remote_port()` / `user_data()`：连接信息与用户数据。
 - `set_tls_client_role(bool)` / `is_tls()`：TLS 角色与状态。

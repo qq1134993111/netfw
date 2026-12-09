@@ -85,9 +85,10 @@ public:
     // ---- 数据 ------------------------------------------------------------
     // 按值接收负载：右值调用方（如 send(line + "\n")）直接 move 进队列，
     // 左值调用方退化为一次拷贝。
-    void send(std::string data);
-    void send(const std::uint8_t* data, std::size_t len);
-
+    // 返回 true = 已放入发送队列；false = 未连接/会话正在关闭/空负载，
+    // 消息被丢弃。返回值不代表已送达对端。
+    bool send(std::string data);
+    bool send(const std::uint8_t* data, std::size_t len);
     // 解码回调（设计文档 3）。服务端签名带会话参数，客户端包装时忽略。
     // 约束：开始收发前设置一次，之后只读；不要在 on_data 内部替换（会
     // 销毁正在执行的回调对象）。on_data 每次读都走，因此不加锁、不拷贝。

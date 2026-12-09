@@ -102,11 +102,12 @@ public:
     bool is_running() const { return running_.load(); }
     bool is_connected() const;
 
-    // 便捷方法：通过当前会话发送（未连接时丢弃）。std::string 重载按值
-    // 接收负载，右值调用方（如 send(line + "\n")）直接 move 通过，左值
-    // 调用方拷贝一次。
-    void send(std::string data);
-    void send(const std::uint8_t* data, std::size_t len);
+    // 便捷方法：通过当前连接发送。std::string 重载按值接收负载，右值
+    // 调用方（如 send(line + "\n")）直接 move 通过，左值调用方拷贝一次。
+    // 返回 true = 已放入发送队列；false = 当前没有可用连接（或空负载），
+    // 消息被丢弃。返回值不代表已送达对端。
+    bool send(std::string data);
+    bool send(const std::uint8_t* data, std::size_t len);
 
     session_ptr session() const;
 

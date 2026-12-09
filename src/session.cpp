@@ -160,32 +160,38 @@ void Session::set_tls_client_role(bool as_client) {
     tls_client_role_ = as_client;
 }
 
-void Session::send(std::string data) {
+bool Session::send(std::string data) {
     if (state_.load(std::memory_order_acquire) != SessionState::Connected ||
         !transport_ || data.empty()) {
         if (!data.empty())
             NETFW_LOG(LogLevel::Debug, "session " << id_
                 << " send dropped (not connected)");
-        return;
+        return false;
     }
     // 队列由 send_core 持有（Client 场景下跨连接复用），入队/kick 在核心内
     // 完成；Session 只负责"当前是否可写"的判断。
-    if (!send_core_->enqueue(std::move(data)))
+    if (!send_core_->enqueue(std::move(data))) {
         NETFW_LOG(LogLevel::Debug, "session " << id_
             << " send dropped (send queue detached)");
+        return false;
+    }
+    return true;
 }
 
-void Session::send(const std::uint8_t* data, std::size_t len) {
+bool Session::send(const std::uint8_t* data, std::size_t len) {
     if (state_.load(std::memory_order_acquire) != SessionState::Connected ||
         !transport_ || len == 0) {
         if (len > 0)
             NETFW_LOG(LogLevel::Debug, "session " << id_
                 << " send dropped (not connected)");
-        return;
+        return false;
     }
-    if (!send_core_->enqueue(data, len))
+    if (!send_core_->enqueue(data, len)) {
         NETFW_LOG(LogLevel::Debug, "session " << id_
             << " send dropped (send queue detached)");
+        return false;
+    }
+    return true;
 }
 
 void Session::set_on_data(session_data_callback callback) {

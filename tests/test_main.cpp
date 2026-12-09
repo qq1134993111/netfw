@@ -298,6 +298,50 @@ static void test_plain_echo() {
 }
 
 // ---------------------------------------------------------------------------
+// 2b. send() 返回值：true = 入队，false = 丢弃（未连接/空负载）
+// ---------------------------------------------------------------------------
+
+static void test_send_return_value() {
+    std::printf("[test] send return value\n");
+
+    io_context_pool pool(2);
+    pool.start();
+    auto server = Server::create(pool);
+    const uint16_t port = free_port();
+    CHECK(server->listen("127.0.0.1", port));
+    server->set_on_connect([](const session_ptr& s) {
+        s->set_on_data([](const session_ptr& sess, const std::uint8_t* d,
+                          std::size_t n) -> std::int32_t {
+            sess->send(d, n);
+            return static_cast<std::int32_t>(n);
+        });
+    });
+
+    auto client = Client::create(pool);
+    client->set_endpoint("127.0.0.1", port);
+    CHECK(!client->send("before-start\n")); // 未 start：丢弃
+    CHECK(!client->send(""));               // 空负载：丢弃
+
+    std::atomic<bool> disconnected{false};
+    client->set_on_disconnected(
+        [&](const error_code&, bool) { disconnected = true; });
+    client->set_on_data([](const std::uint8_t*, std::size_t n) -> std::int32_t {
+        return static_cast<std::int32_t>(n);
+    });
+
+    client->start();
+    CHECK(wait_until([&] { return client->is_connected(); }));
+    CHECK(client->send("hello\n")); // 已连接：入队
+
+    client->stop();
+    CHECK(wait_until([&] { return disconnected.load(); }));
+    CHECK(!client->send("after-stop\n")); // 已断开：丢弃
+
+    server->stop();
+    pool.stop();
+}
+
+// ---------------------------------------------------------------------------
 // 3. 流模式半包（on_data 返回值控制消费）
 // ---------------------------------------------------------------------------
 
@@ -1815,6 +1859,7 @@ int main() {
     test_io_context_pool();
     test_pool_survives_handler_exception();
     test_plain_echo();
+    test_send_return_value();
     test_stream_half_packet();
     test_decode_error_closes();
     test_recv_timeout();
