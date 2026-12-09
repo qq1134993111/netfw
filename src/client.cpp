@@ -5,7 +5,6 @@
 #include "netfw/detail/session_bootstrap.hpp"
 #include "netfw/detail/heartbeat.hpp"
 #include "netfw/detail/send_core.hpp"
-#include "netfw/detail/timer.hpp"
 #include "netfw/io_context_pool.hpp"
 #include "netfw/log.hpp"
 
@@ -22,7 +21,9 @@ Client::Client(io_context_pool& pool)
     : pool_(pool),
       connector_(std::make_shared<detail::connect_flow>()),
       send_core_(std::make_shared<detail::send_core>()),
-      heartbeat_(std::make_shared<detail::heartbeat>()) {}
+      heartbeat_(std::make_shared<detail::heartbeat>()) {
+    reconnect_timer_.set_on_timeout([this] { connect_flow_start(); });
+}
 
 std::shared_ptr<Client> Client::create(io_context_pool& pool) {
     // 构造函数私有，std::make_shared 无法访问；同 Server::create()。
@@ -51,7 +52,7 @@ Client::~Client() {
             connector->cancel();
         if (heartbeat)
             heartbeat->stop();
-        detail::cancel_timer(reconnect_timer);
+        reconnect_timer.cancel();
         if (sess)
             sess->close();
     });
@@ -385,27 +386,12 @@ bool Client::decide_reconnect() {
 }
 
 void Client::schedule_reconnect() {
-    // 两者都由 io 线程独占访问（配置在 start() 前固定），不需要 mutex。
+    // 配置在 start() 前固定；last_wait_ms_ 由 io 线程独占。
     int wait = last_wait_ms_ >= 0 ? last_wait_ms_ : reconnect_.interval_ms();
-    // 负 interval（用户配置错误）按 0 处理，避免传给 expires_after。
     if (wait < 0)
         wait = 0;
     NETFW_LOG(LogLevel::Info, "client will reconnect in " << wait << " ms");
-    reconnect_timer_ = detail::make_timer(*io_.load());
-    if (reconnect_timer_) {
-        auto weak = weak_from_this();
-        detail::arm_timer(*reconnect_timer_, wait,
-            [weak](const error_code& ec) {
-                if (ec)
-                    return;
-                auto self = weak.lock();
-                if (!self)
-                    return;
-                const bool go = self->started_.load() && !self->user_stop_.load();
-                if (go)
-                    self->connect_flow_start();
-            });
-    } else {
+    if (!reconnect_timer_.start(*io_.load(), wait, weak_from_this())) {
         // 定时器分配失败：重连链条就此中断，必须留痕（否则客户端静默停在
         // 断开状态，业务侧只看到一次 on_disconnected）。
         NETFW_LOG(LogLevel::Error, "client reconnect timer unavailable, "
@@ -416,7 +402,7 @@ void Client::schedule_reconnect() {
 void Client::do_user_stop() {
     if (connector_)
         connector_->cancel();
-    detail::cancel_timer(reconnect_timer_);
+    reconnect_timer_.cancel();
     stop_hb();
 
     session_ptr sess = std::atomic_exchange_explicit(&session_, session_ptr{},

@@ -23,15 +23,19 @@ public:
     timer_slot() = default;
     timer_slot(const timer_slot&) = delete;
     timer_slot& operator=(const timer_slot&) = delete;
+    timer_slot(timer_slot&&) = default;
+    timer_slot& operator=(timer_slot&&) = default;
 
+    // 返回 false 表示定时器分配失败（调用方可据此决定是否降级/报错）。
     template <typename Handler>
-    void arm(net::io_context& io, int millis, Handler&& handler) {
+    bool arm(net::io_context& io, int millis, Handler&& handler) {
         if (!timer_) {
             timer_ = make_timer(io);
             if (!timer_)
-                return; // 降级：本组件没有定时器
+                return false; // 降级：本组件没有定时器
         }
         arm_timer(*timer_, millis, std::forward<Handler>(handler));
+        return true;
     }
 
     // 取消挂起的等待并释放定时器（下次 arm 时重建）。

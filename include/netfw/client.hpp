@@ -3,6 +3,7 @@
 
 #include "netfw/compat.hpp"
 #include "netfw/detail/reconnect_policy.hpp"
+#include "netfw/detail/reconnect_timer.hpp"
 #include "netfw/session.hpp"
 #include "netfw/socket_options.hpp"
 
@@ -170,7 +171,7 @@ private:
     client_data_callback on_data_;
 
     // ---- 定时器（仅 io 线程访问）----
-    std::unique_ptr<net::steady_timer> reconnect_timer_;
+    detail::reconnect_timer reconnect_timer_;
 
     // ---- 内部实现（定义在 src/client.cpp）----
     bool still_current(const session_ptr& sess);

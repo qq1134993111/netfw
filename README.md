@@ -42,6 +42,7 @@ include/netfw/
     heartbeat.hpp        # 周期性心跳驱动
     shrink_policy.hpp    # streambuf 收缩策略（纯逻辑）
     reconnect_policy.hpp # 重连决策（纯逻辑）
+    reconnect_timer.hpp  # 重连等待定时器
     read_loop.hpp        # 读循环：stream/包模式、解码交付、半包、缓冲区收缩
     write_pump.hpp       # 写循环：send_core 排空 + 在飞缓冲
     accept_loop.hpp      # 服务端 accept/错误退避
