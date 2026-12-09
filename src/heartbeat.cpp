@@ -35,12 +35,14 @@ void heartbeat::arm() {
     timer_.arm(io_, ms, [this, weak](const error_code& ec) {
         if (ec)
             return;
-        if (!weak.lock())
-            return;
-        if (on_tick_)
-            on_tick_();
-        if (running_) // on_tick 里可能调用了 stop()
-            arm();    // 串联下一次心跳
+        // 必须把 lock 的结果存下来：临时 shared_ptr 在 if 条件结束后就析构，
+        // 那之后再用 this 可能已经被 ~Session 释放。
+        if (auto keep = weak.lock()) {
+            if (on_tick_)
+                on_tick_();
+            if (running_) // on_tick 里可能调用了 stop()
+                arm();    // 串联下一次心跳
+        }
     });
 }
 

@@ -3,8 +3,8 @@
 
 #include "netfw/compat.hpp"
 #include "netfw/detail/heartbeat.hpp"
+#include "netfw/detail/read_loop.hpp"
 #include "netfw/detail/recv_timeout.hpp"
-#include "netfw/detail/shrink_policy.hpp"
 #include "netfw/socket_options.hpp"
 
 #include <atomic>
@@ -163,14 +163,10 @@ private:
     tls_config tls_;
     bool tls_client_role_ = false; // 通过 Session::set_tls_client_role 设置
 
-    // read_chunk_ 的初值来自 session.cpp 里的 detail::kDefaultReadChunk，
-    // 因此在构造函数初始化列表里赋值，不把 detail 常量复制进公共头。
-    std::atomic<std::size_t> read_chunk_; // 流模式单次读块大小，见 set_read_chunk
-
+    // read_chunk 由 read_loop 持有（默认 64 KiB），set_read_chunk 时夹紧。
     std::uint64_t id_;
 
     std::unique_ptr<detail::Transport> transport_;
-    std::unique_ptr<streambuf> buf_;
 
     std::atomic<SessionState> state_{SessionState::Disconnected};
     std::atomic<void*> user_data_{nullptr};
@@ -178,7 +174,6 @@ private:
     std::weak_ptr<Session> weak_self_; // 由 attach_socket()/start() 设置
 
     session_data_callback on_data_;
-    matcher_fn matcher_;
     std::function<void(const error_code&)> on_closed_;
     // 原子 test-and-set，保证 on_closed 恰好触发一次（可能从非 io 线程关闭）。
     std::atomic<bool> closed_notified_{false};
@@ -190,12 +185,16 @@ private:
     std::shared_ptr<detail::send_core> send_core_;
     std::string write_buf_;
 
+    // ---- 读取/解码循环 ----
+    // 组件持有 streambuf、matcher、单次读块大小和收缩策略；Session 只负责
+    // 把用户回调与关闭动作接到组件上。
+    detail::read_loop read_loop_;
+
     // ---- 定时器/策略组件 ----
     // 组件是值成员，生命周期跟随 Session；定时器 handler 捕获 weak owner，
     // 会话析构后迟到的回调安全地变成 no-op。
     detail::recv_timeout recv_timeout_;
     detail::heartbeat heartbeat_;
-    detail::shrink_policy shrink_;
 
     // 心跳内容只在 io 线程读写（set_heartbeat 也 post 过去），无需加锁；
     // heartbeat_content() 可从任意线程调用，读的是下面的快照。
@@ -204,15 +203,12 @@ private:
     std::string hb_content_snapshot_;
 
     // ---- 内部实现（定义在 src/session.cpp）----
-    void do_read();
-    void on_read_some_done(const error_code& ec, std::size_t n);
-    void on_read_until_done(const error_code& ec, std::size_t matched);
+    std::int32_t handle_data(const std::uint8_t* data, std::size_t len);
     void do_write();
     void close_internal(const error_code& ec);
     void notify_closed(const error_code& ec);
     void on_recv_timeout();
     void on_heartbeat();
-    void maybe_shrink(std::size_t delivered);
 };
 
 } // namespace netfw

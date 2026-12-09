@@ -41,10 +41,12 @@ void recv_timeout::arm() {
     timer_.arm(io_, ms, [this, weak](const error_code& ec) {
         if (ec)
             return; // 已取消 / 已关闭
-        if (!weak.lock())
-            return;
-        if (on_timeout_)
-            on_timeout_();
+        // 必须把 lock 的结果存下来：临时 shared_ptr 在 if 条件结束后就析构，
+        // 那之后再用 this 可能已经被 ~Session 释放。
+        if (auto keep = weak.lock()) {
+            if (on_timeout_)
+                on_timeout_();
+        }
     });
 }
 

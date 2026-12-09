@@ -17,11 +17,6 @@ namespace {
 
 std::atomic<std::uint64_t> g_next_session_id{1};
 
-// 包模式下单个包的上限：无分隔符的对端不能无限撑大 streambuf，超过就关闭
-// 会话（message_size）。这是"单包"上限，不是缓冲区总量（get 区里已匹配的包
-// 加上尾部溢出会略大于此值，asio 按 64 KiB 粒度增长）。
-constexpr std::size_t kMaxPacketBytes = 16 * 1024 * 1024; // 16 MiB
-
 } // namespace
 
 std::uint64_t Session::next_id() {
@@ -36,7 +31,6 @@ Session::Session(net::io_context& io, const std::shared_ptr<SessionManager>& mgr
                  const socket_options& opts, const tls_config& tls,
                  std::shared_ptr<detail::send_core> send_core)
     : io_(io), mgr_(mgr), opts_(opts), tls_(tls),
-      read_chunk_(detail::kDefaultReadChunk),
       id_(next_id()),
       send_core_(send_core ? std::move(send_core)
                            : std::make_shared<detail::send_core>()),
@@ -45,6 +39,11 @@ Session::Session(net::io_context& io, const std::shared_ptr<SessionManager>& mgr
     // 因此这里捕获裸 this 是安全的；回调本身只在 io 线程执行。
     recv_timeout_.set_on_timeout([this] { on_recv_timeout(); });
     heartbeat_.set_on_tick([this] { on_heartbeat(); });
+    read_loop_.set_data_handler(
+        [this](const std::uint8_t* p, std::size_t n) { return handle_data(p, n); });
+    read_loop_.set_close_handler(
+        [this](const error_code& ec) { close_internal(ec); });
+    read_loop_.set_activity_handler([this] { recv_timeout_.touch(); });
 }
 
 Session::~Session() { send_core_->detach(this); }
@@ -96,8 +95,7 @@ void Session::attach_socket(net::ip::tcp::socket&& socket) {
     // 应用可能在 attach 之前设置的读取块大小（set_read_chunk 早于 transport
     // 建立时只写了原子变量）。
     if (transport_)
-        transport_->set_read_chunk(
-            read_chunk_.load(std::memory_order_relaxed));
+        transport_->set_read_chunk(read_loop_.read_chunk());
 
     // 绑定发送队列。kick 负责把 do_write 切回本会话的 io 线程；它可能在
     // Client::send() 的用户线程上被调用，所以必须 dispatch 而不是直接调用。
@@ -131,14 +129,18 @@ void Session::start() {
             s->reading_.store(false);
             return;
         }
-        if (!s->buf_)
-            s->buf_ = std::make_unique<streambuf>();
         NETFW_LOG(LogLevel::Debug, "session " << s->id_ << " reading started");
         s->recv_timeout_.bind(s->weak_self_);
         s->heartbeat_.bind(s->weak_self_);
         s->recv_timeout_.start();
         s->heartbeat_.start();
-        s->do_read();
+        if (!s->transport_) {
+            s->reading_.store(false);
+            return;
+        }
+        s->read_loop_.start(
+            *s->transport_, std::shared_ptr<void>(s->shared_from_this()),
+            s->id_);
     });
 }
 
@@ -203,7 +205,7 @@ void Session::set_on_data(session_data_callback callback) {
 }
 
 void Session::set_matcher(matcher_fn matcher) {
-    matcher_ = std::move(matcher);
+    read_loop_.set_matcher(std::move(matcher));
 }
 
 void Session::set_on_closed(std::function<void(const error_code&)> callback) {
@@ -268,10 +270,10 @@ void Session::set_user_data(void* data) {
 
 void Session::set_read_chunk(std::size_t bytes) {
     bytes = detail::clamp_read_chunk(bytes);
-    read_chunk_.store(bytes, std::memory_order_relaxed);
+    read_loop_.set_read_chunk(bytes);
     // transport 在 attach_socket 里创建，然后把 state 置为 Connected（release），
     // 所以这里用 acquire 读 state 之后再取 transport 是安全的——与 send()
-    // 的发布/订阅模式相同。尚未 attach 时值只在原子变量里，attach_socket
+    // 的发布/订阅模式相同。尚未 attach 时值只在组件里，attach_socket
     // 会负责应用。
     if (state_.load(std::memory_order_acquire) == SessionState::Connected &&
         transport_)
@@ -279,7 +281,7 @@ void Session::set_read_chunk(std::size_t bytes) {
 }
 
 std::size_t Session::read_chunk() const {
-    return read_chunk_.load(std::memory_order_relaxed);
+    return read_loop_.read_chunk();
 }
 
 void Session::set_recv_timeout(int millis) {
@@ -331,7 +333,7 @@ void Session::set_shrink_policy(std::size_t threshold, int below_count) {
     auto weak = weak_from_this();
     net::dispatch(io_, [weak, threshold, below_count] {
         if (auto s = weak.lock())
-            s->shrink_.configure(threshold, below_count);
+            s->read_loop_.set_shrink_policy(threshold, below_count);
     });
 }
 
@@ -339,190 +341,18 @@ void Session::set_shrink_policy(std::size_t threshold, int below_count) {
 // 内部实现
 // ---------------------------------------------------------------------------
 
-void Session::do_read() {
-    if (state_.load(std::memory_order_acquire) == SessionState::Closed ||
-        !transport_ || !buf_)
-        return;
-    // 挂起的异步操作不会让 Session 保持存活，所以 handler 捕获 self，
-    // 让 Session（连同 transport / ssl::stream / SSL 对象）活到操作结束。
-    // 不必 post 回 io：socket 已绑定本会话的 io_context，completion 本来
-    // 就在本线程派发；asio 也保证 handler 不会在 async_read 的调用栈内
-    // 被调用，不会自我递归。
-    //
-    // 启动阶段不捕获异常：错误都走 handler 的 error_code，唯一可能抛的是
-    // 分配操作对象失败（bad_alloc），按进程级内存枯竭处理——异常展开到
-    // io_context::run()，由 io_context_pool 记日志后继续。
-    auto self = shared_from_this();
-    if (matcher_) {
-        transport_->async_read_until(*buf_, matcher_,
-            [self](const error_code& ec, std::size_t n) {
-                self->on_read_until_done(ec, n);
-            });
-    } else {
-        transport_->async_read_some(*buf_,
-            [self](const error_code& ec, std::size_t n) {
-                self->on_read_some_done(ec, n);
-            });
-    }
-}
-
-void Session::on_read_some_done(const error_code& ec, std::size_t n) {
-    if (ec) {
-        if (ec == net::error::operation_aborted)
-            return; // 关闭过程中被取消
-        NETFW_LOG(LogLevel::Warn, "session " << id_ << " read error: "
-            << ec.message());
-        close_internal(ec);
-        return;
-    }
-    if (n == 0) {
-        // 对端执行了有序关闭 / EOF。
-        close_internal(net::error::eof);
-        return;
-    }
-    // async_read_some 不会自动 commit；把刚读到的字节移入 get 区，
-    // 使其通过 buf->data() 可见。
-    buf_->commit(n);
-    recv_timeout_.touch();
-
-    // get 区连续，data() 是单段 const_buffers_1，可以直接交给回调，无需拷贝。
-    // len == 0 时给回调一个有效的空指针（回调可能做 string(ptr, len)）。
-    // on_data 的返回通道是 int32：超过 INT32_MAX 会被截断成负数（被当成
-    // 解码错误），这里主动拒绝。
-    static const std::uint8_t s_kEmptyByte = 0;
-    const std::uint8_t* ptr = &s_kEmptyByte;
-    const std::size_t len = buf_->size();
-    if (len > 0) {
-        auto bufs = buf_->data();
-        ptr = net::buffer_cast<const std::uint8_t*>(bufs);
-    }
-    if (len > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
+std::int32_t Session::handle_data(const std::uint8_t* data, std::size_t len) {
+    if (!on_data_)
+        return static_cast<std::int32_t>(len);
+    try {
+        return on_data_(shared_from_this(), data, len);
+    } catch (const std::exception& e) {
         NETFW_LOG(LogLevel::Error, "session " << id_
-            << " buffered data exceeds int32 limit (" << len << " bytes), "
-            << "closing");
-        close_internal(net::error::message_size);
-        return;
+            << " on_data threw: " << e.what());
+        return -1;
+    } catch (...) {
+        return -1;
     }
-
-    std::int32_t ret;
-    if (on_data_) {
-        try {
-            ret = on_data_(shared_from_this(), ptr, len);
-        } catch (const std::exception& e) {
-            NETFW_LOG(LogLevel::Error, "session " << id_
-                << " on_data threw: " << e.what());
-            ret = -1;
-        } catch (...) {
-            ret = -1;
-        }
-    } else {
-        ret = static_cast<std::int32_t>(len);
-    }
-
-    if (ret < 0) {
-        NETFW_LOG(LogLevel::Warn, "session " << id_
-            << " closed by decode error (on_data < 0)");
-        close_internal(net::error::invalid_argument);
-        return;
-    }
-
-    const std::size_t consume_n =
-        ret > 0 ? std::min<std::size_t>(static_cast<std::size_t>(ret), len) : 0;
-    if (consume_n > 0)
-        buf_->consume(consume_n);
-    maybe_shrink(len);
-
-    // on_data 返回 0（半包）时不消费、保留 get 区数据，立刻继续读：
-    // async_read_some 只在内核收到新字节时才完成，对端没有新数据就挂起，
-    // 不会忙循环；有新数据时与保留的半包拼在一起再交给 on_data。
-    do_read();
-}
-
-void Session::on_read_until_done(const error_code& ec, std::size_t matched) {
-    if (ec) {
-        if (ec == net::error::operation_aborted)
-            return;
-        if (ec == net::error::not_found) {
-            NETFW_LOG(LogLevel::Error, "session " << id_
-                << " matcher overflow: no complete packet within buffer limit");
-            close_internal(ec);
-            return;
-        }
-        NETFW_LOG(LogLevel::Warn, "session " << id_
-            << " read error: " << ec.message());
-        close_internal(ec);
-        return;
-    }
-    if (matched == 0) {
-        close_internal(net::error::eof);
-        return;
-    }
-    recv_timeout_.touch();
-
-    // matched 来自 asio，ptr 指向 get 区起点；钳制到 buf->size()，避免
-    // 上一轮残留/短消费时 [ptr, ptr+matched) 越过已提交字节读到未初始化内存。
-    const std::size_t avail = buf_->size();
-    if (matched > avail) {
-        NETFW_LOG(LogLevel::Warn, "session " << id_
-            << " read_until matched " << matched << " > buffered " << avail
-            << ", clamping (possible desync)");
-        matched = avail;
-    }
-    // 无分隔符的对端可能无限撑大 streambuf；超过单包上限直接关闭。
-    if (matched > kMaxPacketBytes) {
-        NETFW_LOG(LogLevel::Error, "session " << id_
-            << " packet exceeds limit (" << matched << " > " << kMaxPacketBytes
-            << "), closing");
-        close_internal(net::error::message_size);
-        return;
-    }
-
-    // get 区连续、data() 为单段，已匹配的包可直接交给回调（无需拷贝）。
-    // matched 仍可能为 0（avail==0 的防御路径），给回调一个有效空指针。
-    static const std::uint8_t s_kEmptyByte = 0;
-    const std::uint8_t* ptr = &s_kEmptyByte;
-    if (matched > 0) {
-        auto bufs = buf_->data();
-        ptr = net::buffer_cast<const std::uint8_t*>(bufs);
-    }
-
-    // 返回通道是 int32：夹紧到 INT32_MAX，保证下面的 cast 不出界
-    //（更大的包已在上面被 kMaxPacketBytes 拒绝）。
-    std::int32_t ret;
-    if (on_data_) {
-        try {
-            ret = on_data_(shared_from_this(), ptr,
-                          std::min<std::size_t>(matched,
-                              static_cast<std::size_t>(
-                                  std::numeric_limits<std::int32_t>::max())));
-        } catch (const std::exception& e) {
-            NETFW_LOG(LogLevel::Error, "session " << id_
-                << " on_data threw: " << e.what());
-            ret = -1;
-        } catch (...) {
-            ret = -1;
-        }
-    } else {
-        ret = static_cast<std::int32_t>(
-            std::min<std::size_t>(matched,
-                static_cast<std::size_t>(
-                    std::numeric_limits<std::int32_t>::max())));
-    }
-
-    if (ret < 0) {
-        NETFW_LOG(LogLevel::Warn, "session " << id_
-            << " closed by decode error (on_data < 0)");
-        close_internal(net::error::invalid_argument);
-        return;
-    }
-
-    // 包模式：消费整个已匹配的包（设计文档 3.3），然后继续读；尾部
-    // 字节留给下一次匹配。注意与流模式不同：包模式下 on_data 的返回
-    // 值不驱动消费长度（matcher 已经框定了一个完整包），消费的是
-    // 钳制后的 matched，保持 ptr/len/consume 三者同源。
-    buf_->consume(matched);
-    maybe_shrink(matched);
-    do_read();
 }
 
 void Session::do_write() {
@@ -556,6 +386,7 @@ void Session::close_internal(const error_code& ec) {
     NETFW_LOG(LogLevel::Info, "session closing: " << (ec ? ec.message()
                                                          : std::string("ok")));
     // 取消失败不能中断关闭流程：后面还有 socket 关闭和 on_closed 通知。
+    read_loop_.stop();
     recv_timeout_.stop();
     heartbeat_.stop();
     // 断开共享发送队列：未写消息立即丢弃；在飞消息已移入 write_buf_，
@@ -615,22 +446,6 @@ void Session::on_heartbeat() {
     // 顺序仍然正确。
     if (idle)
         send(hb_content_);
-}
-
-void Session::maybe_shrink(std::size_t delivered) {
-    if (!shrink_.observe(delivered))
-        return;
-    if (!buf_ || buf_->size() != 0)
-        return; // 还有残留数据；保留分配
-    // 收缩前的容量就是这一轮的峰值分配；新 buffer 只保留 asio 的初始
-    // 预留容量，之后按需增长。
-    const std::size_t old_capacity = buf_->capacity();
-    buf_ = std::make_unique<streambuf>();
-    NETFW_LOG(LogLevel::Info, "session " << id_
-        << " streambuf shrunk: shrink_threshold=" << shrink_.threshold()
-        << ", shrink_below_count=" << shrink_.below_count()
-        << ", capacity " << old_capacity << " -> " << buf_->capacity()
-        << " bytes");
 }
 
 } // namespace netfw
