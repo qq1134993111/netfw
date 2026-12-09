@@ -161,6 +161,10 @@ bool Server::DoListen(const std::string& host, std::uint16_t port) {
             auto self = weak.lock();
             if (!self)
                 return; // Server 已析构：socket 随本回调释放
+#if defined(NETFW_BOOST_ASIO_162)
+            // Boost 1.62 的 Asio 要求 completion handler 可拷贝，socket 不能
+            // 直接 move 进 lambda，用 shared_ptr 持有；现代 Asio 走下面的
+            // unique_ptr（move capture）路径，避免额外堆分配/共享所有权。
             auto holder =
                 std::make_shared<net::ip::tcp::socket>(std::move(socket));
             Post(self->pool_.At(idx),
@@ -168,6 +172,13 @@ bool Server::DoListen(const std::string& host, std::uint16_t port) {
                     if (auto s = weak.lock())
                         s->SetupSession(std::move(*holder), s->pool_.At(idx));
                 });
+#else
+            Post(self->pool_.At(idx),
+                [weak, socket = std::move(socket), idx]() mutable {
+                    if (auto s = weak.lock())
+                        s->SetupSession(std::move(socket), s->pool_.At(idx));
+                });
+#endif
         });
     if (!ok)
         return false;

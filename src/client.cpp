@@ -41,7 +41,14 @@ Client::~Client() {
     // this，迟到的 handler 拿到的 weak_ptr 都已失效。
     auto connector = connector_;
     auto hb = heartbeat_;
-    auto reconnect = std::make_shared<detail::ReconnectScheduler>(std::move(reconnect_));
+#if defined(NETFW_BOOST_ASIO_162)
+    // 1.62 的 handler 必须可拷贝，ReconnectScheduler 是 move-only，放到
+    // shared_ptr 里捕获；现代 Asio 直接 move 捕获即可。
+    auto reconnect =
+        std::make_shared<detail::ReconnectScheduler>(std::move(reconnect_));
+#else
+    auto reconnect = std::move(reconnect_);
+#endif
     auto sess = std::atomic_exchange_explicit(&session_, session_ptr{},
                                               std::memory_order_acq_rel);
     Post(*io, [connector = std::move(connector),
@@ -52,7 +59,11 @@ Client::~Client() {
             connector->Cancel();
         if (hb)
             hb->Stop();
+#if defined(NETFW_BOOST_ASIO_162)
         reconnect->Cancel();
+#else
+        reconnect.Cancel();
+#endif
         if (sess)
             sess->Close();
     });
