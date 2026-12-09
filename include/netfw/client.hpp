@@ -2,8 +2,7 @@
 #pragma once
 
 #include "netfw/compat.hpp"
-#include "netfw/detail/reconnect_policy.hpp"
-#include "netfw/detail/reconnect_timer.hpp"
+#include "netfw/detail/reconnect_scheduler.hpp"
 #include "netfw/session.hpp"
 #include "netfw/socket_options.hpp"
 
@@ -144,13 +143,12 @@ private:
     std::atomic<bool> connecting_{false};
     bool suppress_session_close_ = false;
     std::atomic<int> attempts_{0};
-    int last_wait_ms_ = -1;
     std::atomic<bool> running_{false};
     // 客户端心跳的定时器/周期驱动；内容函数与发送在 Client 侧。
     std::shared_ptr<detail::heartbeat> heartbeat_;
 
     // ---- 配置（start() 前设置一次，之后只读）----
-    detail::reconnect_policy reconnect_;
+    detail::reconnect_scheduler reconnect_;
     int hb_interval_ms_ = 0;
     std::string hb_content_;
     heartbeat_content_fn hb_fn_;
@@ -170,9 +168,6 @@ private:
     std::function<void(const error_code&, bool)> on_disconnected_;
     client_data_callback on_data_;
 
-    // ---- 定时器（仅 io 线程访问）----
-    detail::reconnect_timer reconnect_timer_;
-
     // ---- 内部实现（定义在 src/client.cpp）----
     bool still_current(const session_ptr& sess);
     void connect_flow_start();
@@ -183,8 +178,6 @@ private:
     void handle_error(const error_code& ec);
     void session_closed_on_io(const error_code& ec);
     void finish_attempt(const error_code& ec);
-    bool decide_reconnect();
-    void schedule_reconnect();
     void do_user_stop();
     void start_hb();
     void stop_hb();

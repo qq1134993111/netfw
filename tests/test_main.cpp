@@ -5,7 +5,7 @@
 // io_context 池，以及（构建带 TLS 时）完整的 TLS 回环往返。
 
 #include "netfw/client.hpp"
-#include "netfw/detail/reconnect_policy.hpp"
+#include "netfw/detail/reconnect_scheduler.hpp"
 #include "netfw/detail/shrink_policy.hpp"
 #include "netfw/io_context_pool.hpp"
 #include "netfw/log.hpp"
@@ -345,7 +345,7 @@ static void test_send_return_value() {
 }
 
 // ---------------------------------------------------------------------------
-// 2c. 纯逻辑组件：shrink_policy / reconnect_policy
+// 2c. 纯逻辑组件：shrink_policy / reconnect_scheduler::plan
 // ---------------------------------------------------------------------------
 
 static void test_pure_components() {
@@ -359,18 +359,22 @@ static void test_pure_components() {
     CHECK(shrink.observe(1));    // 第 2 条小包 -> 触发
     CHECK(!shrink.observe(1));   // 触发后状态已复位
 
-    netfw::detail::reconnect_policy reconnect;
+    netfw::detail::reconnect_scheduler reconnect;
     reconnect.configure(2, 100, {});
-    CHECK(reconnect.decide(0, false).first);
-    CHECK(reconnect.decide(2, false).first == false);
-    CHECK(reconnect.decide(0, true).first == false);
+    CHECK(reconnect.plan(0, false).will_reconnect);
+    CHECK(!reconnect.plan(2, false).will_reconnect);
+    CHECK(!reconnect.plan(0, true).will_reconnect);
 
     reconnect.configure(5, 100, [](int current, int, int) {
         return std::make_pair(true, current * 10);
     });
-    const auto decided = reconnect.decide(3, false);
-    CHECK(decided.first);
-    CHECK(decided.second == 30);
+    const auto decided = reconnect.plan(3, false);
+    CHECK(decided.will_reconnect);
+    CHECK(decided.wait_ms == 30);
+
+    netfw::detail::reconnect_scheduler::decision use_default;
+    use_default.will_reconnect = true;
+    CHECK(reconnect.wait_ms(use_default) == 100);
 }
 
 // ---------------------------------------------------------------------------

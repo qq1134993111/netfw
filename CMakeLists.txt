@@ -42,8 +42,7 @@ add_library(netfw
     src/heartbeat.cpp
     src/accept_loop.cpp
     src/connect_flow.cpp
-    src/reconnect_policy.cpp
-    src/reconnect_timer.cpp
+    src/reconnect_scheduler.cpp
     src/read_loop.cpp
     src/write_pump.cpp
     src/session_bootstrap.cpp

@@ -22,7 +22,7 @@ Client::Client(io_context_pool& pool)
       connector_(std::make_shared<detail::connect_flow>()),
       send_core_(std::make_shared<detail::send_core>()),
       heartbeat_(std::make_shared<detail::heartbeat>()) {
-    reconnect_timer_.set_on_timeout([this] { connect_flow_start(); });
+    reconnect_.set_on_timeout([this] { connect_flow_start(); });
 }
 
 std::shared_ptr<Client> Client::create(io_context_pool& pool) {
@@ -41,18 +41,18 @@ Client::~Client() {
     // this，迟到的 handler 拿到的 weak_ptr 都已失效。
     auto connector = connector_;
     auto heartbeat = heartbeat_;
-    auto reconnect_timer = std::move(reconnect_timer_);
+    auto reconnect = std::move(reconnect_);
     auto sess = std::atomic_exchange_explicit(&session_, session_ptr{},
                                               std::memory_order_acq_rel);
     net::post(*io, [connector = std::move(connector),
                     heartbeat = std::move(heartbeat),
-                    reconnect_timer = std::move(reconnect_timer),
+                    reconnect = std::move(reconnect),
                     sess]() mutable {
         if (connector)
             connector->cancel();
         if (heartbeat)
             heartbeat->stop();
-        reconnect_timer.cancel();
+        reconnect.cancel();
         if (sess)
             sess->close();
     });
@@ -363,35 +363,24 @@ void Client::session_closed_on_io(const error_code& ec) {
 void Client::finish_attempt(const error_code& ec) {
     stop_hb();
     ++attempts_;
-    const bool will = decide_reconnect();
+    const auto plan = reconnect_.plan(attempts_.load(), user_stop_.load());
 
     const bool was_connected = ever_connected_.exchange(false);
     connecting_ = false;
     const auto cb = was_connected ? on_disconnected_ : on_connect_failed_;
     if (cb) {
         try {
-            cb(ec, will);
+            cb(ec, plan.will_reconnect);
         } catch (const std::exception& e) {
             NETFW_LOG(LogLevel::Error, "connection callback threw: " << e.what());
         }
     }
-    if (will)
-        schedule_reconnect();
-}
+    if (!plan.will_reconnect)
+        return;
 
-bool Client::decide_reconnect() {
-    const auto result = reconnect_.decide(attempts_.load(), user_stop_.load());
-    last_wait_ms_ = result.first ? result.second : -1;
-    return result.first;
-}
-
-void Client::schedule_reconnect() {
-    // 配置在 start() 前固定；last_wait_ms_ 由 io 线程独占。
-    int wait = last_wait_ms_ >= 0 ? last_wait_ms_ : reconnect_.interval_ms();
-    if (wait < 0)
-        wait = 0;
-    NETFW_LOG(LogLevel::Info, "client will reconnect in " << wait << " ms");
-    if (!reconnect_timer_.start(*io_.load(), wait, weak_from_this())) {
+    NETFW_LOG(LogLevel::Info, "client will reconnect in "
+        << reconnect_.wait_ms(plan) << " ms");
+    if (!reconnect_.arm(*io_.load(), plan, weak_from_this())) {
         // 定时器分配失败：重连链条就此中断，必须留痕（否则客户端静默停在
         // 断开状态，业务侧只看到一次 on_disconnected）。
         NETFW_LOG(LogLevel::Error, "client reconnect timer unavailable, "
@@ -402,7 +391,7 @@ void Client::schedule_reconnect() {
 void Client::do_user_stop() {
     if (connector_)
         connector_->cancel();
-    reconnect_timer_.cancel();
+    reconnect_.cancel();
     stop_hb();
 
     session_ptr sess = std::atomic_exchange_explicit(&session_, session_ptr{},
