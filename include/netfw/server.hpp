@@ -2,6 +2,8 @@
 #pragma once
 
 #include "netfw/compat.hpp"
+#include "netfw/detail/accept_loop.hpp"
+#include "netfw/detail/server_callbacks.hpp"
 #include "netfw/session.hpp"
 #include "netfw/session_manager.hpp"
 #include "netfw/socket_options.hpp"
@@ -83,25 +85,19 @@ private:
     socket_options sock_opts_;
     tls_config tls_cfg_;
 
-    std::function<void(const session_ptr&)> on_accept_;
-    std::function<void(const error_code&, const session_ptr&)> on_tls_handshake_;
-    std::function<void(const session_ptr&)> on_connect_;
-    std::function<void(const error_code&, const session_ptr&)> on_close_;
+    // 回调集合（自带锁；分发时取快照后在锁外调用）。
+    detail::server_callbacks callbacks_;
 
     // ---- accept 状态（仅最近一次 listen 选中的 accept_io 线程访问）----
     std::atomic<bool> listening_{false};
     std::atomic<net::io_context*> accept_io_{nullptr};
-    std::unique_ptr<net::ip::tcp::acceptor> acceptor_;
-    std::unique_ptr<net::steady_timer> backoff_timer_;
-    // accept 错误退避的连续错误计数；只有 accept_io 线程读写。
-    int consecutive_accept_errors_ = 0;
-    static constexpr int s_kMaxConsecutiveErrors = 100;
-    static constexpr int s_kBackoffDelayMs = 100;
+    // accept 循环：acceptor/退避/timer 都在里面；Server 析构时把它投递到
+    // accept 线程执行 shutdown()，保证 asio 对象在所属线程销毁。
+    std::shared_ptr<detail::accept_loop> accept_loop_;
 
     // ---- 内部实现（定义在 src/server.cpp）----
     // 在 accept_io 线程上同步执行解析/绑定/监听；由 listen() post 调用。
     bool do_listen(const std::string& host, std::uint16_t port);
-    void do_accept();
     void setup_session(net::ip::tcp::socket&& socket, net::io_context& target_io);
     void finish_handshake(const session_ptr& sess, const error_code& ec);
     void session_gone(const session_ptr& sess, const error_code& ec);

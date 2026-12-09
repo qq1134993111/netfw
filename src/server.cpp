@@ -1,7 +1,6 @@
 // netfw/server.cpp - 服务端实现（设计文档 5）
 #include "netfw/server.hpp"
 
-#include "netfw/detail/timer.hpp"
 #include "netfw/io_context_pool.hpp"
 #include "netfw/log.hpp"
 
@@ -15,7 +14,9 @@ namespace netfw {
 // ---------------------------------------------------------------------------
 
 Server::Server(io_context_pool& pool)
-    : pool_(pool), mgr_(std::make_shared<SessionManager>()) {}
+    : pool_(pool),
+      mgr_(std::make_shared<SessionManager>()),
+      accept_loop_(std::make_shared<detail::accept_loop>(pool)) {}
 
 std::shared_ptr<Server> Server::create(io_context_pool& pool) {
     // 构造函数私有，std::make_shared 无法访问；这里用 new 完成构造。
@@ -31,26 +32,15 @@ Server::~Server() {
     if (!io)
         return; // 从未 listen()：没有需要归位到 accept 线程的资源
 
-    // 析构可能发生在任意线程，而 acceptor 的析构会取消挂起的 async_accept，
-    // 必须与 accept_io 线程上的 completion 派发串行。这里把资源 move 进
-    // 任务，并且不捕获 this：最后一个 shared_ptr 释放后对象已不可再用，
-    // 任何迟到的 handler 拿到的 weak_ptr 都已失效，不会碰这些资源。
-    auto acceptor = std::move(acceptor_);
-    auto backoff = std::move(backoff_timer_);
+    // 析构可能发生在任意线程，而 acceptor 的销毁会取消挂起的 async_accept，
+    // 必须与 accept_io 线程上的 completion 派发串行。把 accept_loop 和
+    // SessionManager move 进任务，并且不捕获 this：最后一个 shared_ptr
+    // 释放后对象已不可再用，任何迟到的 handler 拿到的 weak_ptr 都已失效。
+    auto loop = accept_loop_;
     auto mgr = std::move(mgr_);
-    net::post(*io, [acceptor = std::move(acceptor),
-                    backoff = std::move(backoff),
-                    mgr = std::move(mgr)]() mutable {
-        if (backoff) {
-            error_code ec;
-            backoff->cancel(ec);
-            backoff.reset();
-        }
-        if (acceptor) {
-            error_code ec;
-            acceptor->close(ec);
-            acceptor.reset();
-        }
+    net::post(*io, [loop = std::move(loop), mgr = std::move(mgr)]() mutable {
+        if (loop)
+            loop->shutdown();
         if (mgr)
             mgr->close_all();
     });
@@ -61,34 +51,26 @@ SessionManager& Server::sessions() { return *mgr_; }
 void Server::close_session(std::uint64_t id) { mgr_->close_session(id); }
 
 void Server::set_on_accept(std::function<void(const session_ptr&)> callback) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    on_accept_ = std::move(callback);
+    callbacks_.set_on_accept(std::move(callback));
 }
 
 void Server::set_on_tls_handshake(
     std::function<void(const error_code&, const session_ptr&)> callback) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    on_tls_handshake_ = std::move(callback);
+    callbacks_.set_on_tls_handshake(std::move(callback));
 }
 
 void Server::set_on_connect(std::function<void(const session_ptr&)> callback) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    on_connect_ = std::move(callback);
+    callbacks_.set_on_connect(std::move(callback));
 }
 
 void Server::set_on_close(
     std::function<void(const error_code&, const session_ptr&)> callback) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    on_close_ = std::move(callback);
+    callbacks_.set_on_close(std::move(callback));
 }
 
 void Server::clear_callbacks() {
-    // 不加新锁：复用已有的 mutex_（回调本来就是"取副本后在锁外执行"）。
-    std::lock_guard<std::mutex> lock(mutex_);
-    on_accept_ = {};
-    on_tls_handshake_ = {};
-    on_connect_ = {};
-    on_close_ = {};
+    // 组件内部一把锁；分发路径仍是"取快照后在锁外调用"。
+    callbacks_.clear();
 }
 
 void Server::set_socket_options(socket_options opts) {
@@ -149,146 +131,46 @@ bool Server::do_listen(const std::string& host, std::uint16_t port) {
     if (listening_.load())
         return true;
 
-    error_code ec;
     // 池已停止时 listen() 可能没来得及设置 accept_io_，解引用前先检查。
     net::io_context* accept_io_ptr = accept_io_.load();
     if (!accept_io_ptr) {
         NETFW_LOG(LogLevel::Error, "server do_listen: accept_io is null");
         return false;
     }
-    net::ip::tcp::resolver resolver(*accept_io_ptr);
-    auto results = resolver.resolve(host, std::to_string(port), ec);
-    if (ec || results.empty()) {
-        NETFW_LOG(LogLevel::Error, "server resolve/bind-prep failed for "
-            << host << ":" << port << ": "
-            << (ec ? ec.message() : std::string("no results")));
-        return false;
-    }
 
-    // 上一轮监听阶段遗留的挂起退避已过时；丢弃它，使其既不会触发到
-    // 本阶段，也不会在各轮之间累积。
-    if (backoff_timer_) {
-        error_code tec;
-        backoff_timer_->cancel(tec);
-        backoff_timer_.reset();
-    }
-
-    acceptor_ = std::make_unique<net::ip::tcp::acceptor>(*accept_io_ptr);
-    acceptor_->open(results.begin()->endpoint().protocol(), ec);
-    if (!ec)
-        acceptor_->set_option(net::socket_base::reuse_address(true), ec);
-    if (!ec)
-        acceptor_->bind(*results.begin(), ec);
-    if (!ec)
-        acceptor_->listen(net::socket_base::max_listen_connections, ec);
-    if (ec) {
-        NETFW_LOG(LogLevel::Error, "server listen failed on " << host << ":"
-            << port << ": " << ec.message());
-        acceptor_.reset();
-        return false;
-    }
-
-    listening_.store(true);
-    NETFW_LOG(LogLevel::Info, "server listening on " << host << ":" << port);
-    try {
-        do_accept();
-    } catch (const std::exception& e) {
-        // 监听已经建立：accept 循环启动失败（例如分配失败）只记录日志，
-        // 不让 listen() 误报失败。
-        NETFW_LOG(LogLevel::Error, "server accept loop start failed: "
-            << e.what());
-    }
-    return true;
-}
-
-void Server::do_accept() {
-    if (!listening_.load() || !acceptor_)
-        return;
-
-    // 目标 io_context 必须在 accept 之前选定：asio 的 I/O 对象在构造时就把
-    // 执行上下文固化进 executor，之后 move 也不换绑。用 accept_io 构造会让
-    // 新连接的所有 I/O 都挤在 accept_io 上，池的轮询分发就失效了。
-    const std::size_t idx = pool_.next_index();
-    auto socket = std::make_shared<net::ip::tcp::socket>(pool_.at(idx));
-
-    acceptor_->async_accept(
-        *socket, [weak = weak_from_this(), socket, idx](const error_code& ec) {
+    // accept 的 completion 派发在 accept_io 上，而会话必须从自己的 io
+    // 线程起步，所以每连接 post 一次到目标上下文。
+    auto weak = weak_from_this();
+    const bool ok = accept_loop_->start(
+        *accept_io_ptr, host, port,
+        [weak](net::ip::tcp::socket&& socket, std::size_t idx) {
             auto self = weak.lock();
             if (!self)
-                return; // Server 已析构：socket 随本 handler 一起释放
-
-            if (!ec) {
-                self->consecutive_accept_errors_ = 0;
-                if (self->listening_.load()) {
-                    // accept 的 completion 派发在 accept_io 上，而会话必须
-                    // 从自己的 io 线程起步，所以每连接 post 一次。
-                    net::post(self->pool_.at(idx), [weak, socket, idx] {
-                        if (auto s = weak.lock())
-                            s->setup_session(std::move(*socket),
-                                             s->pool_.at(idx));
-                    });
-                }
-                self->do_accept();
-                return;
-            }
-
-            if (!self->listening_.load() ||
-                ec == net::error::operation_aborted)
-                return;
-
-            // 连续 accept 错误：计数饱和封顶后进入退避。
-            const int errors = ++self->consecutive_accept_errors_;
-            if (errors >= s_kMaxConsecutiveErrors) {
-                self->consecutive_accept_errors_ = s_kMaxConsecutiveErrors;
-                NETFW_LOG(LogLevel::Warn, "server accept error (count="
-                    << s_kMaxConsecutiveErrors << "): " << ec.message()
-                    << ", backing off for " << s_kBackoffDelayMs << "ms");
-
-                // 用成员 timer 延迟重试，避免忙循环；timer 由 Server 拥有，
-                // teardown()/do_listen() 会取消它。分配失败（OOM）时不能
-                // 让 accept 停摆：清零计数、立即重试，退化为没有退避。
-                if (!self->backoff_timer_)
-                    self->backoff_timer_ =
-                        detail::make_timer(*self->accept_io_.load());
-                if (self->backoff_timer_) {
-                    detail::arm_timer(*self->backoff_timer_,
-                        s_kBackoffDelayMs, [weak](const error_code& tec) {
-                            if (tec)
-                                return; // 已取消
-                            auto s = weak.lock();
-                            if (!s)
-                                return;
-                            s->consecutive_accept_errors_ = 0;
-                            s->do_accept();
-                        });
-                } else {
-                    NETFW_LOG(LogLevel::Error, "server backoff timer "
-                        "unavailable, retrying accept without backoff");
-                    self->consecutive_accept_errors_ = 0;
-                    self->do_accept();
-                }
-                return;
-            }
-
-            NETFW_LOG(LogLevel::Warn, "server accept error: " << ec.message());
-            // 瞬时 accept 错误：继续接受连接
-            self->do_accept();
+                return; // Server 已析构：socket 随本回调释放
+            net::post(self->pool_.at(idx),
+                [weak, socket = std::move(socket), idx]() mutable {
+                    if (auto s = weak.lock())
+                        s->setup_session(std::move(socket), s->pool_.at(idx));
+                });
         });
+    if (!ok)
+        return false;
+
+    listening_.store(true);
+    return true;
 }
 
 void Server::setup_session(net::ip::tcp::socket&& socket,
                            net::io_context& target_io) {
     socket_options opts;
     tls_config tls;
-    std::function<void(const session_ptr&)> cb_accept;
-    std::function<void(const session_ptr&)> cb_connect;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         opts = sock_opts_;
         tls = tls_cfg_;
-        cb_accept = on_accept_;
-        cb_connect = on_connect_;
     }
+    // 回调快照：组件内部取一次锁，之后全部在锁外使用。
+    const auto cbs = callbacks_.get();
 
     auto sess = std::make_shared<Session>(target_io, mgr_, opts, tls);
     std::weak_ptr<Session> weak_sess = sess;
@@ -315,9 +197,9 @@ void Server::setup_session(net::ip::tcp::socket&& socket,
 
     // on_accept：TCP accept 成功（设计文档 5.2 #1）。TLS 模式下握手
     // 尚未开始。
-    if (cb_accept) {
+    if (cbs.on_accept) {
         try {
-            cb_accept(sess);
+            cbs.on_accept(sess);
         } catch (const std::exception& e) {
             NETFW_LOG(LogLevel::Error, "on_accept threw: " << e.what());
         }
@@ -337,9 +219,9 @@ void Server::setup_session(net::ip::tcp::socket&& socket,
         });
     } else {
         // 纯 TCP：accept 之后立即可用。
-        if (cb_connect) {
+        if (cbs.on_connect) {
             try {
-                cb_connect(sess);
+                cbs.on_connect(sess);
             } catch (const std::exception& e) {
                 NETFW_LOG(LogLevel::Error, "on_connect threw: " << e.what());
             }
@@ -350,14 +232,10 @@ void Server::setup_session(net::ip::tcp::socket&& socket,
 
 void Server::finish_handshake(const session_ptr& sess,
                               const error_code& ec) {
-    std::function<void(const error_code&, const session_ptr&)> cb_hs;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        cb_hs = on_tls_handshake_;
-    }
-    if (cb_hs) {
+    const auto cbs = callbacks_.get();
+    if (cbs.on_tls_handshake) {
         try {
-            cb_hs(ec, sess);
+            cbs.on_tls_handshake(ec, sess);
         } catch (const std::exception& e) {
             NETFW_LOG(LogLevel::Error, "on_tls_handshake threw: " << e.what());
         }
@@ -372,14 +250,9 @@ void Server::finish_handshake(const session_ptr& sess,
 
     NETFW_LOG(LogLevel::Info, "server session " << sess->id()
         << " TLS handshake ok");
-    std::function<void(const session_ptr&)> cb_connect;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        cb_connect = on_connect_;
-    }
-    if (cb_connect) {
+    if (cbs.on_connect) {
         try {
-            cb_connect(sess);
+            cbs.on_connect(sess);
         } catch (const std::exception& e) {
             NETFW_LOG(LogLevel::Error, "on_connect threw: " << e.what());
         }
@@ -390,14 +263,10 @@ void Server::finish_handshake(const session_ptr& sess,
 void Server::session_gone(const session_ptr& sess, const error_code& ec) {
     NETFW_LOG(LogLevel::Debug, "server session " << sess->id() << " closed: "
         << (ec ? ec.message() : std::string("ok")));
-    std::function<void(const error_code&, const session_ptr&)> cb;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        cb = on_close_;
-    }
-    if (cb) {
+    const auto cbs = callbacks_.get();
+    if (cbs.on_close) {
         try {
-            cb(ec, sess);
+            cbs.on_close(ec, sess);
         } catch (const std::exception& e) {
             NETFW_LOG(LogLevel::Error, "on_close threw: " << e.what());
         }
@@ -405,18 +274,8 @@ void Server::session_gone(const session_ptr& sess, const error_code& ec) {
 }
 
 void Server::teardown() {
-    // 先取消退避 timer：它若在关闭/重新 listen 之后触发，会对着新的
-    // 监听阶段再跑一次 accept。
-    if (backoff_timer_) {
-        error_code tec;
-        backoff_timer_->cancel(tec);
-        backoff_timer_.reset();
-    }
-    if (acceptor_) {
-        error_code ec;
-        acceptor_->close(ec);
-        acceptor_.reset();
-    }
+    if (accept_loop_)
+        accept_loop_->shutdown();
     listening_.store(false);
     if (mgr_)
         mgr_->close_all();
