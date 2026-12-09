@@ -42,7 +42,7 @@ std::uint16_t free_port() {
     return a.local_endpoint().port();
 }
 
-struct counters {
+struct Counters {
     std::atomic<std::uint64_t> sent{0};
     std::atomic<std::uint64_t> recv_lines{0};
     std::atomic<std::uint64_t> recv_bytes{0};
@@ -65,7 +65,7 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    set_log_level(LogLevel::Warn); // 长跑时避免日志 I/O 干扰
+    SetLogLevel(LogLevel::Warn); // 长跑时避免日志 I/O 干扰
 
     std::string ca_file;
     std::string cert_file;
@@ -75,7 +75,7 @@ int main(int argc, char** argv) {
         const fs::path dir = fs::temp_directory_path() / ("netfw_stress_" + mode);
         std::error_code ec;
         fs::create_directories(dir, ec);
-        testfw::cert_spec spec;
+        testfw::CertSpec spec;
         spec.cn = "localhost";
         spec.san_dns = "localhost";
         spec.prefix = "stress";
@@ -90,34 +90,34 @@ int main(int argc, char** argv) {
     }
 
     const auto started = std::chrono::steady_clock::now();
-    io_context_pool pool(4);
-    pool.start();
+    IoContextPool pool(4);
+    pool.Start();
 
     const auto port = free_port();
-    counters c;
+    Counters c;
 
-    auto server = Server::create(pool);
-    server->set_socket_options(socket_options{});
+    auto server = Server::Create(pool);
+    server->SetSocketOptions(SocketOptions{});
     if (tls) {
-        tls_config tls_cfg;
+        TlsConfig tls_cfg;
         tls_cfg.enabled = true;
         tls_cfg.cert_file = cert_file;
         tls_cfg.key_file = key_file;
         tls_cfg.verify_peer = false;
         tls_cfg.pin_tls12 = true; // OpenSSL 3.x 默认禁用 TLS1.0/1.1
-        server->set_tls_config(tls_cfg);
+        server->SetTlsConfig(tls_cfg);
     }
-    server->set_on_connect([&c](const session_ptr& s) {
-        s->set_matcher(make_line_matcher());
-        s->set_on_data([&c](const session_ptr& sess, const std::uint8_t* d,
+    server->SetOnConnect([&c](const session_ptr& s) {
+        s->SetMatcher(make_line_matcher());
+        s->SetOnData([&c](const session_ptr& sess, const std::uint8_t* d,
                             std::size_t n) -> std::int32_t {
             c.server_lines.fetch_add(1, std::memory_order_relaxed);
             c.server_bytes.fetch_add(n, std::memory_order_relaxed);
-            sess->send(d, n); // 原样回显（send 会拷贝）
+            sess->Send(d, n); // 原样回显（Send 会拷贝）
             return static_cast<std::int32_t>(n);
         });
     });
-    if (!server->listen("127.0.0.1", port)) {
+    if (!server->Listen("127.0.0.1", port)) {
         std::printf("server listen failed\n");
         return 4;
     }
@@ -125,39 +125,39 @@ int main(int argc, char** argv) {
     std::vector<std::shared_ptr<Client>> clients;
     clients.reserve(static_cast<std::size_t>(clients_n));
     for (int i = 0; i < clients_n; ++i) {
-        auto client = Client::create(pool);
-        client->set_endpoint("127.0.0.1", port);
-        client->set_reconnect(0, 200);
-        client->set_heartbeat(10000, "HB\n");
-        client->set_recv_timeout(30000);
-        client->set_matcher(make_line_matcher());
+        auto client = Client::Create(pool);
+        client->SetEndpoint("127.0.0.1", port);
+        client->SetReconnect(0, 200);
+        client->SetHeartbeat(10000, "HB\n");
+        client->SetRecvTimeout(30000);
+        client->SetMatcher(make_line_matcher());
         if (tls) {
-            tls_config tls_cfg;
+            TlsConfig tls_cfg;
             tls_cfg.enabled = true;
             tls_cfg.ca_file = ca_file;
             tls_cfg.server_name = "localhost";
             tls_cfg.verify_peer = true;
             tls_cfg.pin_tls12 = true;
-            client->set_tls_config(tls_cfg);
+            client->SetTlsConfig(tls_cfg);
         }
-        client->set_on_connected([&c] {
+        client->SetOnConnected([&c] {
             c.connects.fetch_add(1, std::memory_order_relaxed);
         });
-        client->set_on_connect_failed(
+        client->SetOnConnectFailed(
             [&c](const error_code&, bool) {
                 c.connect_failed.fetch_add(1, std::memory_order_relaxed);
             });
-        client->set_on_disconnected(
+        client->SetOnDisconnected(
             [&c](const error_code&, bool) {
                 c.disconnects.fetch_add(1, std::memory_order_relaxed);
             });
-        client->set_on_data(
+        client->SetOnData(
             [&c](const std::uint8_t*, std::size_t n) -> std::int32_t {
                 c.recv_lines.fetch_add(1, std::memory_order_relaxed);
                 c.recv_bytes.fetch_add(n, std::memory_order_relaxed);
                 return static_cast<std::int32_t>(n);
             });
-        client->start();
+        client->Start();
         clients.push_back(std::move(client));
     }
 
@@ -184,7 +184,7 @@ int main(int argc, char** argv) {
             const auto id = seq.fetch_add(1, std::memory_order_relaxed);
             std::string msg = "M" + std::to_string(id) + " " + body + "\n";
             for (auto& client : clients) {
-                if (client->send(msg))
+                if (client->Send(msg))
                     c.sent.fetch_add(1, std::memory_order_relaxed);
             }
             std::this_thread::sleep_for(5ms);
@@ -222,7 +222,7 @@ int main(int argc, char** argv) {
 
     int connected_now = 0;
     for (auto& client : clients) {
-        if (client->is_connected())
+        if (client->IsConnected())
             ++connected_now;
     }
 
@@ -245,10 +245,10 @@ int main(int argc, char** argv) {
         clients_n);
 
     for (auto& client : clients)
-        client->stop();
-    server->stop();
+        client->Stop();
+    server->Stop();
     std::this_thread::sleep_for(300ms);
-    pool.stop();
+    pool.Stop();
 
     // 校验：至少两个连接全程在线、收到过回显、服务端确实处理过流量。
     const bool ok = clients_n >= 2 && connected_now == clients_n &&

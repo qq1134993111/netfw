@@ -20,39 +20,39 @@ namespace netfw {
 // 串行化了会话的内部状态。如果将来从多个线程 run 同一个 io_context
 // （或添加第二次 run() 调用），Session 的无锁状态假设就会被打破——
 // 届时必须重新引入会话级串行化（strand 或 mutex）。
-class io_context_pool {
+class IoContextPool {
 public:
-    explicit io_context_pool(std::size_t threads = 0); // 0 -> hardware_concurrency
-    ~io_context_pool();
+    explicit IoContextPool(std::size_t threads = 0); // 0 -> hardware_concurrency
+    ~IoContextPool();
 
-    io_context_pool(const io_context_pool&) = delete;
-    io_context_pool& operator=(const io_context_pool&) = delete;
+    IoContextPool(const IoContextPool&) = delete;
+    IoContextPool& operator=(const IoContextPool&) = delete;
 
     // 启动全部工作线程（已在运行则不做任何事）。
-    void start();
+    void Start();
 
-    // 停止全部 io_context 并 join 线程。可以再次调用 start()。
-    void stop();
+    // 停止全部 io_context 并 join 线程。可以再次调用 Start()。
+    void Stop();
 
-    bool running() const { return running_.load(); }
+    bool Running() const { return running_.load(); }
 
-    std::size_t size() const { return contexts_.size(); }
+    std::size_t Size() const { return contexts_.size(); }
 
     // 轮询选取下一个 io_context。
-    net::io_context& next();
-    std::size_t next_index();
+    net::io_context& Next();
+    std::size_t NextIndex();
 
-    net::io_context& at(std::size_t index);
+    net::io_context& At(std::size_t index);
 
 private:
     // 池内 io_context 的包装：把 execution_context 的 protected
-    // shutdown() / destroy() 提升为 public，供 ~io_context_pool 做两阶段
+    // shutdown() / destroy() 提升为 public，供 ~IoContextPool 做两阶段
     // 销毁（见 io_context_pool.cpp）。直接按容器顺序逐个析构 io_context 是
     // 不安全的：~io_context 是"shutdown（销毁队列中的 handler）+ destroy
     // （释放 service）"，而队列里的 handler 可能持有 Server/Client 在析构时
     // post 出来的清理任务（acceptor、定时器、resolver、会话）——那些 asio
     // 对象可能属于另一个已经被销毁的上下文，析构时就会访问已释放的 service。
-    class pool_context : public net::io_context {
+    class PoolContext : public net::io_context {
     public:
         using net::io_context::shutdown;
         using net::io_context::destroy;
@@ -63,9 +63,9 @@ private:
     // 调用点重新抛出），因此 run() 在这里可能抛异常。捕获并记录日志，
     // 避免单个坏 handler 终止整个进程，然后继续运行——除非在展开栈期间
     // 池已被停止。
-    void run_context(net::io_context& ctx);
+    void RunContext(net::io_context& ctx);
 
-    std::vector<std::unique_ptr<pool_context>> contexts_;
+    std::vector<std::unique_ptr<PoolContext>> contexts_;
     // work guard 保持每个 io_context 存活（否则没有待处理任务时 run()
     // 会立即返回，工作线程随之退出）。
 #if defined(NETFW_BOOST_ASIO_162)

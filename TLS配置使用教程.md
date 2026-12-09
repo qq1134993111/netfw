@@ -2,7 +2,7 @@
 
 本文说明如何在 `netfw` 中配置 TLS 客户端与服务端，覆盖单向 TLS、双向 TLS（mTLS）、
 证书主机名校验、TLS 版本策略，以及常见排错方法。所有配置均以项目当前实现为准
-（见 `include/netfw/socket_options.hpp`、`src/socket_options.cpp`、`src/session.cpp`
+（见 `include/netfw/socket_options.hpp`、`src/socket_options.cpp`、`src/Session.cpp`
 与 `examples/tls_*`）。
 
 > 代码中的编译期宏是 **`NETFW_HAS_TLS`**；CMake 侧选项是 `NETFW_WITH_TLS`
@@ -65,7 +65,7 @@ openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
 
 ```cpp
 netfw::io_context_pool pool(2);
-pool.start();
+pool.Start();
 
 auto server = netfw::Server::create(pool);
 
@@ -74,52 +74,52 @@ tls.enabled    = true;
 tls.cert_file  = "server.crt";
 tls.key_file   = "server.key";
 tls.verify_peer = false;   // 不要求客户端证书（单向 TLS）
-server->set_tls_config(tls);
+server->SetTlsConfig(tls);
 
-server->set_on_tls_handshake([](const netfw::error_code& ec,
+server->SetOnTlsHandshake([](const netfw::error_code& ec,
                                const netfw::session_ptr& s) {
     // 握手失败时 ec 非 0；此回调后失败会话不会进入 on_connect
 });
 
-server->set_on_connect([](const netfw::session_ptr& s) {
-    s->set_on_data([](const netfw::session_ptr& sess,
+server->SetOnConnect([](const netfw::session_ptr& s) {
+    s->SetOnData([](const netfw::session_ptr& sess,
                       const std::uint8_t* d, std::size_t n) -> std::int32_t {
-        sess->send(d, n);              // 业务只在握手成功后开始
+        sess->Send(d, n);              // 业务只在握手成功后开始
         return static_cast<std::int32_t>(n);
     });
 });
 
-server->listen("0.0.0.0", 9443);
+server->Listen("0.0.0.0", 9443);
 ```
 
-> `set_tls_config` 必须在 `listen()` 之前调用。
+> `SetTlsConfig` 必须在 `Listen()` 之前调用。
 
 ### 3.2 客户端
 
 ```cpp
 auto client = netfw::Client::create(pool);
-client->set_endpoint("127.0.0.1", 9443);
+client->SetEndpoint("127.0.0.1", 9443);
 
 netfw::tls_config tls;
 tls.enabled     = true;
 tls.ca_file     = "ca.crt";        // 信任锚：校验服务端证书链
 tls.verify_peer = true;            // 强烈建议保持 true
 tls.server_name = "localhost";     // 必须与证书 SAN/CN 匹配，不能填 IP（除非证书 SAN 含 IP）
-client->set_tls_config(tls);
+client->SetTlsConfig(tls);
 
-client->set_on_connected([] { /* TCP + TLS 握手均成功 */ });
-client->set_on_connect_failed([](const netfw::error_code& ec, bool will_retry) {
+client->SetOnConnected([] { /* TCP + TLS 握手均成功 */ });
+client->SetOnConnectFailed([](const netfw::error_code& ec, bool will_retry) {
     // 链校验失败、主机名不匹配、握手失败都走这里
 });
-client->set_on_data([](const std::uint8_t* d, std::size_t n) -> std::int32_t {
+client->SetOnData([](const std::uint8_t* d, std::size_t n) -> std::int32_t {
     // 收到业务数据
     return static_cast<std::int32_t>(n);
 });
 
-client->start();   // 配置必须在 start() 之前设置
+client->Start();   // 配置必须在 Start() 之前设置
 ```
 
-> `set_tls_config` 必须在 `start()` 之前调用。`on_connected` 只在握手成功后触发。
+> `SetTlsConfig` 必须在 `Start()` 之前调用。`on_connected` 只在握手成功后触发。
 
 ---
 
@@ -133,7 +133,7 @@ st.cert_file   = "server.crt";
 st.key_file    = "server.key";
 st.verify_peer = true;             // 服务端必须为 true
 st.ca_file     = "client_ca.crt";  // 签发客户端证书的 CA（信任锚）
-server->set_tls_config(st);
+server->SetTlsConfig(st);
 
 // 客户端：提供自己的证书
 netfw::tls_config ct;
@@ -143,7 +143,7 @@ ct.verify_peer = true;
 ct.server_name = "localhost";
 ct.cert_file   = "client.crt";     // 与 key_file 成对
 ct.key_file    = "client.key";
-client->set_tls_config(ct);
+client->SetTlsConfig(ct);
 ```
 
 > **⚠️ 服务端 `verify_peer=true` 的准确语义**
@@ -168,7 +168,7 @@ st.key_file    = "server.key";
 st.verify_peer = true;
 st.ca_files    = {"ca-a.pem", "ca-b.pem", "ca-c.pem"};  // 三把 CA 都信任
 // 也可以混用：st.ca_file = "ca-extra.pem";  // 同样会被加载
-server->set_tls_config(st);
+server->SetTlsConfig(st);
 ```
 
 语义约定：
@@ -223,11 +223,11 @@ server->set_tls_config(st);
 **客户端**：`on_connected`（TCP + 握手均成功）或 `on_connect_failed(ec, will_retry)`
 （含握手失败）→ `on_data` / `on_disconnected`。
 
-- `Client` 配置在 `start()` 前设置；`stop()` 保留配置，可再次 `start()`。
-- `Server` 配置在 `listen()` 前设置；`stop()` 保留配置，可再次 `listen()`。
+- `Client` 配置在 `Start()` 前设置；`Stop()` 保留配置，可再次 `Start()`。
+- `Server` 配置在 `Listen()` 前设置；`Stop()` 保留配置，可再次 `Listen()`。
 - 回调一律以 `weak_ptr` 捕获会话，不会延长会话生命周期；用户侧的捕获对象
   （如计数用的 `Events`）若被异步回调引用，请使用 `shared_ptr` 捕获，
-  避免 `stop()` 后 io 线程访问已销毁对象。
+  避免 `Stop()` 后 io 线程访问已销毁对象。
 
 ---
 
@@ -246,7 +246,7 @@ server->set_tls_config(st);
 排查时建议注册日志输出：
 
 ```cpp
-netfw::set_logger([](netfw::LogLevel lv, const std::string& msg,
+netfw::SetLogger([](netfw::LogLevel lv, const std::string& msg,
                      const char* filename, const char* func, uint32_t line) {
     std::cerr << "[" << netfw::log_level_name(lv) << "] "
               << filename << ':' << line << " (" << func << "): "
@@ -256,7 +256,7 @@ netfw::set_logger([](netfw::LogLevel lv, const std::string& msg,
 
 注册 logger 后可以看到框架输出的三类诊断日志：
 
-- **参数摘要（Debug）**：每次调用 `socket_options::apply` 输出一行 socket 选项
+- **参数摘要（Debug）**：每次调用 `socket_options::Apply` 输出一行 socket 选项
   （缓冲区大小、nodelay、keepalive 各参数）；每次调用 `tls_config::make_context`
   输出一行 TLS 配置（`verify_peer`、`pin_tls12`、`server_name`、`ca_file`、
   `ca_files`、`cert_file`、`key_file`）。默认不装 logger 时调试级别不输出，

@@ -27,24 +27,24 @@ int main(int argc, char** argv) {
     const std::uint16_t port =
         argc > 3 ? static_cast<std::uint16_t>(std::atoi(argv[3])) : 9443;
 
-    netfw::set_logger([](netfw::LogLevel level, const std::string& msg,
+    netfw::SetLogger([](netfw::LogLevel level, const std::string& msg,
                          const char* filename, const char* func,
                          uint32_t line) {
-        std::cout << "[" << netfw::log_level_name(level) << "] "
+        std::cout << "[" << netfw::LogLevelName(level) << "] "
                   << filename << ':' << line << " (" << func << "): "
                   << msg << std::endl;
     });
 
-    netfw::io_context_pool pool(2);
-    pool.start();
+    netfw::IoContextPool pool(2);
+    pool.Start();
 
-    auto server = netfw::Server::create(pool);
+    auto server = netfw::Server::Create(pool);
 
-    netfw::tls_config tls;
+    netfw::TlsConfig tls;
     tls.enabled = true;
     tls.cert_file = cert;
     tls.key_file = key;
-    // 默认开启对端证书校验（与 tls_config 默认值 verify_peer=true 一致），
+    // 默认开启对端证书校验（与 TlsConfig 默认值 verify_peer=true 一致），
     // 避免示例被当作"匿名 TLS"模板复制进产品。需要双向 TLS 时追加第三个
     // 参数 ca_file，服务端会用它校验客户端证书链：
     //   tls_echo_server <cert.pem> <key.pem> [port] [ca_file]
@@ -58,33 +58,33 @@ int main(int argc, char** argv) {
         std::cout << "note: no ca_file given; server does not verify client "
                      "certificates (pass a 4th arg for mTLS)" << std::endl;
     }
-    server->set_tls_config(tls);
+    server->SetTlsConfig(tls);
 
-    server->set_on_accept([&](const netfw::session_ptr& session) {
-        std::cout << "accepted session " << session->id() << " (TLS pending)"
+    server->SetOnAccept([&](const netfw::session_ptr& session) {
+        std::cout << "accepted session " << session->Id() << " (TLS pending)"
                   << std::endl;
     });
-    server->set_on_tls_handshake([](const netfw::error_code& ec,
+    server->SetOnTlsHandshake([](const netfw::error_code& ec,
                                    const netfw::session_ptr& s) {
-        std::cout << "session " << s->id() << " TLS handshake "
+        std::cout << "session " << s->Id() << " TLS handshake "
                   << (ec ? "FAILED: " + ec.message() : "OK") << std::endl;
     });
-    server->set_on_connect([&](const netfw::session_ptr& s) {
-        std::cout << "session " << s->id() << " ready" << std::endl;
-        s->set_on_data(
+    server->SetOnConnect([&](const netfw::session_ptr& s) {
+        std::cout << "session " << s->Id() << " ready" << std::endl;
+        s->SetOnData(
             [](const netfw::session_ptr& sess, const std::uint8_t* data,
                std::size_t len) -> std::int32_t {
-                sess->send(data, len); // 回显
+                sess->Send(data, len); // 回显
                 return static_cast<std::int32_t>(len);
             });
     });
-    server->set_on_close([](const netfw::error_code& ec,
+    server->SetOnClose([](const netfw::error_code& ec,
                            const netfw::session_ptr& s) {
-        std::cout << "session " << s->id() << " closed: "
+        std::cout << "session " << s->Id() << " closed: "
                   << (ec ? ec.message() : std::string("ok")) << std::endl;
     });
 
-    if (!server->listen("0.0.0.0", port)) {
+    if (!server->Listen("0.0.0.0", port)) {
         std::cerr << "listen failed on port " << port << std::endl;
         return 1;
     }

@@ -13,9 +13,9 @@
       ## 1. 核心架构与基础设施
 
       ### 1.1 `io_context` 线程池
-      - 实现一个 `io_context_pool`，内部维护多个线程，每个线程运行一个独立的 `asio::io_context`。
+      - 实现一个 `IoContextPool`，内部维护多个线程，每个线程运行一个独立的 `asio::io_context`。
       - 客户端和服务端的网络 IO 任务均通过该池分配 `io_context` 执行，实现线程复用与负载均衡。
-      - 提供启动 (`run`) 和停止 (`stop`) 接口。
+      - 提供启动 (`run`) 和停止 (`Stop`) 接口。
 
       ### 1.2 Asio 兼容层与 TLS 能力检测
       - **多版本支持**：必须兼容 独立 Asio (`asio::`)、Boost.Asio 1.62 (`boost::asio::`) 以及 新版 Boost.Asio。通过统一的命名空间别名（如 `namespace net = ...`）和宏封装屏蔽底层 API 差异。
@@ -29,7 +29,7 @@
       - 提供全局或实例级别的日志回调接口：
         ```cpp
         enum class LogLevel { DEBUG, INFO, WARN, ERROR };
-        void set_logger(std::function<void(LogLevel level, const std::string& msg,
+        void SetLogger(std::function<void(LogLevel level, const std::string& msg,
                                            const char* filename, const char* func,
                                            uint32_t line)> logger);
         ```
@@ -45,10 +45,10 @@
       ```
 
       **`Session` 对象需具备以下能力：**
-      - **数据发送**：`bool send(const void* data, size_t len);` / `bool send(std::string data);` (内部维护异步发送队列，保证线程安全)。
-      - **连接控制**：`void close();` (主动关闭连接，取消所有未完成的异步操作)。
+      - **数据发送**：`bool Send(const void* data, size_t len);` / `bool Send(std::string data);` (内部维护异步发送队列，保证线程安全)。
+      - **连接控制**：`void Close();` (主动关闭连接，取消所有未完成的异步操作)。
       - **信息获取**：获取远端 IP/Port、本地 IP/Port、是否 TLS、当前连接状态等。
-      - **上下文绑定**：支持绑定用户自定义上下文 `void set_user_data(void*)` 和 `void* user_data()`。
+      - **上下文绑定**：支持绑定用户自定义上下文 `void SetUserData(void*)` 和 `void* UserData()`。
       - 会话管理:服务端有专门的会话管理类
       
       ---
@@ -58,7 +58,7 @@
       统一使用 `on_data` 回调处理接收到的数据，摒弃复杂的解码器接口，通过**返回值**控制底层 `streambuf` 的消费行为。
       
       ### 3.1 回调签名
-      - **服务端**：`std::function<int32_t(const session_ptr& session, const uint8_t* data, size_t len)>`
+      - **服务端**：`std::function<int32_t(const session_ptr& Session, const uint8_t* data, size_t len)>`
       - **客户端**：`std::function<int32_t(const uint8_t* data, size_t len)>` 
       
       ### 3.2 返回值语义 (至关重要)
@@ -85,29 +85,29 @@
       ### 3.4 `streambuf` 内存收缩优化
       - 当接收到超大消息导致 `streambuf` 内存剧增后，如果后续收到消息较小，就应该收缩内存。
       - 比如收到的消息大小达到阈值后，后续连续N条消息都没有再达到阈值就收缩。这个阈值和消息数目都可以从外部设置。
-      - **默认关闭**：不显式设置收缩策略时不会收缩；需要时用 `Session::set_shrink_policy()` / `Client::set_shrink_policy()` / `SessionManager::set_default_shrink_policy()` 启用。
+      - **默认关闭**：不显式设置收缩策略时不会收缩；需要时用 `Session::SetShrinkPolicy()` / `Client::SetShrinkPolicy()` / `SessionManager::SetDefaultShrinkPolicy()` 启用。
       
       ---
       
       ## 4. 客户端设计与回调
       
       ### 4.1 客户端生命周期管理
-      - 提供 `start()` 和 `stop()` 接口，支持**多次启停**。
-      - **`start()`**：
+      - 提供 `Start()` 和 `Stop()` 接口，支持**多次启停**。
+      - **`Start()`**：
         - 初始化客户端资源。
         - 启动连接流程（若配置了自动连接）。
         - 启动心跳、超时等定时器。
-      - **`stop()`**：
+      - **`Stop()`**：
         - 停止客户端，关闭当前连接。
         - 取消重连、心跳、超时定时器。
-        - 释放资源，但保留配置，允许再次调用 `start()`。
-      - **主动停止行为**：调用 `stop()` 后，触发 `on_disconnected(ec=operation_aborted, will_reconnect=false)`，且不再自动重连。
+        - 释放资源，但保留配置，允许再次调用 `Start()`。
+      - **主动停止行为**：调用 `Stop()` 后，触发 `on_disconnected(ec=operation_aborted, will_reconnect=false)`，且不再自动重连。
       
       ### 4.2 连接与重连机制
       - 支持域名解析、IPv4/IPv6 直连，支持连接超时设置。
       - **重连接口**：
         ```cpp
-        void set_reconnect(
+        void SetReconnect(
             int max_reconnect_attempts, 
             int reconnect_interval_ms,
             std::function<std::pair<bool, int>(int current, int max, int default_wait_ms)> fn = {}
@@ -115,7 +115,7 @@
         ```
         - 若 `fn` 为空：按固定间隔和最大次数重连。
         - 若 `fn` 存在：每次重连前调用。返回 `<bool, int>`，`bool` 决定是否继续重连，`int` 决定本次实际等待的毫秒数（支持动态退避）。
-        - **注意**：若是外部主动调用 `stop()` 或 `close()`，则**禁止**触发自动重连。
+        - **注意**：若是外部主动调用 `Stop()` 或 `Close()`，则**禁止**触发自动重连。
       
       ### 4.3 客户端状态回调 (3 个核心回调)
       1. **`on_connected` (连接成功)**
@@ -126,41 +126,41 @@
          - **签名**：`std::function<void(const error_code& ec, bool will_reconnect)>`
          - **语义**：`will_reconnect == true` 表示还会继续重连；`false` 表示彻底放弃。
       3. **`on_disconnected` (连接后断开)**
-         - **触发时机**：**曾经连接成功**，但后来链路断开（对端关闭、网络异常、接收超时、本地主动 `stop()`）。
+         - **触发时机**：**曾经连接成功**，但后来链路断开（对端关闭、网络异常、接收超时、本地主动 `Stop()`）。
          - **签名**：`std::function<void(const error_code& ec, bool will_reconnect)>`
          - **语义**：`will_reconnect == true` 表示准备重连；`false` 表示不再重连（如主动停止或重连耗尽）。
       
       ### 4.4 心跳机制
       - **心跳接口**：
         ```cpp
-        void set_heartbeat(
+        void SetHeartbeat(
             int heartbeat_interval_ms, 
-            std::string heartbeat_content, 
+            std::string HeartbeatContent,
             std::function<std::string(void*)> fn = {}
         );
         ```
-        - `interval_ms > 0` 时启用定时器。优先调用 `fn(user_data)` 获取动态心跳内容；若 `fn` 为空，则发送固定的 `heartbeat_content`。
+        - `interval_ms > 0` 时启用定时器。优先调用 `fn(UserData)` 获取动态心跳内容；若 `fn` 为空，则发送固定的 `HeartbeatContent`。
       
       ---
       
       ## 5. 服务端设计与回调
       
       ### 5.1 监听与多线程
-      - 支持监听指定地址/端口（IPv4/IPv6）。新连接 Accept 后，将其分配到 `io_context_pool` 中的某个 `io_context` 运行其 `Session`。
+      - 支持监听指定地址/端口（IPv4/IPv6）。新连接 Accept 后，将其分配到 `IoContextPool` 中的某个 `io_context` 运行其 `Session`。
       
       ### 5.2 服务端生命周期回调 (4 个核心回调)
       1. **`on_accept` (连接到来)**
          - **触发时机**：TCP Accept 成功。对 TLS 而言，此时尚未握手。
-         - **签名**：`std::function<void(const session_ptr& session)>`
+         - **签名**：`std::function<void(const session_ptr& Session)>`
       2. **`on_tls_handshake` (TLS 握手结果)**
          - **触发时机**：仅 TLS 模式触发。`ec == success` 表示成功，否则表示失败。
-         - **签名**：`std::function<void(const error_code& ec, const session_ptr& session)>`
+         - **签名**：`std::function<void(const error_code& ec, const session_ptr& Session)>`
       3. **`on_connect` (最终连接成功)**
          - **触发时机**：普通 TCP 在 `on_accept` 后触发；TLS 在 `on_tls_handshake` 成功后触发。触发后连接进入业务可用状态。
-         - **签名**：`std::function<void(const session_ptr& session)>`
+         - **签名**：`std::function<void(const session_ptr& Session)>`
       4. **`on_close` (连接关闭)**
          - **触发时机**：连接彻底关闭（主动关闭、超时、对端断开、TLS握手失败、解码错误等）。
-         - **签名**：`std::function<void(const error_code& ec, const session_ptr& session)>`
+         - **签名**：`std::function<void(const error_code& ec, const session_ptr& Session)>`
       
       ### 5.3 会话管理
       - 支持全局配置默认的心跳、超时、Socket 选项，也支持针对单个 `session_ptr` 进行覆盖设置。支持主动关闭指定 `session_ptr`。
@@ -179,9 +179,9 @@
       ## 7. 线程安全与生命周期约束
       
       1. **异步串行化**：同一个 `Session` 内部的读、写、定时器操作必须绑定到同一个 `io_context`（或使用 `strand`），避免并发竞争。
-      2. **生命周期管理**：使用 `shared_ptr` 和 `weak_ptr` 结合 Asio 的异步回调机制，确保在 `Session` 销毁后，不会触发悬空回调。`Server` / `Client` 本身也必须由 `std::shared_ptr` 持有，只能通过 `Server::create()` / `Client::create()` 工厂创建（构造函数私有），客户端的目标地址用 `set_endpoint(host, port)` 在 `start()` 前配置：它们的异步回调只持 `weak_ptr`，最后一个 `shared_ptr` 释放时对象析构，并把 acceptor、定时器、resolver、会话的清理 post 回各自所属的 `io_context`。
-      3. **安全关闭**：调用 `close()` 或 `stop()` 时，必须取消所有关联的 `async_read`, `async_write`, `timer` 操作。
-      4. **回调引用环**：用户回调保存在 `Client` / `Server` / `Session` 对象内部；按值捕获对象自身的 `shared_ptr` 会形成引用环，使对象永不析构（`stop()` 也不能打破）。推荐用 `weak_ptr` 捕获；已经形成环的，可以在对象停止后用 `clear_callbacks()` 断开（该方法不新增锁）。
+      2. **生命周期管理**：使用 `shared_ptr` 和 `weak_ptr` 结合 Asio 的异步回调机制，确保在 `Session` 销毁后，不会触发悬空回调。`Server` / `Client` 本身也必须由 `std::shared_ptr` 持有，只能通过 `Server::Create()` / `Client::Create()` 工厂创建（构造函数私有），客户端的目标地址用 `SetEndpoint(host, port)` 在 `Start()` 前配置：它们的异步回调只持 `weak_ptr`，最后一个 `shared_ptr` 释放时对象析构，并把 acceptor、定时器、resolver、会话的清理 post 回各自所属的 `io_context`。
+      3. **安全关闭**：调用 `Close()` 或 `Stop()` 时，必须取消所有关联的 `async_read`, `async_write`, `timer` 操作。
+      4. **回调引用环**：用户回调保存在 `Client` / `Server` / `Session` 对象内部；按值捕获对象自身的 `shared_ptr` 会形成引用环，使对象永不析构（`Stop()` 也不能打破）。推荐用 `weak_ptr` 捕获；已经形成环的，可以在对象停止后用 `ClearCallbacks()` 断开（该方法不新增锁）。
       
       ---
       

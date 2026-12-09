@@ -25,7 +25,7 @@ namespace netfw {
 
 namespace {
 
-// 单选项应用失败：记 WARN 并返回 false，由 apply() 汇总结果。
+// 单选项应用失败：记 WARN 并返回 false，由 Apply() 汇总结果。
 bool set_or_warn(net::ip::tcp::socket& socket, const net::socket_base::receive_buffer_size& so) {
     net::error_code ec;
     socket.set_option(so, ec);
@@ -48,15 +48,15 @@ bool set_or_warn(net::ip::tcp::socket& socket, const net::socket_base::send_buff
 
 } // namespace
 
-bool socket_options::apply(net::ip::tcp::socket& socket, const socket_options& opts) {
+bool SocketOptions::Apply(net::ip::tcp::socket& socket, const SocketOptions& opts) {
     using net::socket_base;
     bool ok = true;
 
-    // 参数摘要：一次 apply 记一行，便于对照"配置了什么"与"哪里失败"。
-    // 每个连接都会调用 apply，故用 Debug：默认 logger 不输出，只有安装
+    // 参数摘要：一次 Apply 记一行，便于对照"配置了什么"与"哪里失败"。
+    // 每个连接都会调用 Apply，故用 Debug：默认 logger 不输出，只有安装
     // 了自定义 logger 的应用才会看到，避免常规运行刷屏。
     // 后续每个具体选项的失败仍单独记 WARN。
-    NETFW_LOG(LogLevel::Debug, "socket_options::apply: recv_buffer_size="
+    NETFW_LOG(LogLevel::Debug, "SocketOptions::Apply: recv_buffer_size="
         << opts.recv_buffer_size << " send_buffer_size=" << opts.send_buffer_size
         << " tcp_nodelay=" << (opts.tcp_nodelay ? 1 : 0)
         << " keep_alive=" << (opts.keep_alive ? 1 : 0)
@@ -133,7 +133,7 @@ bool socket_options::apply(net::ip::tcp::socket& socket, const socket_options& o
 namespace {
 
 // 跨平台 ASCII 大小写无关比较（主机名按 RFC 6125 大小写不敏感）。
-int hostname_icmp(const char* a, const char* b) {
+int HostnameIcmp(const char* a, const char* b) {
 #ifdef _WIN32
     return _stricmp(a, b);
 #else
@@ -144,7 +144,7 @@ int hostname_icmp(const char* a, const char* b) {
 // 检查证书是否匹配期望主机名（SAN dNSName 优先，回退 CN）。
 // 通配符证书：仅支持 "*." 前缀匹配单级标签（如 *.example.com 匹配
 // a.example.com，不匹配 a.b.example.com）。
-bool check_cert_hostname(X509* cert, const std::string& expected) {
+bool CheckCertHostname(X509* cert, const std::string& expected) {
     if (expected.empty() || !cert)
         return false;
 
@@ -168,7 +168,7 @@ bool check_cert_hostname(X509* cert, const std::string& expected) {
             std::string dns(reinterpret_cast<const char*>(ascii),
                             static_cast<std::size_t>(len));
             if (dns.size() == expected.size() &&
-                hostname_icmp(dns.c_str(), expected.c_str()) == 0) {
+                HostnameIcmp(dns.c_str(), expected.c_str()) == 0) {
                 matched = true;
                 break;
             }
@@ -208,7 +208,7 @@ bool check_cert_hostname(X509* cert, const std::string& expected) {
             if (n > 0) {
                 cn[n] = '\0';
                 if (std::string(cn).size() == expected.size() &&
-                    hostname_icmp(cn, expected.c_str()) == 0)
+                    HostnameIcmp(cn, expected.c_str()) == 0)
                     matched = true;
             }
         }
@@ -222,7 +222,7 @@ bool check_cert_hostname(X509* cert, const std::string& expected) {
 }
 
 // 记录一个配置文件路径的可用性。仅是诊断：真正加载失败仍由 asio 记
-// ERROR 并让 make_context 返回 nullptr（fail-closed），这里不改变控制流。
+// ERROR 并让 MakeContext 返回 nullptr（Fail-closed），这里不改变控制流。
 // consequence 用自然语言说明缺失后会发生什么，便于从日志直接定位配置问题。
 void warn_if_config_file_missing(const char* field, const std::string& path,
                                  const char* consequence) {
@@ -231,19 +231,19 @@ void warn_if_config_file_missing(const char* field, const std::string& path,
     std::error_code ec;
     const bool exists = std::filesystem::exists(path, ec);
     if (ec) {
-        NETFW_LOG(LogLevel::Warn, "tls_config." << field << ": cannot stat '"
+        NETFW_LOG(LogLevel::Warn, "TlsConfig." << field << ": cannot stat '"
             << path << "': " << ec.message() << " - " << consequence);
     } else if (!exists) {
-        NETFW_LOG(LogLevel::Warn, "tls_config." << field
+        NETFW_LOG(LogLevel::Warn, "TlsConfig." << field
             << ": file does not exist: '" << path << "' - " << consequence);
     }
 }
 
 } // namespace
 
-std::unique_ptr<net::ssl::context> tls_config::make_context(
+std::unique_ptr<net::ssl::context> TlsConfig::MakeContext(
     net::ssl::context::method side) const {
-    // 参数摘要：一次 make_context 记一行，列出全部配置字段与文件路径。
+    // 参数摘要：一次 MakeContext 记一行，列出全部配置字段与文件路径。
     // 用 Debug 避免常规运行刷屏；文件缺失另记 WARN（含后果说明），
     // 具体加载失败仍记 ERROR——这两类异常在默认日志级别下也可见。
     std::string ca_files_str;
@@ -252,7 +252,7 @@ std::unique_ptr<net::ssl::context> tls_config::make_context(
             ca_files_str += ", ";
         ca_files_str += "'" + f + "'";
     }
-    NETFW_LOG(LogLevel::Debug, "tls_config::make_context: method="
+    NETFW_LOG(LogLevel::Debug, "TlsConfig::MakeContext: method="
         << static_cast<int>(side) << " enabled=" << (enabled ? 1 : 0)
         << " verify_peer=" << (verify_peer ? 1 : 0)
         << " pin_tls12=" << (pin_tls12 ? 1 : 0)
@@ -263,14 +263,14 @@ std::unique_ptr<net::ssl::context> tls_config::make_context(
         << " key_file='" << key_file << "'");
 
     warn_if_config_file_missing("ca_file", ca_file,
-        "no trust anchor for peer verification; verified peers will fail");
+        "no trust anchor for peer verification; verified peers will Fail");
     for (const auto& f : ca_files)
         warn_if_config_file_missing("ca_files[]", f,
-            "no trust anchor for peer verification; verified peers will fail");
+            "no trust anchor for peer verification; verified peers will Fail");
     warn_if_config_file_missing("cert_file", cert_file,
-        "local certificate chain cannot be presented; handshake will fail");
+        "local certificate chain cannot be presented; handshake will Fail");
     warn_if_config_file_missing("key_file", key_file,
-        "local private key cannot be loaded; handshake will fail");
+        "local private key cannot be loaded; handshake will Fail");
 
     auto ctx = std::make_unique<net::ssl::context>(side);
     net::error_code ec;
@@ -295,7 +295,7 @@ std::unique_ptr<net::ssl::context> tls_config::make_context(
         // 信任锚加载：ca_file（单值，向后兼容）+ ca_files（多值）。
         // SSL_CTX_load_verify_locations 每次调用把文件中的证书追加到
         // X509_STORE，多次调用累积，等价于一个含所有 CA 的 bundle。
-        // 空路径跳过；任一文件失败即 fail-closed（不静默降级信任集）。
+        // 空路径跳过；任一文件失败即 Fail-closed（不静默降级信任集）。
         auto load_ca_file = [&](const std::string& path) -> bool {
             if (path.empty())
                 return true;
@@ -317,7 +317,7 @@ std::unique_ptr<net::ssl::context> tls_config::make_context(
             // cert/key 必须成对；只设一个时直接报错，避免后续错误指向空文件名。
             if (cert_file.empty() || key_file.empty()) {
                 NETFW_LOG(LogLevel::Error,
-                    "tls_config: cert_file and key_file must be set "
+                    "TlsConfig: cert_file and key_file must be set "
                     "together (cert_file=" << cert_file << ", key_file="
                     << key_file << ")");
                 return nullptr;
@@ -349,7 +349,7 @@ std::unique_ptr<net::ssl::context> tls_config::make_context(
                     X509* cert = X509_STORE_CTX_get0_cert(store);
                     if (!cert)
                         return false;
-                    return check_cert_hostname(cert, expected);
+                    return CheckCertHostname(cert, expected);
                 },
                 ec);
             if (ec) {
@@ -359,9 +359,9 @@ std::unique_ptr<net::ssl::context> tls_config::make_context(
             }
         } else if (verify_peer) {
             NETFW_LOG(LogLevel::Warn,
-                "tls_config::server_name is empty while verify_peer=true: "
+                "TlsConfig::server_name is empty while verify_peer=true: "
                 "peer certificate identity will NOT be hostname-checked. "
-                "Set server_name to bind the certificate to a host.");
+                "Set server_name to Bind the certificate to a host.");
         }
     } catch (const std::exception& e) {
         NETFW_LOG(LogLevel::Error, "tls context setup exception: " << e.what());

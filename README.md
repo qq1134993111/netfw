@@ -11,11 +11,11 @@ C++17 网络框架。它在 [Asio](https://www.asio.dev/)（standalone 或 Boost
 
 - **io_context 线程池**：每个 `io_context` 由独立线程驱动，带 work guard，`run()` 不会因暂时无任务而提前退出；服务端 accept 后的会话以轮询（round-robin）方式分散到各线程。
 - **兼容层**：同一套代码可编译到 standalone Asio 或 Boost.Asio（1.62+）；TLS 能力（`NET_HAS_TLS`）在编译期自动探测 OpenSSL，找不到时**优雅降级**为纯 TCP。
-- **统一会话模型**：`Session` 以 `shared_ptr` 管理，线程安全发送队列、`close()`、连接信息 getters、`user_data`。
+- **统一会话模型**：`Session` 以 `shared_ptr` 管理，线程安全发送队列、`Close()`、连接信息 getters、`UserData`。
 - **两种解码模式**（设计文档 3.2 / 3.3）：
   - **流模式**：底层读到任意数据即触发 `on_data`，由用户通过返回值自行处理粘包/半包。
   - **包模式**：用户提供匹配函数，匹配到完整包后才触发 `on_data`。
-- **客户端**：`start()/stop()` 可重复循环；断线后按可定制策略自动重连；`stop()` 后不再自动重连；内置心跳与接收超时。
+- **客户端**：`Start()/Stop()` 可重复循环；断线后按可定制策略自动重连；`Stop()` 后不再自动重连；内置心跳与接收超时。
 - **服务端**：accept 轮询分发；`on_accept / on_tls_handshake / on_connect / on_close` 回调；`SessionManager` 提供全局默认配置 + 单会话覆盖。
 - **错误码**：直接使用 Asio 原生 `error_code`，不做二次包装。
 
@@ -26,23 +26,23 @@ C++17 网络框架。它在 [Asio](https://www.asio.dev/)（standalone 或 Boost
 ```
 include/netfw/
   compat.hpp             # 兼容层：standalone / boost 别名、NETFW_HAS_TLS、streambuf_const_iter
-  log.hpp                # 日志接口（set_logger、LogLevel、NETFW_LOG）
+  Log.hpp                # 日志接口（SetLogger、LogLevel、NETFW_LOG）
   io_context_pool.hpp    # io_context 线程池
-  socket_options.hpp     # TCP/TLS socket 选项、tls_config
-  session.hpp            # 会话（状态机、配置、TLS 装配、关闭流程）
+  socket_options.hpp     # TCP/TLS socket 选项、TlsConfig
+  Session.hpp            # 会话（状态机、配置、TLS 装配、关闭流程）
   session_manager.hpp    # 会话管理器
   client.hpp             # 客户端（生命周期、重连调度、回调）
-  server.hpp             # 服务端（listen/stop、SessionManager、握手分发）
+  server.hpp             # 服务端（Listen/Stop、SessionManager、握手分发）
   detail/
-    transport.hpp        # TCP/TLS 传输抽象（async_read_some / read_until / write / handshake）
-    timer_slot.hpp       # 单个 steady_timer 的轻量封装（模板 arm，无 std::function）
+    transport.hpp        # TCP/TLS 传输抽象（async_read_some / read_until / Write / handshake）
+    timer_slot.hpp       # 单个 steady_timer 的轻量封装（模板 Arm，无 std::function）
     send_queue.hpp        # 跨连接复用的发送队列
     recv_timeout.hpp     # 入站静默超时（接收看门狗）
     heartbeat.hpp        # 周期性心跳驱动
     shrink_policy.hpp    # streambuf 收缩策略（纯逻辑）
     reconnect_scheduler.hpp # 重连决策 + 等待定时器
     read_loop.hpp        # 读循环：stream/包模式、解码交付、半包、缓冲区收缩
-    write_pump.hpp       # 写循环：send_queue 排空 + 在飞缓冲
+    write_pump.hpp       # 写循环：SendQueue 排空 + 在飞缓冲
     accept_loop.hpp      # 服务端 accept/错误退避
     server_callbacks.hpp # 服务端回调集合（锁内复制、锁外调用）
     connect_flow.hpp     # 客户端一次连接尝试（resolve/open/connect/超时）
@@ -57,8 +57,8 @@ tests/test_cert.hpp      # 运行期自签证书生成（供 TLS 测试使用）
 
 对外仍是 `Session` / `Client` / `Server` 三个类；内部按"共享组件 + 协议家族组件"组合：
 
-- **共享（协议无关）**：`timer_slot`、`recv_timeout`、`heartbeat`、`shrink_policy`、`reconnect_policy`、`send_queue`、`session_manager`、`io_context_pool`。
-- **Stream 家族（TCP/TLS 共用）**：`read_loop`、`write_pump`、`transport`、`session_bootstrap`、`connect_flow`、`accept_loop`。TCP 与 TLS 在运行时由 `transport` 区分，不拆成两个编译期变体。
+- **共享（协议无关）**：`TimerSlot`、`RecvTimeout`、`Heartbeat`、`ShrinkPolicy`、`reconnect_policy`、`SendQueue`、`session_manager`、`IoContextPool`。
+- **Stream 家族（TCP/TLS 共用）**：`ReadLoop`、`WritePump`、`transport`、`SessionBootstrap`、`ConnectFlow`、`AcceptLoop`。TCP 与 TLS 在运行时由 `transport` 区分，不拆成两个编译期变体。
 - 以后接入 UDP 时新增 **Datagram 家族**（数据报读/写、peer endpoint），复用共享组件，不改动 Stream 家族。
 
 ---
@@ -114,12 +114,12 @@ cmake --build build --config Release -- /m
 #include "netfw/server.hpp"
 #include "netfw/log.hpp"
 
-netfw::io_context_pool pool(2);
-pool.start();
+netfw::IoContextPool pool(2);
+pool.Start();
 
 // Server/Client 必须由 std::shared_ptr 持有：异步回调只持 weak_ptr，
 // 最后一个 shared_ptr 释放时对象析构并异步清理 acceptor/会话。
-auto server = netfw::Server::create(pool);
+auto server = netfw::Server::Create(pool);
 
 // 包模式匹配器：遇到 '\n' 认为一个完整包结束
 auto line_matcher =
@@ -137,17 +137,17 @@ auto line_matcher =
         return std::make_pair(begin, false);
     };
 
-server->set_on_accept([&](const netfw::session_ptr& session) {
-    session->set_matcher(line_matcher);
-    session->set_on_data(
+server->SetOnAccept([&](const netfw::session_ptr& Session) {
+    Session->SetMatcher(line_matcher);
+    Session->SetOnData(
         [&](const netfw::session_ptr& s, const std::uint8_t* data,
             std::size_t len) -> std::int32_t {
-            s->send(data, len);                       // 原样回显
+            s->Send(data, len);                       // 原样回显
             return static_cast<std::int32_t>(len);    // 消费整包
         });
 });
 
-server->listen("0.0.0.0", 9000);
+server->Listen("0.0.0.0", 9000);
 ```
 
 ### Echo 客户端
@@ -155,24 +155,24 @@ server->listen("0.0.0.0", 9000);
 ```cpp
 #include "netfw/client.hpp"
 
-auto client = netfw::Client::create(pool);
-client->set_endpoint("127.0.0.1", 9000);   // 远端 host + port
+auto client = netfw::Client::Create(pool);
+client->SetEndpoint("127.0.0.1", 9000);   // 远端 host + port
 
-client->set_on_connected([] { /* 已连接 */ });
-client->set_on_disconnected([](const netfw::error_code& ec, bool will) {
+client->SetOnConnected([] { /* 已连接 */ });
+client->SetOnDisconnected([](const netfw::error_code& ec, bool will) {
     /* will == true 表示稍后会自动重连 */
 });
-client->set_on_data([](const std::uint8_t* data, std::size_t len) -> std::int32_t {
+client->SetOnData([](const std::uint8_t* data, std::size_t len) -> std::int32_t {
     return static_cast<std::int32_t>(len);
 });
 
-client->set_reconnect(0, 2000);   // 0 = 无限次，每 2s 重试
-client->set_heartbeat(30000, "ping");
-client->start();
+client->SetReconnect(0, 2000);   // 0 = 无限次，每 2s 重试
+client->SetHeartbeat(30000, "ping");
+client->Start();
 
-client->send("hello\n");
+client->Send("hello\n");
 // ...
-client->stop();   // 停止后不再自动重连
+client->Stop();   // 停止后不再自动重连
 ```
 
 完整可运行示例见 `examples/`（`tcp_echo_server.cpp`、`tcp_echo_client.cpp`、
@@ -186,9 +186,9 @@ client->stop();   // 停止后不再自动重连
 > 因此对象必须由 `shared_ptr` 持有，统一用工厂创建：
 >
 > ```cpp
-> auto server = netfw::Server::create(pool);
-> auto client = netfw::Client::create(pool);
-> client->set_endpoint("127.0.0.1", 9000);   // 连接目标
+> auto server = netfw::Server::Create(pool);
+> auto client = netfw::Client::Create(pool);
+> client->SetEndpoint("127.0.0.1", 9000);   // 连接目标
 > ```
 >
 > 两者的构造函数都是私有的，栈对象、`unique_ptr` 和裸 `new` 会直接编译
@@ -203,87 +203,87 @@ client->stop();   // 停止后不再自动重连
 
 ```cpp
 // 错误：client -> on_connected_ -> lambda -> shared_ptr<Client> -> client
-client->set_on_connected([client] { client->send("hi\n"); });
+client->SetOnConnected([client] { client->Send("hi\n"); });
 ```
 
-这个环会让对象**永远不会析构**（`stop()` 也打不破它），析构里的清理不会执行，
+这个环会让对象**永远不会析构**（`Stop()` 也打不破它），析构里的清理不会执行，
 LeakSanitizer 会报泄漏。两种安全写法：
 
 ```cpp
 // 1) 捕获 weak_ptr，使用时 lock（推荐）
 std::weak_ptr<netfw::Client> weak = client;
-client->set_on_connected([weak] {
+client->SetOnConnected([weak] {
     if (auto c = weak.lock())
-        c->send("hi\n");
+        c->Send("hi\n");
 });
 
 // 2) 停止后清空回调，再释放最后一个 shared_ptr
-client->stop();
-// ... 等 stop() 触发的回调跑完；最稳妥的时机是 pool.stop() 之后
-client->clear_callbacks();
+client->Stop();
+// ... 等 Stop() 触发的回调跑完；最稳妥的时机是 pool.Stop() 之后
+client->ClearCallbacks();
 client.reset();
 ```
 
-`clear_callbacks()` 会清掉该对象上所有用户回调/函数对象，本身不新增锁
+`ClearCallbacks()` 会清掉该对象上所有用户回调/函数对象，本身不新增锁
 （`Client` 纯赋值；`Server` 复用已有的配置锁，回调仍是取副本后执行）。它不能
 在回调内部调用（会销毁正在执行的回调对象），也不要在 io 线程还可能调用回调时
-调用——先停止（`pool.stop()` 之后调用最安全）。`Session` 的回调同理：不要在
+调用——先停止（`pool.Stop()` 之后调用最安全）。`Session` 的回调同理：不要在
 `on_data` / `on_closed` 里按值捕获 `session_ptr`，用 `weak_ptr` 或在会话关闭后
 用 setter 清空。
 
-### io_context_pool
+### IoContextPool
 
 ```cpp
-netfw::io_context_pool pool(4);   // 4 个 io_context / 线程
-pool.start();
-net::io_context& ctx = pool.next();      // 轮询取一个上下文（服务端分发用）
-std::size_t idx = pool.next_index();
-pool.stop();                             // 停止并 join 所有线程
+netfw::IoContextPool pool(4);   // 4 个 io_context / 线程
+pool.Start();
+net::io_context& ctx = pool.Next();      // 轮询取一个上下文（服务端分发用）
+std::size_t idx = pool.NextIndex();
+pool.Stop();                             // 停止并 join 所有线程
 ```
 
 ### Client（设计文档 4.3）
 
 | 接口 | 说明 |
 | --- | --- |
-| `set_endpoint(host, port)` | 连接目标（远端 host + port）。必须在 `start()` 之前设置；host 为空或 port 为 0 时 `start()` 记录错误并直接返回。 |
-| `set_on_connected()` | TCP 建立（且 TLS 握手成功，若启用）后触发。 |
-| `set_on_connect_failed(ec, will_reconnect)` | 连接尝试失败（超时/拒绝/DNS/TLS 握手失败）。 |
-| `set_on_disconnected(ec, will_reconnect)` | 曾连接成功后链路断开（对端关闭、网络错误、接收超时、本地 `stop()`）。 |
-| `set_on_data(cb)` | 收到数据；返回值遵循会解决码语义（见下）。 |
-| `set_matcher(fn)` | 包模式匹配器；不设则为流模式。 |
-| `set_reconnect(max, interval_ms, fn={})` | 重连策略。`max=0` 表示无限次。`fn(current, max, default_wait_ms) -> (是否重连, 等待毫秒)` 可自定义（如退避）。 |
-| `set_heartbeat(interval_ms, content, fn={})` | 心跳。`fn(void* user_data) -> string` 可动态生成内容。 |
-| `set_recv_timeout(millis)` / `set_connect_timeout(millis)` | 接收 / 连接超时，`0` = 禁用。 |
-| `set_shrink_policy(threshold, below_count)` | streambuf 收缩策略（语义同 `Session`）：交付过 `threshold` 字节的大包后，连续 `below_count` 条小包就释放内部缓冲区。**默认关闭**；设置后对客户端建立的每个会话生效（含重连后的新会话）；`threshold == 0` 或 `below_count <= 0` 表示不收缩。 |
-| `set_tls_config(cfg)` / `set_socket_options(opts)` / `set_user_data(p)` | TLS、socket 选项、用户数据。 |
-| `start()` / `stop()` | 可重复调用形成循环；`stop()` 触发 `on_disconnected(operation_aborted, false)` 且**不再自动重连**。 |
-| `clear_callbacks()` | 清除所有用户回调/函数对象（含 `on_data`、`matcher`、重连与心跳策略函数），用于断开回调捕获自身 `shared_ptr` 形成的引用环。纯赋值无锁，只能在停止后、没有回调执行时调用（`pool.stop()` 之后最稳妥）。 |
-| `send(str)` / `send(ptr, len)` | 经当前连接发送。返回 `bool`：`true` = 已放入发送队列，`false` = 当前无可用连接/空负载被丢弃。返回值不代表已送达。 |
+| `SetEndpoint(host, port)` | 连接目标（远端 host + port）。必须在 `Start()` 之前设置；host 为空或 port 为 0 时 `Start()` 记录错误并直接返回。 |
+| `SetOnConnected()` | TCP 建立（且 TLS 握手成功，若启用）后触发。 |
+| `SetOnConnectFailed(ec, will_reconnect)` | 连接尝试失败（超时/拒绝/DNS/TLS 握手失败）。 |
+| `SetOnDisconnected(ec, will_reconnect)` | 曾连接成功后链路断开（对端关闭、网络错误、接收超时、本地 `Stop()`）。 |
+| `SetOnData(cb)` | 收到数据；返回值遵循会解决码语义（见下）。 |
+| `SetMatcher(fn)` | 包模式匹配器；不设则为流模式。 |
+| `SetReconnect(max, interval_ms, fn={})` | 重连策略。`max=0` 表示无限次。`fn(current, max, default_wait_ms) -> (是否重连, 等待毫秒)` 可自定义（如退避）。 |
+| `SetHeartbeat(interval_ms, content, fn={})` | 心跳。`fn(void* UserData) -> string` 可动态生成内容。 |
+| `SetRecvTimeout(millis)` / `SetConnectTimeout(millis)` | 接收 / 连接超时，`0` = 禁用。 |
+| `SetShrinkPolicy(Threshold, BelowCount)` | streambuf 收缩策略（语义同 `Session`）：交付过 `Threshold` 字节的大包后，连续 `BelowCount` 条小包就释放内部缓冲区。**默认关闭**；设置后对客户端建立的每个会话生效（含重连后的新会话）；`Threshold == 0` 或 `BelowCount <= 0` 表示不收缩。 |
+| `SetTlsConfig(cfg)` / `SetSocketOptions(opts)` / `SetUserData(p)` | TLS、socket 选项、用户数据。 |
+| `Start()` / `Stop()` | 可重复调用形成循环；`Stop()` 触发 `on_disconnected(operation_aborted, false)` 且**不再自动重连**。 |
+| `ClearCallbacks()` | 清除所有用户回调/函数对象（含 `on_data`、`matcher`、重连与心跳策略函数），用于断开回调捕获自身 `shared_ptr` 形成的引用环。纯赋值无锁，只能在停止后、没有回调执行时调用（`pool.Stop()` 之后最稳妥）。 |
+| `Send(str)` / `Send(ptr, len)` | 经当前连接发送。返回 `bool`：`true` = 已放入发送队列，`false` = 当前无可用连接/空负载被丢弃。返回值不代表已送达。 |
 
 ### Server
 
 | 接口 | 说明 |
 | --- | --- |
-| `set_on_accept(session_ptr)` | 新连接接入（在分发到的线程上调用）。 |
-| `set_on_tls_handshake(...)` | TLS 握手完成。 |
-| `set_on_connect(session_ptr)` | 会话业务就绪（流模式下握手/连接后即触发）。 |
-| `set_on_close(ec, session_ptr)` | 会话关闭。 |
-| `set_on_data(callback)` | 新会话的默认数据回调。在 `on_accept`/`on_connect` 之前下发，回调里可按会话覆盖；任意线程可设置，只影响之后建立的会话。 |
-| `set_matcher(matcher_fn)` | 新会话的默认分包器，语义同 `set_on_data`。 |
-| `listen(host, port)` | 阻塞直至监听建立（成功返回 `true`）。 |
-| `stop()` | 停止监听并关闭所有会话。 |
-| `clear_callbacks()` | 清除 4 个用户回调和默认 on_data/matcher，用于断开回调捕获自身 `shared_ptr` 形成的引用环。不新增锁（复用已有配置锁），任意线程可调用；在飞的回调会正常跑完。 |
-| `sessions()` | 返回 `SessionManager&`（由 `Server` 持有，生命周期同 `Server`），可遍历/关闭会话、设置全局默认与单会话覆盖。 |
+| `SetOnAccept(session_ptr)` | 新连接接入（在分发到的线程上调用）。 |
+| `SetOnTlsHandshake(...)` | TLS 握手完成。 |
+| `SetOnConnect(session_ptr)` | 会话业务就绪（流模式下握手/连接后即触发）。 |
+| `SetOnClose(ec, session_ptr)` | 会话关闭。 |
+| `SetOnData(callback)` | 新会话的默认数据回调。在 `on_accept`/`on_connect` 之前下发，回调里可按会话覆盖；任意线程可设置，只影响之后建立的会话。 |
+| `SetMatcher(matcher_fn)` | 新会话的默认分包器，语义同 `SetOnData`。 |
+| `Listen(host, port)` | 阻塞直至监听建立（成功返回 `true`）。 |
+| `Stop()` | 停止监听并关闭所有会话。 |
+| `ClearCallbacks()` | 清除 4 个用户回调和默认 on_data/matcher，用于断开回调捕获自身 `shared_ptr` 形成的引用环。不新增锁（复用已有配置锁），任意线程可调用；在飞的回调会正常跑完。 |
+| `Sessions()` | 返回 `SessionManager&`（由 `Server` 持有，生命周期同 `Server`），可遍历/关闭会话、设置全局默认与单会话覆盖。 |
 
 ### Session
 
-- `set_matcher(fn)` / `set_on_data(cb)`：解码模式与数据回调。服务端回调签名为
+- `SetMatcher(fn)` / `SetOnData(cb)`：解码模式与数据回调。服务端回调签名为
   `(const session_ptr&, const std::uint8_t*, std::size_t) -> std::int32_t`（客户端为
   `(const std::uint8_t*, std::size_t) -> std::int32_t`，因客户端只有单一会话）。
-- `send(...)`：线程安全入队发送。返回 `bool`：`true` = 已入队，`false` = 未连接/正在关闭/空负载。
-- `close()`：主动关闭（线程安全；已在会话 io 线程上时就地执行，否则投递）。
-- `id()` / `remote_ip()` / `remote_port()` / `user_data()`：连接信息与用户数据。
-- `set_tls_client_role(bool)` / `is_tls()`：TLS 角色与状态。
+- `Send(...)`：线程安全入队发送。返回 `bool`：`true` = 已入队，`false` = 未连接/正在关闭/空负载。
+- `Close()`：主动关闭（线程安全；已在会话 io 线程上时就地执行，否则投递）。
+- `Id()` / `RemoteIp()` / `RemotePort()` / `UserData()`：连接信息与用户数据。
+- `SetTlsClientRole(bool)` / `IsTls()`：TLS 角色与状态。
 
 ### 解码模式（设计文档 3.2 / 3.3）
 
@@ -305,9 +305,9 @@ pool.stop();                             // 停止并 join 所有线程
 ### 日志
 
 ```cpp
-netfw::set_logger([](netfw::LogLevel level, const std::string& msg,
+netfw::SetLogger([](netfw::LogLevel level, const std::string& msg,
                      const char* filename, const char* func, uint32_t line) {
-    std::cout << "[" << netfw::log_level_name(level) << "] "
+    std::cout << "[" << netfw::LogLevelName(level) << "] "
               << filename << ':' << line << " (" << func << "): "
               << msg << std::endl;
 });
@@ -321,9 +321,9 @@ netfw::set_logger([](netfw::LogLevel level, const std::string& msg,
 运行时日志级别（默认 `Info`），设为 `Off` 后所有日志直接跳过，连消息都不格式化：
 
 ```cpp
-netfw::set_log_level(netfw::LogLevel::Off);  // 关闭所有日志
-netfw::set_log_level(netfw::LogLevel::Info); // 恢复默认
-netfw::set_log_level(netfw::LogLevel::Debug);// 输出调试日志
+netfw::SetLogLevel(netfw::LogLevel::Off);  // 关闭所有日志
+netfw::SetLogLevel(netfw::LogLevel::Info); // 恢复默认
+netfw::SetLogLevel(netfw::LogLevel::Debug);// 输出调试日志
 ```
 
 `LogLevel` 新增 `Off`，其余级别同时作为最低输出阈值（低于它的日志不投递）。
@@ -336,11 +336,11 @@ netfw::set_log_level(netfw::LogLevel::Debug);// 输出调试日志
 | 设计文档模块 | 实现文件 |
 | --- | --- |
 | 1.x 兼容层（standalone / Boost.Asio、`NET_HAS_TLS`） | `include/netfw/compat.hpp` |
-| 2.x 日志系统（`set_logger`、级别） | `include/netfw/log.hpp`、`src/log.cpp` |
+| 2.x 日志系统（`SetLogger`、级别） | `include/netfw/log.hpp`、`src/Log.cpp` |
 | io_context 线程池 | `include/netfw/io_context_pool.hpp`、`src/io_context_pool.cpp` |
 | socket / TLS 选项 | `include/netfw/socket_options.hpp`、`src/socket_options.cpp` |
-| 传输层（TCP/TLS、read_some / read_until / write / handshake） | `include/netfw/detail/transport.hpp`、`src/transport.cpp` |
-| 3.x 会话与解码（流/包模式、streambuf 收缩） | `include/netfw/session.hpp`、`src/session.cpp` |
+| 传输层（TCP/TLS、read_some / read_until / Write / handshake） | `include/netfw/detail/transport.hpp`、`src/transport.cpp` |
+| 3.x 会话与解码（流/包模式、streambuf 收缩） | `include/netfw/Session.hpp`、`src/Session.cpp` |
 | 会话管理（全局默认 + 单会话覆盖） | `include/netfw/session_manager.hpp`、`src/session_manager.cpp` |
 | 4.x 客户端（重连、心跳、超时、回调） | `include/netfw/client.hpp`、`src/client.cpp` |
 | 服务端（accept 分发、回调、TLS 握手流程） | `include/netfw/server.hpp`、`src/server.cpp` |
@@ -369,9 +369,9 @@ netfw::set_log_level(netfw::LogLevel::Debug);// 输出调试日志
 `tests/test_main.cpp` 含 11 个集成用例（Release 下运行）：
 
 ```
-io_context_pool · 纯 TCP echo（包模式）· 流模式半包 · 解码错误关闭 ·
+IoContextPool · 纯 TCP echo（包模式）· 流模式半包 · 解码错误关闭 ·
 接收超时 · 心跳 · 服务端晚启动后的重连 · 重连耗尽（max=2）·
-stop 后不重连 + 重复 start/stop · SessionManager · TLS echo
+Stop 后不重连 + 重复 Start/Stop · SessionManager · TLS echo
 ```
 
 启用 TLS 时为 64 项断言；`NETFW_WITH_TLS=off` 时 TLS 用例跳过（56 项断言）。运行：

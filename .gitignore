@@ -2,3 +2,5 @@ build/
 *.user
 .vs/
 CMakeUserPresets.json
+out/
+.workbuddy/

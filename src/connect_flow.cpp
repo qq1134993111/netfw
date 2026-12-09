@@ -11,9 +11,9 @@
 namespace netfw {
 namespace detail {
 
-void connect_flow::begin(net::io_context& io, std::string host,
+void ConnectFlow::Begin(net::io_context& io, std::string host,
                          std::uint16_t port, int timeout_ms,
-                         const socket_options& opts,
+                         const SocketOptions& opts,
                          socket_handler on_socket, error_handler on_error) {
     io_ = &io;
     host_ = std::move(host);
@@ -23,16 +23,16 @@ void connect_flow::begin(net::io_context& io, std::string host,
     on_socket_ = std::move(on_socket);
     on_error_ = std::move(on_error);
     active_ = true;
-    stop_timer();
+    StopTimer();
 
     if (!resolver_)
         resolver_ = std::make_unique<net::ip::tcp::resolver>(io);
-    do_resolve();
+    DoResolve();
 }
 
-void connect_flow::cancel() {
+void ConnectFlow::Cancel() {
     active_ = false;
-    stop_timer();
+    StopTimer();
     if (socket_) {
         error_code ec;
         socket_->close(ec);
@@ -42,7 +42,7 @@ void connect_flow::cancel() {
         resolver_->cancel();
 }
 
-void connect_flow::do_resolve() {
+void ConnectFlow::DoResolve() {
     auto self = shared_from_this();
     resolver_->async_resolve(
         host_, port_str_,
@@ -55,18 +55,18 @@ void connect_flow::do_resolve() {
                     return;
                 NETFW_LOG(LogLevel::Warn, "client resolve failed: "
                     << ec.message());
-                self->fail(ec);
+                self->Fail(ec);
                 return;
             }
             if (results.empty()) {
-                self->fail(net::error::host_not_found);
+                self->Fail(net::error::host_not_found);
                 return;
             }
-            self->do_connect(results);
+            self->DoConnect(results);
         });
 }
 
-void connect_flow::do_connect(
+void ConnectFlow::DoConnect(
     const net::ip::tcp::resolver::results_type& results) {
     if (!active_ || !io_)
         return;
@@ -75,7 +75,7 @@ void connect_flow::do_connect(
                                                   results.end());
     if (endpoints.empty()) {
         NETFW_LOG(LogLevel::Warn, "client resolve returned no endpoints");
-        fail(net::error::host_not_found);
+        Fail(net::error::host_not_found);
         return;
     }
 
@@ -85,14 +85,14 @@ void connect_flow::do_connect(
     if (open_ec) {
         NETFW_LOG(LogLevel::Warn, "client socket open failed: "
             << open_ec.message());
-        fail(open_ec);
+        Fail(open_ec);
         return;
     }
-    socket_options::apply(*socket, opts_);
+    SocketOptions::Apply(*socket, opts_);
     socket_ = std::move(socket);
 
     if (timeout_ms_ > 0)
-        arm_timeout();
+        ArmTimeout();
 
     // 在 socket_ 被 move 之前先绑定引用：参数求值顺序未指定，若 handler 的
     // 参数先求值，`*socket_` 可能已经指向被 move 走（为空）的指针。
@@ -105,25 +105,25 @@ void connect_flow::do_connect(
                 return;
             if (ec) {
                 if (ec == net::error::operation_aborted)
-                    return; // 被 cancel()/超时路径取消
+                    return; // 被 Cancel()/超时路径取消
                 NETFW_LOG(LogLevel::Warn, "client connect failed: "
                     << ec.message());
-                self->fail(ec);
+                self->Fail(ec);
                 return;
             }
             self->active_ = false;
-            self->stop_timer();
+            self->StopTimer();
             auto socket = std::move(self->socket_);
             if (self->on_socket_)
                 self->on_socket_(std::move(*socket));
         });
 }
 
-void connect_flow::fail(const error_code& ec) {
+void ConnectFlow::Fail(const error_code& ec) {
     if (!active_)
         return;
     active_ = false;
-    stop_timer();
+    StopTimer();
     if (socket_) {
         error_code ignored;
         socket_->close(ignored);
@@ -135,7 +135,7 @@ void connect_flow::fail(const error_code& ec) {
         on_error_(ec);
 }
 
-void connect_flow::arm_timeout() {
+void ConnectFlow::ArmTimeout() {
     if (!timer_)
         timer_ = std::make_unique<net::steady_timer>(*io_);
     timer_->expires_after(std::chrono::milliseconds(timeout_ms_));
@@ -146,11 +146,11 @@ void connect_flow::arm_timeout() {
         if (!self->active_)
             return;
         NETFW_LOG(LogLevel::Warn, "client connect timed out");
-        self->fail(net::error::timed_out);
+        self->Fail(net::error::timed_out);
     });
 }
 
-void connect_flow::stop_timer() {
+void ConnectFlow::StopTimer() {
     if (!timer_)
         return;
     error_code ec;

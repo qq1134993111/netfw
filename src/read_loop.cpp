@@ -18,24 +18,24 @@ constexpr std::size_t kMaxPacketBytes = 16 * 1024 * 1024; // 16 MiB
 
 } // namespace
 
-read_loop::read_loop() : read_chunk_(kDefaultReadChunk) {}
+ReadLoop::ReadLoop() : read_chunk_(kDefaultReadChunk) {}
 
-void read_loop::start(Transport& transport, std::shared_ptr<void> keepalive,
+void ReadLoop::Start(Transport& transport, std::shared_ptr<void> keepalive,
                       std::uint64_t session_id) {
     transport_ = &transport;
     session_id_ = session_id;
     started_ = true;
     if (!buf_)
         buf_ = std::make_unique<streambuf>();
-    do_read(std::move(keepalive));
+    DoRead(std::move(keepalive));
 }
 
-void read_loop::stop() {
+void ReadLoop::Stop() {
     started_ = false;
     transport_ = nullptr;
 }
 
-void read_loop::do_read(std::shared_ptr<void> keepalive) {
+void ReadLoop::DoRead(std::shared_ptr<void> keepalive) {
     if (!started_ || !transport_)
         return;
 
@@ -43,20 +43,20 @@ void read_loop::do_read(std::shared_ptr<void> keepalive) {
     // 完成前引用 stream，必须靠它把 Session/transport 保活到操作结束；
     // 只捕获 weak 会在 close 后让 Session 先析构，留下悬空的操作对象。
     if (matcher_) {
-        transport_->async_read_until(*buf_, matcher_,
+        transport_->AsyncReadUntil(*buf_, matcher_,
             [this, keep = keepalive](const error_code& ec, std::size_t n) {
-                on_read_until_done(ec, n, keep);
+                OnReadUntilDone(ec, n, keep);
             });
     } else {
-        transport_->async_read_some(*buf_,
+        transport_->AsyncReadSome(*buf_,
             [this, keep = std::move(keepalive)](const error_code& ec,
                                                 std::size_t n) {
-                on_read_some_done(ec, n, keep);
+                OnReadSomeDone(ec, n, keep);
             });
     }
 }
 
-void read_loop::on_read_some_done(const error_code& ec, std::size_t n,
+void ReadLoop::OnReadSomeDone(const error_code& ec, std::size_t n,
                                   std::shared_ptr<void> keepalive) {
     if (!started_)
         return;
@@ -92,10 +92,10 @@ void read_loop::on_read_some_done(const error_code& ec, std::size_t n,
     auto bufs = buf_->data();
     const std::uint8_t* ptr =
         net::buffer_cast<const std::uint8_t*>(bufs);
-    deliver(ptr, len, std::move(keepalive));
+    Deliver(ptr, len, std::move(keepalive));
 }
 
-void read_loop::on_read_until_done(const error_code& ec, std::size_t matched,
+void ReadLoop::OnReadUntilDone(const error_code& ec, std::size_t matched,
                                    std::shared_ptr<void> keepalive) {
     if (!started_)
         return;
@@ -144,10 +144,10 @@ void read_loop::on_read_until_done(const error_code& ec, std::size_t matched,
     auto bufs = buf_->data();
     const std::uint8_t* ptr =
         net::buffer_cast<const std::uint8_t*>(bufs);
-    deliver(ptr, matched, std::move(keepalive));
+    Deliver(ptr, matched, std::move(keepalive));
 }
 
-void read_loop::deliver(const std::uint8_t* ptr, std::size_t len,
+void ReadLoop::Deliver(const std::uint8_t* ptr, std::size_t len,
                         std::shared_ptr<void> keepalive) {
     std::int32_t ret;
     if (data_) {
@@ -176,24 +176,24 @@ void read_loop::deliver(const std::uint8_t* ptr, std::size_t len,
         ret > 0 ? std::min<std::size_t>(static_cast<std::size_t>(ret), len) : 0;
     if (consume_n > 0)
         buf_->consume(consume_n);
-    maybe_shrink(len);
+    MaybeShrink(len);
 
     // on_data 返回 0（半包）时不消费、保留 get 区数据，立刻继续读：
     // async_read_some 只在内核收到新字节时才完成，对端没有新数据就挂起，
     // 不会忙循环。
-    do_read(std::move(keepalive));
+    DoRead(std::move(keepalive));
 }
 
-void read_loop::maybe_shrink(std::size_t delivered) {
-    if (!shrink_.observe(delivered))
+void ReadLoop::MaybeShrink(std::size_t delivered) {
+    if (!shrink_.Observe(delivered))
         return;
     if (!buf_ || buf_->size() != 0)
         return; // 还有残留数据；保留分配
     const std::size_t old_capacity = buf_->capacity();
     buf_ = std::make_unique<streambuf>();
     NETFW_LOG(LogLevel::Info, "session " << session_id_
-        << " streambuf shrunk: shrink_threshold=" << shrink_.threshold()
-        << ", shrink_below_count=" << shrink_.below_count()
+        << " streambuf shrunk: shrink_threshold=" << shrink_.Threshold()
+        << ", shrink_below_count=" << shrink_.BelowCount()
         << ", capacity " << old_capacity << " -> " << buf_->capacity()
         << " bytes");
 }

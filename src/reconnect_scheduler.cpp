@@ -8,16 +8,16 @@
 namespace netfw {
 namespace detail {
 
-void reconnect_scheduler::configure(int max_attempts, int interval_ms,
+void ReconnectScheduler::Configure(int max_attempts, int interval_ms,
                                     policy_fn fn) {
     max_attempts_ = max_attempts;
     interval_ms_ = interval_ms;
     fn_ = std::move(fn);
 }
 
-reconnect_scheduler::decision reconnect_scheduler::plan(
+ReconnectScheduler::Decision ReconnectScheduler::Plan(
     int current_attempts, bool user_stop) const {
-    decision d;
+    Decision d;
     if (user_stop)
         return d;
 
@@ -39,7 +39,7 @@ reconnect_scheduler::decision reconnect_scheduler::plan(
         if (max_attempts_ > 0 && current_attempts >= max_attempts_)
             return d; // 配置的上限优先于策略 fn 的"想重连"
         d.will_reconnect = true;
-        d.wait_ms = wait < 0 ? 0 : wait; // 负值按立即重连处理
+        d.WaitMs = wait < 0 ? 0 : wait; // 负值按立即重连处理
         return d;
     }
 
@@ -51,10 +51,10 @@ reconnect_scheduler::decision reconnect_scheduler::plan(
     return d;
 }
 
-void reconnect_scheduler::arm(net::io_context& io, const decision& d,
+void ReconnectScheduler::Arm(net::io_context& io, const Decision& d,
                               std::weak_ptr<void> owner) {
-    return timer_.arm(
-        io, wait_ms(d), [this, owner = std::move(owner)](const error_code& ec) {
+    return timer_.Arm(
+        io, WaitMs(d), [this, owner = std::move(owner)](const error_code& ec) {
             if (ec)
                 return; // 已取消 / 客户端已析构
             // 保存 lock 结果：临时 shared_ptr 在 if 条件结束后就析构。

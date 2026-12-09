@@ -27,56 +27,56 @@ int main(int argc, char** argv) {
     const std::uint16_t port =
         argc > 3 ? static_cast<std::uint16_t>(std::atoi(argv[3])) : 9443;
 
-    netfw::set_logger([](netfw::LogLevel level, const std::string& msg,
+    netfw::SetLogger([](netfw::LogLevel level, const std::string& msg,
                          const char* filename, const char* func,
                          uint32_t line) {
-        std::cout << "[" << netfw::log_level_name(level) << "] "
+        std::cout << "[" << netfw::LogLevelName(level) << "] "
                   << filename << ':' << line << " (" << func << "): "
                   << msg << std::endl;
     });
 
-    netfw::io_context_pool pool(2);
-    pool.start();
+    netfw::IoContextPool pool(2);
+    pool.Start();
 
-    auto client = netfw::Client::create(pool);
-    client->set_endpoint(host, port);
+    auto client = netfw::Client::Create(pool);
+    client->SetEndpoint(host, port);
 
-    netfw::tls_config tls;
+    netfw::TlsConfig tls;
     tls.enabled = true;
     tls.ca_file = ca;
     tls.verify_peer = true;
     tls.server_name = "localhost";
-    client->set_tls_config(tls);
+    client->SetTlsConfig(tls);
 
-    client->set_on_connected([] { std::cout << "== TLS connected ==" << std::endl; });
-    client->set_on_connect_failed([](const netfw::error_code& ec, bool will) {
+    client->SetOnConnected([] { std::cout << "== TLS connected ==" << std::endl; });
+    client->SetOnConnectFailed([](const netfw::error_code& ec, bool will) {
         std::cout << "== connect failed: " << ec.message()
                   << (will ? " (will retry)" : " (giving up)") << " =="
                   << std::endl;
     });
-    client->set_on_disconnected([](const netfw::error_code& ec, bool will) {
+    client->SetOnDisconnected([](const netfw::error_code& ec, bool will) {
         std::cout << "== disconnected: " << ec.message()
                   << (will ? " (reconnecting)" : "") << " ==" << std::endl;
     });
-    client->set_on_data([](const std::uint8_t* data, std::size_t len) -> std::int32_t {
+    client->SetOnData([](const std::uint8_t* data, std::size_t len) -> std::int32_t {
         std::cout << "recv: "
                   << std::string(reinterpret_cast<const char*>(data), len)
                   << std::endl;
         return static_cast<std::int32_t>(len);
     });
 
-    client->set_reconnect(0, 2000);
-    client->start();
+    client->SetReconnect(0, 2000);
+    client->Start();
 
     std::string line;
     while (std::getline(std::cin, line)) {
-        client->send(line + "\n");
+        client->Send(line + "\n");
         if (line == "quit")
             break;
     }
 
-    client->stop();
-    pool.stop();
+    client->Stop();
+    pool.Stop();
     return 0;
 #endif
 }

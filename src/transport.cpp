@@ -14,7 +14,7 @@ namespace {
 
 // 把用户 matcher 包装成 asio 的 match-condition 函数对象。
 // is_match_condition<> 接受暴露 result_type 的函数对象。
-struct matcher_adapter {
+struct MatcherAdapter {
     matcher_fn fn_;
     using result_type = std::pair<streambuf_const_iter, bool>;
     result_type operator()(streambuf_const_iter begin,
@@ -24,10 +24,10 @@ struct matcher_adapter {
 };
 
 template <typename Stream>
-void invoke_read_until(Stream& stream, streambuf& buf, const matcher_fn& matcher,
+void InvokeReadUntil(Stream& stream, streambuf& buf, const matcher_fn& matcher,
                        Transport::read_handler handler) {
     net::async_read_until(
-        stream, buf, matcher_adapter{matcher},
+        stream, buf, MatcherAdapter{matcher},
         [handler](const error_code& ec, std::size_t n) { handler(ec, n); });
 }
 
@@ -41,14 +41,14 @@ public:
     explicit PlainTransport(net::ip::tcp::socket&& socket)
         : socket_(std::move(socket)) {}
 
-    net::ip::tcp::socket& socket() override { return socket_; }
-    bool is_tls() const override { return false; }
+    net::ip::tcp::socket& Socket() override { return socket_; }
+    bool IsTls() const override { return false; }
 
-    void set_read_chunk(std::size_t bytes) override {
-        read_chunk_.store(clamp_read_chunk(bytes), std::memory_order_relaxed);
+    void SetReadChunk(std::size_t bytes) override {
+        read_chunk_.store(ClampReadChunk(bytes), std::memory_order_relaxed);
     }
 
-    void async_read_some(streambuf& buf, read_handler handler) override {
+    void AsyncReadSome(streambuf& buf, read_handler handler) override {
         // 注意：basic_stream_socket::async_read_some 不会自动 commit 到
         // streambuf；由会话级 handler 负责 commit 返回的字节数。
         socket_.async_read_some(
@@ -56,19 +56,19 @@ public:
             [handler](const error_code& ec, std::size_t n) { handler(ec, n); });
     }
 
-    void async_read_until(streambuf& buf, const matcher_fn& matcher,
+    void AsyncReadUntil(streambuf& buf, const matcher_fn& matcher,
                           read_handler handler) override {
-        invoke_read_until(socket_, buf, matcher, std::move(handler));
+        InvokeReadUntil(socket_, buf, matcher, std::move(handler));
     }
 
-    void async_write(const net::const_buffer& buffer,
+    void AsyncWrite(const net::const_buffer& buffer,
                      write_handler handler) override {
         net::async_write(
             socket_, buffer,
             [handler](const error_code& ec, std::size_t) { handler(ec); });
     }
 
-    void shutdown_and_close() override {
+    void ShutdownAndClose() override {
         error_code ec;
         socket_.shutdown(net::ip::tcp::socket::shutdown_both, ec);
         socket_.close(ec);
@@ -79,7 +79,7 @@ private:
     std::atomic<std::size_t> read_chunk_{kDefaultReadChunk};
 };
 
-std::unique_ptr<Transport> make_plain_transport(net::ip::tcp::socket&& socket) {
+std::unique_ptr<Transport> MakePlainTransport(net::ip::tcp::socket&& socket) {
     return std::make_unique<PlainTransport>(std::move(socket));
 }
 
@@ -93,14 +93,14 @@ public:
               std::move(socket), *context_)),
           as_client_(as_client) {}
 
-    net::ip::tcp::socket& socket() override { return stream_->next_layer(); }
-    bool is_tls() const override { return true; }
+    net::ip::tcp::socket& Socket() override { return stream_->next_layer(); }
+    bool IsTls() const override { return true; }
 
-    void set_read_chunk(std::size_t bytes) override {
-        read_chunk_.store(clamp_read_chunk(bytes), std::memory_order_relaxed);
+    void SetReadChunk(std::size_t bytes) override {
+        read_chunk_.store(ClampReadChunk(bytes), std::memory_order_relaxed);
     }
 
-    void async_read_some(streambuf& buf, read_handler handler) override {
+    void AsyncReadSome(streambuf& buf, read_handler handler) override {
         // ssl::stream 只接受可变缓冲区序列；commit 到 streambuf 由
         // 会话级 handler 完成。
         stream_->async_read_some(
@@ -108,30 +108,30 @@ public:
             [handler](const error_code& ec, std::size_t n) { handler(ec, n); });
     }
 
-    void async_read_until(streambuf& buf, const matcher_fn& matcher,
+    void AsyncReadUntil(streambuf& buf, const matcher_fn& matcher,
                           read_handler handler) override {
-        invoke_read_until(*stream_, buf, matcher, std::move(handler));
+        InvokeReadUntil(*stream_, buf, matcher, std::move(handler));
     }
 
-    void async_write(const net::const_buffer& buffer,
+    void AsyncWrite(const net::const_buffer& buffer,
                      write_handler handler) override {
         net::async_write(
             *stream_, buffer,
             [handler](const error_code& ec, std::size_t) { handler(ec); });
     }
 
-    void async_handshake(handshake_handler handler) override {
+    void AsyncHandshake(handshake_handler handler) override {
         stream_->async_handshake(
             as_client_ ? net::ssl::stream_base::client
                        : net::ssl::stream_base::server,
             [handler](const error_code& ec) { handler(ec); });
     }
 
-    void shutdown_and_close() override {
+    void ShutdownAndClose() override {
         error_code ec;
         // 不能用 stream_->shutdown(ec)：asio 的同步 shutdown 在阻塞 socket
         // 上会 poll() 等待对端 close_notify，对端不发就永久挂起。关闭路径
-        // 运行在 io 线程，一旦挂起会让 io_context_pool::stop() 的 join
+        // 运行在 io 线程，一旦挂起会让 IoContextPool::Stop() 的 join
         // 永久阻塞（TLS 测试中实测复现）。
         // 原生 SSL_shutdown() 单次调用只尝试发出本地 close_notify，
         // 不等待对端回应——正符合"尽力而为"的语义。
@@ -150,7 +150,7 @@ private:
     bool as_client_;
 };
 
-std::unique_ptr<Transport> make_tls_transport(
+std::unique_ptr<Transport> MakeTlsTransport(
     net::ip::tcp::socket&& socket, std::unique_ptr<net::ssl::context> context,
     bool as_client) {
     return std::make_unique<TlsTransport>(std::move(socket), std::move(context),

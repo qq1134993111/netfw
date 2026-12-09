@@ -4,39 +4,39 @@
 namespace netfw {
 namespace detail {
 
-void heartbeat::start(net::io_context& io, std::weak_ptr<void> owner) {
+void Heartbeat::Start(net::io_context& io, std::weak_ptr<void> owner) {
     io_ = &io;
     owner_ = std::move(owner);
     running_ = true;
-    arm();
+    Arm();
 }
 
-void heartbeat::reload() {
+void Heartbeat::Reload() {
     if (running_) {
-        arm(); // arm 内部处理 interval <= 0 的取消
+        Arm(); // Arm 内部处理 Interval <= 0 的取消
         return;
     }
     if (interval_ms_.load() <= 0)
-        timer_.cancel();
+        timer_.Cancel();
 }
 
-void heartbeat::stop() {
+void Heartbeat::Stop() {
     running_ = false;
     owner_.reset();
-    timer_.cancel();
+    timer_.Cancel();
 }
 
-void heartbeat::arm() {
+void Heartbeat::Arm() {
     if (!io_)
         return;
     const int ms = interval_ms_.load();
     if (!running_ || ms <= 0) {
-        timer_.cancel();
+        timer_.Cancel();
         return;
     }
     // 必须 weak：周期定时器若捕获强 self 会形成自引用环，Session 永不析构。
     auto weak = owner_;
-    timer_.arm(*io_, ms, [this, weak](const error_code& ec) {
+    timer_.Arm(*io_, ms, [this, weak](const error_code& ec) {
         if (ec)
             return;
         // 必须把 lock 的结果存下来：临时 shared_ptr 在 if 条件结束后就析构，
@@ -44,8 +44,8 @@ void heartbeat::arm() {
         if (auto keep = weak.lock()) {
             if (on_tick_)
                 on_tick_();
-            if (running_) // on_tick 里可能调用了 stop()
-                arm();    // 串联下一次心跳
+            if (running_) // on_tick 里可能调用了 Stop()
+                Arm();    // 串联下一次心跳
         }
     });
 }

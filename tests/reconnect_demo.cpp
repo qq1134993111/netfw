@@ -47,7 +47,7 @@ int main(int argc, char** argv) {
     const int seconds = argc > 2 ? std::atoi(argv[2]) : 12;
     const bool tls = (mode == "tls");
 
-    set_log_level(LogLevel::Warn);
+    SetLogLevel(LogLevel::Warn);
 
     std::string cert_file, key_file, ca_file;
     if (tls) {
@@ -55,7 +55,7 @@ int main(int argc, char** argv) {
         const fs::path dir = fs::temp_directory_path() / "netfw_reconnect_demo";
         std::error_code ec;
         fs::create_directories(dir, ec);
-        testfw::cert_spec spec;
+        testfw::CertSpec spec;
         spec.cn = "localhost";
         spec.san_dns = "localhost";
         spec.prefix = "demo";
@@ -76,97 +76,97 @@ int main(int argc, char** argv) {
             .count();
     };
 
-    io_context_pool pool(2);
-    pool.start();
+    IoContextPool pool(2);
+    pool.Start();
     const auto port = free_port();
 
     std::atomic<int> server_sessions{0};
     std::atomic<int> server_closes{0};
-    auto server = Server::create(pool);
+    auto server = Server::Create(pool);
     if (tls) {
-        tls_config cfg;
+        TlsConfig cfg;
         cfg.enabled = true;
         cfg.cert_file = cert_file;
         cfg.key_file = key_file;
         cfg.verify_peer = false;
         cfg.pin_tls12 = true;
-        server->set_tls_config(cfg);
+        server->SetTlsConfig(cfg);
     }
-    server->set_on_connect([&](const session_ptr& s) {
+    server->SetOnConnect([&](const session_ptr& s) {
         const int n = ++server_sessions;
         std::printf("[%5lld ms] server: accepted session #%d\n",
                     static_cast<long long>(ms()), n);
         std::fflush(stdout);
-        s->set_matcher(line_matcher());
+        s->SetMatcher(line_matcher());
         auto recv = std::make_shared<int>(0);
-        s->set_on_data([&, recv](const session_ptr& sess, const std::uint8_t* d,
+        s->SetOnData([&, recv](const session_ptr& sess, const std::uint8_t* d,
                                  std::size_t n) -> std::int32_t {
-            sess->send(d, n);
+            sess->Send(d, n);
             if (++*recv >= 5) {
                 ++server_closes;
                 std::printf("[%5lld ms] server: closing session to force "
                             "reconnect\n",
                             static_cast<long long>(ms()));
                 std::fflush(stdout);
-                sess->close();
+                sess->Close();
             }
             return static_cast<std::int32_t>(n);
         });
     });
-    if (!server->listen("127.0.0.1", port)) {
+    if (!server->Listen("127.0.0.1", port)) {
         std::printf("listen failed\n");
         return 4;
     }
 
-    auto client = Client::create(pool);
-    client->set_endpoint("127.0.0.1", port);
-    client->set_reconnect(0, 200); // 不限次数，200ms 后重连
-    client->set_recv_timeout(5000);
-    client->set_matcher(line_matcher());
+    auto client = Client::Create(pool);
+    client->SetEndpoint("127.0.0.1", port);
+    client->SetReconnect(0, 200); // 不限次数，200ms 后重连
+    client->SetRecvTimeout(5000);
+    client->SetMatcher(line_matcher());
     if (tls) {
-        tls_config cfg;
+        TlsConfig cfg;
         cfg.enabled = true;
         cfg.ca_file = ca_file;
         cfg.server_name = "localhost";
         cfg.verify_peer = true;
         cfg.pin_tls12 = true;
-        client->set_tls_config(cfg);
+        client->SetTlsConfig(cfg);
     }
 
     std::atomic<int> connects{0};
     std::atomic<int> disconnects{0};
     std::atomic<int> echoes{0};
-    client->set_on_connected([&] {
+    client->SetOnConnected([&] {
         const int n = ++connects;
         std::printf("[%5lld ms] client: CONNECTED (#%d)\n",
                     static_cast<long long>(ms()), n);
         std::fflush(stdout);
     });
-    client->set_on_disconnected([&](const error_code& ec, bool will) {
+    client->SetOnDisconnected([&](const error_code& ec, bool will) {
         ++disconnects;
         std::printf("[%5lld ms] client: DISCONNECTED (%s), will_reconnect=%d\n",
                     static_cast<long long>(ms()), ec.message().c_str(),
                     will ? 1 : 0);
         std::fflush(stdout);
     });
-    client->set_on_connect_failed([&](const error_code& ec, bool will) {
+    client->SetOnConnectFailed([&](const error_code& ec, bool will) {
         std::printf("[%5lld ms] client: connect failed (%s), will_reconnect=%d\n",
                     static_cast<long long>(ms()), ec.message().c_str(),
                     will ? 1 : 0);
         std::fflush(stdout);
     });
-    client->set_on_data(
+    client->SetOnData(
         [&](const std::uint8_t*, std::size_t n) -> std::int32_t {
             echoes.fetch_add(1);
             return static_cast<std::int32_t>(n);
         });
-    client->start();
+    client->Start();
 
     std::atomic<bool> run{true};
     std::thread sender([&] {
         std::string msg = "ping\n";
         while (run.load()) {
-            client->send(msg);
+            client->Send(msg);
             std::this_thread::sleep_for(100ms);
         }
     });
@@ -178,7 +178,7 @@ int main(int argc, char** argv) {
     // 给最后一次重连一点时间落定。
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    while (!client->is_connected() &&
+    while (!client->IsConnected() &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(50ms);
     }
@@ -191,15 +191,15 @@ int main(int argc, char** argv) {
         "client_connects=%d client_disconnects=%d echoes=%d connected=%d\n",
         static_cast<long long>(ms()), server_sessions.load(),
         server_closes.load(), final_connects, final_disconnects, final_echoes,
-        client->is_connected() ? 1 : 0);
+        client->IsConnected() ? 1 : 0);
 
     const bool ok = final_connects >= 3 && final_disconnects >= 2 &&
-                    final_echoes > 0 && client->is_connected();
+                    final_echoes > 0 && client->IsConnected();
     std::printf("[reconnect:%s] %s\n", mode.c_str(), ok ? "PASS" : "FAIL");
 
-    client->stop();
-    server->stop();
+    client->Stop();
+    server->Stop();
     std::this_thread::sleep_for(200ms);
-    pool.stop();
+    pool.Stop();
     return ok ? 0 : 5;
 }

@@ -23,8 +23,8 @@ namespace testfw {
 // - valid_days  ：负数生成已过期证书（校验链必须在 notAfter 处拒绝）。
 // - prefix      ：同一目录下生成多组证书时避免文件名互相覆盖。
 // - unrelated_key：把与证书公钥不匹配的私钥写入 key 文件，用于验证
-//                  make_context 的 cert/key 配对检查。
-struct cert_spec {
+//                  MakeContext 的 cert/key 配对检查。
+struct CertSpec {
     std::string cn = "localhost";
     std::string san_dns;
     int valid_days = 1;
@@ -33,7 +33,7 @@ struct cert_spec {
 };
 
 inline std::pair<std::string, std::string> generate_cert(
-    const std::string& dir, const cert_spec& spec) {
+    const std::string& dir, const CertSpec& spec) {
     EVP_PKEY* pkey = nullptr;
     EVP_PKEY_CTX* pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr);
     if (!pctx || EVP_PKEY_keygen_init(pctx) <= 0 ||
@@ -139,7 +139,7 @@ inline std::pair<std::string, std::string> generate_cert(
 // 旧接口保留：默认 CN=localhost、无 SAN、文件名 test_*。
 inline std::pair<std::string, std::string> generate_selfsigned_cert(
     const std::string& dir, const std::string& san_dns = {}) {
-    cert_spec spec;
+    CertSpec spec;
     spec.san_dns = san_dns;
     return generate_cert(dir, spec);
 }

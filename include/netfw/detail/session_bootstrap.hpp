@@ -13,13 +13,13 @@
 namespace netfw {
 namespace detail {
 
-class send_queue;
+class SendQueue;
 
 // 客户端建会话时需要下发的配置。
-struct client_session_config {
-    socket_options opts;
-    tls_config tls;
-    void* user_data = nullptr;
+struct ClientSessionConfig {
+    SocketOptions opts;
+    TlsConfig tls;
+    void* UserData = nullptr;
     matcher_fn matcher;
     int recv_timeout_ms = 0;
     std::size_t shrink_threshold = 0;
@@ -31,17 +31,17 @@ using client_data_handler =
 using client_closed_handler = std::function<void(const error_code&)>;
 using client_ready_handler = std::function<void(const session_ptr&)>;
 
-// 创建并配置 Session（不 attach、不发布）。数据/关闭回调由调用方以
+// 创建并配置 Session（不 Attach、不发布）。数据/关闭回调由调用方以
 // 弱引用包装后传入，避免会话和 Client 形成引用环。
-session_ptr make_client_session(net::io_context& io,
-                                const client_session_config& config,
-                                std::shared_ptr<send_queue> core,
+session_ptr MakeClientSession(net::io_context& io,
+                                const ClientSessionConfig& config,
+                                std::shared_ptr<SendQueue> core,
                                 client_data_handler on_data,
                                 client_closed_handler on_closed);
 
-// attach socket 并启动连接：TLS 先握手，纯 TCP 直接 ready。
+// Attach socket 并启动连接：TLS 先握手，纯 TCP 直接 ready。
 // 失败时回调 on_failed（例如 TLS context 创建失败、握手错误）。
-void start_client_session(session_ptr sess, net::ip::tcp::socket&& socket,
+void StartClientSession(session_ptr sess, net::ip::tcp::socket&& socket,
                           client_ready_handler on_ready,
                           client_closed_handler on_failed);
 

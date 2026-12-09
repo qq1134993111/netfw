@@ -9,7 +9,7 @@
 namespace netfw {
 namespace detail {
 
-bool accept_loop::start(net::io_context& io, const std::string& host,
+bool AcceptLoop::Start(net::io_context& io, const std::string& host,
                         std::uint16_t port, socket_handler on_socket) {
     io_ = &io;
     on_socket_ = std::move(on_socket);
@@ -26,7 +26,7 @@ bool accept_loop::start(net::io_context& io, const std::string& host,
     error_code ec;
     auto results = resolver.resolve(host, std::to_string(port), ec);
     if (ec || results.empty()) {
-        NETFW_LOG(LogLevel::Error, "server resolve/bind-prep failed for "
+        NETFW_LOG(LogLevel::Error, "server resolve/Bind-prep failed for "
             << host << ":" << port << ": "
             << (ec ? ec.message() : std::string("no results")));
         return false;
@@ -49,11 +49,11 @@ bool accept_loop::start(net::io_context& io, const std::string& host,
 
     running_ = true;
     NETFW_LOG(LogLevel::Info, "server listening on " << host << ":" << port);
-    do_accept();
+    DoAccept();
     return true;
 }
 
-void accept_loop::shutdown() {
+void AcceptLoop::Shutdown() {
     running_ = false;
     if (backoff_timer_) {
         error_code tec;
@@ -67,15 +67,15 @@ void accept_loop::shutdown() {
     }
 }
 
-void accept_loop::do_accept() {
+void AcceptLoop::DoAccept() {
     if (!running_ || !acceptor_)
         return;
 
     // 目标 io_context 必须在 accept 之前选定：asio 的 I/O 对象在构造时就把
     // 执行上下文固化进 executor，之后 move 也不换绑。用 accept_io 构造会让
     // 新连接的所有 I/O 都挤在 accept_io 上，池的轮询分发就失效了。
-    const std::size_t idx = pool_.next_index();
-    auto socket = std::make_shared<net::ip::tcp::socket>(pool_.at(idx));
+    const std::size_t idx = pool_.NextIndex();
+    auto socket = std::make_shared<net::ip::tcp::socket>(pool_.At(idx));
 
     auto self = shared_from_this();
     acceptor_->async_accept(
@@ -84,7 +84,7 @@ void accept_loop::do_accept() {
                 self->consecutive_errors_ = 0;
                 if (self->running_ && self->on_socket_)
                     self->on_socket_(std::move(*socket), idx);
-                self->do_accept();
+                self->DoAccept();
                 return;
             }
 
@@ -99,21 +99,21 @@ void accept_loop::do_accept() {
                 NETFW_LOG(LogLevel::Warn, "server accept error (count="
                     << kMaxConsecutiveErrors << "): " << ec.message()
                     << ", backing off for " << kBackoffDelayMs << "ms");
-                self->schedule_backoff();
+                self->ScheduleBackoff();
                 return;
             }
 
             NETFW_LOG(LogLevel::Warn, "server accept error: " << ec.message());
-            self->do_accept(); // 瞬时错误：继续接受连接
+            self->DoAccept(); // 瞬时错误：继续接受连接
         });
 }
 
-void accept_loop::schedule_backoff() {
+void AcceptLoop::ScheduleBackoff() {
     if (!running_ || !io_)
         return;
 
     // 用成员 timer 延迟重试，避免忙循环；timer 由本组件拥有，
-    // shutdown()/start() 会取消它。分配失败（OOM）不在这里捕获。
+    // shutdown()/Start() 会取消它。分配失败（OOM）不在这里捕获。
     if (!backoff_timer_)
         backoff_timer_ = std::make_unique<net::steady_timer>(*io_);
 
@@ -123,7 +123,7 @@ void accept_loop::schedule_backoff() {
         if (tec)
             return; // 已取消
         self->consecutive_errors_ = 0;
-        self->do_accept();
+        self->DoAccept();
     });
 }
 

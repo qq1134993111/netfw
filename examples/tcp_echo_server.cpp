@@ -29,18 +29,18 @@ int main(int argc, char** argv) {
     }
 
     // 把框架日志输出到控制台。
-    netfw::set_logger([](netfw::LogLevel level, const std::string& msg,
+    netfw::SetLogger([](netfw::LogLevel level, const std::string& msg,
                          const char* filename, const char* func,
                          uint32_t line) {
-        std::cout << "[" << netfw::log_level_name(level) << "] "
+        std::cout << "[" << netfw::LogLevelName(level) << "] "
                   << filename << ':' << line << " (" << func << "): "
                   << msg << std::endl;
     });
 
-    netfw::io_context_pool pool(2);
-    pool.start();
+    netfw::IoContextPool pool(2);
+    pool.Start();
 
-    auto server = netfw::Server::create(pool);
+    auto server = netfw::Server::Create(pool);
 
     // 按行的包模式：数据按完整行交付。
     auto line_matcher =
@@ -61,29 +61,29 @@ int main(int argc, char** argv) {
             return std::make_pair(begin, false);
         };
 
-    server->set_on_accept([&](const netfw::session_ptr& session) {
-        std::cout << "accepted session " << session->id() << " from "
-                  << session->remote_ip() << ":" << session->remote_port()
+    server->SetOnAccept([&](const netfw::session_ptr& session) {
+        std::cout << "accepted session " << session->Id() << " from "
+                  << session->RemoteIp() << ":" << session->RemotePort()
                   << std::endl;
-        session->set_matcher(line_matcher);
-        session->set_on_data(
+        session->SetMatcher(line_matcher);
+        session->SetOnData(
             [&](const netfw::session_ptr& s, const std::uint8_t* data,
                 std::size_t len) -> std::int32_t {
                 std::string line(reinterpret_cast<const char*>(data), len);
-                std::cout << "session " << s->id() << " recv: " << line;
-                s->send(data, len); // 把整行回显回去
+                std::cout << "session " << s->Id() << " recv: " << line;
+                s->Send(data, len); // 把整行回显回去
                 return static_cast<std::int32_t>(len);
             });
     });
-    server->set_on_connect(
+    server->SetOnConnect(
         [&](const netfw::session_ptr&) { /* 业务就绪 */ });
-    server->set_on_close([](const netfw::error_code& ec,
+    server->SetOnClose([](const netfw::error_code& ec,
                            const netfw::session_ptr& s) {
-        std::cout << "session " << s->id() << " closed: "
+        std::cout << "session " << s->Id() << " closed: "
                   << (ec ? ec.message() : std::string("ok")) << std::endl;
     });
 
-    if (!server->listen("0.0.0.0", port)) {
+    if (!server->Listen("0.0.0.0", port)) {
         std::cerr << "listen failed on port " << port << std::endl;
         return 1;
     }

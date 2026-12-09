@@ -19,7 +19,7 @@ std::atomic<std::uint64_t> g_next_session_id{1};
 
 } // namespace
 
-std::uint64_t Session::next_id() {
+std::uint64_t Session::NextId() {
     return g_next_session_id.fetch_add(1);
 }
 
@@ -28,33 +28,33 @@ std::uint64_t Session::next_id() {
 // ---------------------------------------------------------------------------
 
 Session::Session(net::io_context& io, const std::shared_ptr<SessionManager>& mgr,
-                 const socket_options& opts, const tls_config& tls,
-                 std::shared_ptr<detail::send_queue> send_queue)
+                 const SocketOptions& opts, const TlsConfig& tls,
+                 std::shared_ptr<detail::SendQueue> send_queue)
     : io_(io), mgr_(mgr), opts_(opts), tls_(tls),
-      id_(next_id()),
+      id_(NextId()),
       send_queue_(send_queue ? std::move(send_queue)
-                           : std::make_shared<detail::send_queue>()),
+                           : std::make_shared<detail::SendQueue>()),
       write_pump_(send_queue_),
       recv_timeout_(io) {
     // 组件的定时器 handler 只在 weak owner（本 Session）仍存活时才回调，
     // 因此这里捕获裸 this 是安全的；回调本身只在 io 线程执行。
-    recv_timeout_.set_on_timeout([this] { on_recv_timeout(); });
-    heartbeat_.set_on_tick([this] { on_heartbeat(); });
-    write_pump_.set_on_error([this](const error_code& ec) {
+    recv_timeout_.SetOnTimeout([this] { OnRecvTimeout(); });
+    heartbeat_.SetOnTick([this] { OnHeartbeat(); });
+    write_pump_.SetOnError([this](const error_code& ec) {
         NETFW_LOG(LogLevel::Warn, "session " << id_
-            << " write error: " << ec.message());
-        close_internal(ec);
+            << " Write error: " << ec.message());
+        CloseInternal(ec);
     });
-    read_loop_.set_data_handler(
-        [this](const std::uint8_t* p, std::size_t n) { return handle_data(p, n); });
-    read_loop_.set_close_handler(
-        [this](const error_code& ec) { close_internal(ec); });
-    read_loop_.set_activity_handler([this] { recv_timeout_.touch(); });
+    read_loop_.SetDataHandler(
+        [this](const std::uint8_t* p, std::size_t n) { return HandleData(p, n); });
+    read_loop_.SetCloseHandler(
+        [this](const error_code& ec) { CloseInternal(ec); });
+    read_loop_.SetActivityHandler([this] { recv_timeout_.Touch(); });
 }
 
-Session::~Session() { send_queue_->detach(this); }
+Session::~Session() { send_queue_->Detach(this); }
 
-void Session::attach_socket(net::ip::tcp::socket&& socket) {
+void Session::AttachSocket(net::ip::tcp::socket&& socket) {
     weak_self_ = weak_from_this();
 #ifndef NDEBUG
     // 调试期校验（约束见 session.hpp）：socket 必须绑定在本会话的
@@ -65,7 +65,7 @@ void Session::attach_socket(net::ip::tcp::socket&& socket) {
            static_cast<const void*>(&io_));
 #endif
     // 选项失败不拒绝会话（它们只是性能/保活优化），但要留痕。
-    if (!socket_options::apply(socket, opts_))
+    if (!SocketOptions::Apply(socket, opts_))
         NETFW_LOG(LogLevel::Warn, "session " << id_
             << ": some socket options could not be applied");
 #ifdef NETFW_HAS_TLS
@@ -77,9 +77,9 @@ void Session::attach_socket(net::ip::tcp::socket&& socket) {
                                    : net::ssl::context::tlsv12_server)
             : (tls_client_role_ ? net::ssl::context::tlsv1_client
                                    : net::ssl::context::tlsv1_server);
-        auto ctx = tls_.make_context(method);
+        auto ctx = tls_.MakeContext(method);
         if (ctx) {
-            transport_ = detail::make_tls_transport(
+            transport_ = detail::MakeTlsTransport(
                 std::move(socket), std::move(ctx), tls_client_role_);
         } else {
             NETFW_LOG(LogLevel::Error, "session " << id_
@@ -89,40 +89,40 @@ void Session::attach_socket(net::ip::tcp::socket&& socket) {
             error_code ec;
             socket.close(ec);
             state_.store(SessionState::Closed, std::memory_order_release);
-            notify_closed(net::error::not_connected);
+            NotifyClosed(net::error::not_connected);
             return;
         }
     } else
 #endif
     {
-        transport_ = detail::make_plain_transport(std::move(socket));
+        transport_ = detail::MakePlainTransport(std::move(socket));
     }
 
-    // 应用可能在 attach 之前设置的读取块大小（set_read_chunk 早于 transport
+    // 应用可能在 Attach 之前设置的读取块大小（SetReadChunk 早于 transport
     // 建立时只写了原子变量）。
     if (transport_)
-        transport_->set_read_chunk(read_loop_.read_chunk());
+        transport_->SetReadChunk(read_loop_.ReadChunk());
 
-    // 绑定发送队列。kick 负责把 write_pump 切回本会话的 io 线程；它可能在
-    // Client::send() 的用户线程上被调用，所以必须 dispatch 而不是直接调用。
-    write_pump_.attach(*transport_, this, weak_self_);
+    // 绑定发送队列。kick 负责把 WritePump 切回本会话的 io 线程；它可能在
+    // Client::Send() 的用户线程上被调用，所以必须 dispatch 而不是直接调用。
+    write_pump_.Attach(*transport_, this, weak_self_);
     auto weak = weak_from_this();
-    send_queue_->attach(this, [weak] {
+    send_queue_->Attach(this, [weak] {
         if (auto s = weak.lock())
             net::dispatch(s->io_, [s] {
-                s->write_pump_.write(std::shared_ptr<void>(s));
+                s->write_pump_.Write(std::shared_ptr<void>(s));
             });
     });
 
     state_.store(SessionState::Connected, std::memory_order_release);
     NETFW_LOG(LogLevel::Info, "session " << id_ << " attached (tls="
-        << (transport_ && transport_->is_tls() ? "yes" : "no") << ")");
+        << (transport_ && transport_->IsTls() ? "yes" : "no") << ")");
 
     if (auto m = mgr_.lock())
-        m->add(shared_from_this());
+        m->Add(shared_from_this());
 }
 
-void Session::start() {
+void Session::Start() {
     weak_self_ = weak_from_this();
     auto weak = weak_from_this();
     // dispatch 而非 post：从会话自己的 io 线程调用时（Server/Client 的
@@ -139,176 +139,176 @@ void Session::start() {
             return;
         }
         NETFW_LOG(LogLevel::Debug, "session " << s->id_ << " reading started");
-        s->recv_timeout_.bind(s->weak_self_);
-        s->recv_timeout_.start();
-        s->heartbeat_.start(s->io_, s->weak_self_);
+        s->recv_timeout_.Bind(s->weak_self_);
+        s->recv_timeout_.Start();
+        s->heartbeat_.Start(s->io_, s->weak_self_);
         if (!s->transport_) {
             s->reading_.store(false);
             return;
         }
-        s->read_loop_.start(
+        s->read_loop_.Start(
             *s->transport_, std::shared_ptr<void>(s->shared_from_this()),
             s->id_);
     });
 }
 
-void Session::close() {
+void Session::Close() {
     auto weak = weak_from_this();
     // dispatch：已在 io 线程上（例如从 on_data / on_close 回调里关闭会话）
     // 就地关闭；其他线程调用时等价于 post，仍然安全。
     net::dispatch(io_, [weak] {
         if (auto s = weak.lock())
-            s->close_internal(net::error::operation_aborted);
+            s->CloseInternal(net::error::operation_aborted);
     });
 }
 
-void Session::async_handshake(std::function<void(const error_code&)> callback) {
+void Session::AsyncHandshake(std::function<void(const error_code&)> callback) {
     if (!transport_) {
         if (callback) callback(net::error::not_connected);
         return;
     }
-    transport_->async_handshake(std::move(callback));
+    transport_->AsyncHandshake(std::move(callback));
 }
 
-void Session::set_tls_client_role(bool as_client) {
+void Session::SetTlsClientRole(bool as_client) {
     tls_client_role_ = as_client;
 }
 
-bool Session::send(std::string data) {
+bool Session::Send(std::string data) {
     if (state_.load(std::memory_order_acquire) != SessionState::Connected ||
         !transport_ || data.empty()) {
         if (!data.empty())
             NETFW_LOG(LogLevel::Debug, "session " << id_
-                << " send dropped (not connected)");
+                << " Send dropped (not connected)");
         return false;
     }
-    // 队列由 send_queue 持有（Client 场景下跨连接复用），入队/kick 在核心内
+    // 队列由 SendQueue 持有（Client 场景下跨连接复用），入队/kick 在核心内
     // 完成；Session 只负责"当前是否可写"的判断。
-    if (!send_queue_->enqueue(std::move(data))) {
+    if (!send_queue_->Enqueue(std::move(data))) {
         NETFW_LOG(LogLevel::Debug, "session " << id_
-            << " send dropped (send queue detached)");
+            << " Send dropped (Send queue detached)");
         return false;
     }
     return true;
 }
 
-bool Session::send(const void* data, std::size_t len) {
+bool Session::Send(const void* data, std::size_t len) {
     if (state_.load(std::memory_order_acquire) != SessionState::Connected ||
         !transport_ || len == 0) {
         if (len > 0)
             NETFW_LOG(LogLevel::Debug, "session " << id_
-                << " send dropped (not connected)");
+                << " Send dropped (not connected)");
         return false;
     }
-    if (!send_queue_->enqueue(data, len)) {
+    if (!send_queue_->Enqueue(data, len)) {
         NETFW_LOG(LogLevel::Debug, "session " << id_
-            << " send dropped (send queue detached)");
+            << " Send dropped (Send queue detached)");
         return false;
     }
     return true;
 }
 
-void Session::set_on_data(session_data_callback callback) {
+void Session::SetOnData(session_data_callback callback) {
     on_data_ = std::move(callback);
 }
 
-void Session::set_matcher(matcher_fn matcher) {
-    read_loop_.set_matcher(std::move(matcher));
+void Session::SetMatcher(matcher_fn matcher) {
+    read_loop_.SetMatcher(std::move(matcher));
 }
 
-void Session::set_on_closed(std::function<void(const error_code&)> callback) {
+void Session::SetOnClosed(std::function<void(const error_code&)> callback) {
     on_closed_ = std::move(callback);
 }
 
-SessionState Session::state() const {
+SessionState Session::State() const {
     return state_.load(std::memory_order_acquire);
 }
 
-bool Session::is_open() const {
-    return state() == SessionState::Connected;
+bool Session::IsOpen() const {
+    return State() == SessionState::Connected;
 }
 
-bool Session::is_tls() const {
-    return transport_ && transport_->is_tls();
+bool Session::IsTls() const {
+    return transport_ && transport_->IsTls();
 }
 
-std::string Session::remote_ip() const {
+std::string Session::RemoteIp() const {
     if (!transport_) return {};
     try {
-        return transport_->socket().remote_endpoint().address().to_string();
+        return transport_->Socket().remote_endpoint().address().to_string();
     } catch (...) {
         return {};
     }
 }
 
-std::uint16_t Session::remote_port() const {
+std::uint16_t Session::RemotePort() const {
     if (!transport_) return 0;
     try {
-        return transport_->socket().remote_endpoint().port();
+        return transport_->Socket().remote_endpoint().port();
     } catch (...) {
         return 0;
     }
 }
 
-std::string Session::local_ip() const {
+std::string Session::LocalIp() const {
     if (!transport_) return {};
     try {
-        return transport_->socket().local_endpoint().address().to_string();
+        return transport_->Socket().local_endpoint().address().to_string();
     } catch (...) {
         return {};
     }
 }
 
-std::uint16_t Session::local_port() const {
+std::uint16_t Session::LocalPort() const {
     if (!transport_) return 0;
     try {
-        return transport_->socket().local_endpoint().port();
+        return transport_->Socket().local_endpoint().port();
     } catch (...) {
         return 0;
     }
 }
 
-void* Session::user_data() const {
+void* Session::UserData() const {
     return user_data_.load();
 }
 
-void Session::set_user_data(void* data) {
+void Session::SetUserData(void* data) {
     user_data_.store(data);
 }
 
-void Session::set_read_chunk(std::size_t bytes) {
-    bytes = detail::clamp_read_chunk(bytes);
-    read_loop_.set_read_chunk(bytes);
-    // transport 在 attach_socket 里创建，然后把 state 置为 Connected（release），
-    // 所以这里用 acquire 读 state 之后再取 transport 是安全的——与 send()
-    // 的发布/订阅模式相同。尚未 attach 时值只在组件里，attach_socket
+void Session::SetReadChunk(std::size_t bytes) {
+    bytes = detail::ClampReadChunk(bytes);
+    read_loop_.SetReadChunk(bytes);
+    // transport 在 AttachSocket 里创建，然后把 state 置为 Connected（release），
+    // 所以这里用 acquire 读 state 之后再取 transport 是安全的——与 Send()
+    // 的发布/订阅模式相同。尚未 Attach 时值只在组件里，AttachSocket
     // 会负责应用。
     if (state_.load(std::memory_order_acquire) == SessionState::Connected &&
         transport_)
-        transport_->set_read_chunk(bytes);
+        transport_->SetReadChunk(bytes);
 }
 
-std::size_t Session::read_chunk() const {
-    return read_loop_.read_chunk();
+std::size_t Session::ReadChunk() const {
+    return read_loop_.ReadChunk();
 }
 
-void Session::set_recv_timeout(int millis) {
-    recv_timeout_.set_interval(millis);
+void Session::SetRecvTimeout(int millis) {
+    recv_timeout_.SetInterval(millis);
     auto weak = weak_from_this();
     // 配置写入必须归位到 io 线程（timer 归它独占）；dispatch 让
     // 从 on_connect 之类的回调里调用时直接生效。
     net::dispatch(io_, [weak] {
         if (auto s = weak.lock())
-            s->recv_timeout_.reload();
+            s->recv_timeout_.Reload();
     });
 }
 
-int Session::recv_timeout() const {
-    return recv_timeout_.interval();
+int Session::RecvTimeout() const {
+    return recv_timeout_.Interval();
 }
 
-void Session::set_heartbeat(int millis, std::string content) {
-    heartbeat_.set_interval(millis);
+void Session::SetHeartbeat(int millis, std::string content) {
+    heartbeat_.SetInterval(millis);
     auto weak = weak_from_this();
     // hb_content 的写入在 io 线程完成，和心跳回调的读取串行，无需加锁。
     // dispatch 而非 post：从 on_connect 回调里设置心跳时就地生效。
@@ -316,32 +316,32 @@ void Session::set_heartbeat(int millis, std::string content) {
         auto s = weak.lock();
         if (!s) return;
         s->hb_content_ = std::move(content);
-        // 同步刷新快照：任意线程调用的 heartbeat_content() 读的是它。
+        // 同步刷新快照：任意线程调用的 HeartbeatContent() 读的是它。
         {
             std::lock_guard<std::mutex> lock(s->hb_snapshot_mutex_);
             s->hb_content_snapshot_ = s->hb_content_;
         }
-        s->heartbeat_.reload();
+        s->heartbeat_.Reload();
     });
 }
 
-int Session::heartbeat_interval() const {
-    return heartbeat_.interval();
+int Session::HeartbeatInterval() const {
+    return heartbeat_.Interval();
 }
 
-std::string Session::heartbeat_content() const {
+std::string Session::HeartbeatContent() const {
     // 任意线程可调：读快照，不碰心跳回调的无锁读取路径。
     std::lock_guard<std::mutex> lock(hb_snapshot_mutex_);
     return hb_content_snapshot_;
 }
 
-void Session::set_shrink_policy(std::size_t threshold, int below_count) {
-    // 收缩状态由 io 线程在 maybe_shrink 中无锁读写，所以写入要归位到
+void Session::SetShrinkPolicy(std::size_t Threshold, int BelowCount) {
+    // 收缩状态由 io 线程在 MaybeShrink 中无锁读写，所以写入要归位到
     // io 线程（dispatch：已在 io 线程时就地写）。
     auto weak = weak_from_this();
-    net::dispatch(io_, [weak, threshold, below_count] {
+    net::dispatch(io_, [weak, Threshold, BelowCount] {
         if (auto s = weak.lock())
-            s->read_loop_.set_shrink_policy(threshold, below_count);
+            s->read_loop_.SetShrinkPolicy(Threshold, BelowCount);
     });
 }
 
@@ -349,7 +349,7 @@ void Session::set_shrink_policy(std::size_t threshold, int below_count) {
 // 内部实现
 // ---------------------------------------------------------------------------
 
-std::int32_t Session::handle_data(const std::uint8_t* data, std::size_t len) {
+std::int32_t Session::HandleData(const std::uint8_t* data, std::size_t len) {
     if (!on_data_)
         return static_cast<std::int32_t>(len);
     try {
@@ -363,39 +363,39 @@ std::int32_t Session::handle_data(const std::uint8_t* data, std::size_t len) {
     }
 }
 
-void Session::close_internal(const error_code& ec) {
+void Session::CloseInternal(const error_code& ec) {
     if (state_.exchange(SessionState::Closed) == SessionState::Closed)
         return;
     NETFW_LOG(LogLevel::Info, "session closing: " << (ec ? ec.message()
                                                          : std::string("ok")));
     // 取消失败不能中断关闭流程：后面还有 socket 关闭和 on_closed 通知。
-    read_loop_.stop();
-    recv_timeout_.stop();
-    heartbeat_.stop();
-    // 断开共享发送队列：未写消息立即丢弃；在飞消息已移入 write_pump 的
-    // 缓冲区，由完成回调和 ~Session 负责释放。之后新连接可以 attach 同一
+    read_loop_.Stop();
+    recv_timeout_.Stop();
+    heartbeat_.Stop();
+    // 断开共享发送队列：未写消息立即丢弃；在飞消息已移入 WritePump 的
+    // 缓冲区，由完成回调和 ~Session 负责释放。之后新连接可以 Attach 同一
     // 个 core。
-    write_pump_.detach();
-    send_queue_->detach(this);
+    write_pump_.Detach();
+    send_queue_->Detach(this);
     if (transport_) {
         // 只关 socket、取消挂起的操作；transport / streambuf 留给 ~Session
         // 销毁——挂起的 handler 还引用它们，而 handler 持有 Session 的
         // shared_ptr，所以那时它们一定已经排空。
-        transport_->shutdown_and_close();
+        transport_->ShutdownAndClose();
     }
-    notify_closed(ec);
+    NotifyClosed(ec);
 }
 
-void Session::notify_closed(const error_code& ec) {
+void Session::NotifyClosed(const error_code& ec) {
     // 原子 test-and-set：on_closed 恰好触发一次。
     bool expected = false;
     if (!closed_notified_.compare_exchange_strong(expected, true))
         return;
     // 先摘除再通知：用户回调里遍历 sessions() 时不会看到自己这个已关闭的
-    // 会话，回调里重入 close_session(id) 也只会是 no-op。回调期间的保活由
-    // 调用栈上的强引用提供（close_internal 的所有入口都持有会话）。
+    // 会话，回调里重入 CloseSession(id) 也只会是 no-op。回调期间的保活由
+    // 调用栈上的强引用提供（CloseInternal 的所有入口都持有会话）。
     if (auto m = mgr_.lock())
-        m->remove(id_);
+        m->Remove(id_);
     // 直接调用成员、不加锁：本函数在会话 io 线程上，on_closed 由属主在
     // 开始收发前一次性设置（约束见 session.hpp）。
     if (on_closed_) {
@@ -407,30 +407,30 @@ void Session::notify_closed(const error_code& ec) {
     }
 }
 
-void Session::on_recv_timeout() {
+void Session::OnRecvTimeout() {
     if (state_.load(std::memory_order_acquire) != SessionState::Connected)
         return;
     NETFW_LOG(LogLevel::Info, "session recv timeout");
-    close_internal(net::error::timed_out);
+    CloseInternal(net::error::timed_out);
 }
 
-void Session::on_heartbeat() {
+void Session::OnHeartbeat() {
     if (state_.load(std::memory_order_acquire) != SessionState::Connected)
         return;
-    if (heartbeat_.interval() <= 0)
+    if (heartbeat_.Interval() <= 0)
         return;
     // 只在发送队列空闲时发心跳：还有未写的业务数据就跳过这一轮，免得
     // 心跳挤在业务报文之间。队列非空本身说明链路有流量，对端不会因静默
     // 超时；下一次心跳照常重挂，跳过不会让它停摆。
     //（正在 async_write 的那条已经移出队列，因此它不会阻止心跳入队；
     // 心跳只会排在它之后发送，不会插到报文中间。）
-    const bool idle = send_queue_->empty();
+    const bool idle = send_queue_->Empty();
     // 拷贝而不是 move：hb_content 是每次心跳的持久模板，move 会把它掏空。
-    // 读取在 io 线程、与 set_heartbeat 的写入串行，无需加锁。
-    // "检查空队列 → send()"之间不持锁：这期间别人的入队只会追加到队尾，
+    // 读取在 io 线程、与 SetHeartbeat 的写入串行，无需加锁。
+    // "检查空队列 → Send()"之间不持锁：这期间别人的入队只会追加到队尾，
     // 顺序仍然正确。
     if (idle)
-        send(hb_content_);
+        Send(hb_content_);
 }
 
 } // namespace netfw
