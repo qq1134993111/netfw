@@ -13,11 +13,14 @@
 #include "netfw/session.hpp"
 #include "netfw/session_manager.hpp"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -375,6 +378,178 @@ static void test_pure_components() {
     netfw::detail::reconnect_scheduler::decision use_default;
     use_default.will_reconnect = true;
     CHECK(reconnect.wait_ms(use_default) == 100);
+}
+
+// ---------------------------------------------------------------------------
+// 2e. 复合头分包：int16 msg_type + char[8] name + int32 body_length + body
+// ---------------------------------------------------------------------------
+// 线上布局固定 14 字节（网络序，无结构体 padding）：
+//   [0..1]   msg_type    (int16, 大端)
+//   [2..9]   name        (8 字节定长，不足补 0)
+//   [10..13] body_length (int32, 大端)
+//   [14..]   body_length 字节 body
+
+namespace {
+
+constexpr std::size_t kComplexHeaderBytes = 14;
+
+struct test_frame {
+    std::int16_t msg_type = 0;
+    std::array<char, 8> name{};
+    std::string body;
+};
+
+std::array<char, 8> pad_name(const std::string& name) {
+    std::array<char, 8> out{};
+    std::memcpy(out.data(), name.data(), std::min<std::size_t>(name.size(), 8));
+    return out;
+}
+
+std::string build_complex_frame(std::int16_t msg_type, const std::string& name,
+                                const std::string& body) {
+    std::string out;
+    const auto t = static_cast<std::uint16_t>(msg_type);
+    out.push_back(static_cast<char>((t >> 8) & 0xFF));
+    out.push_back(static_cast<char>(t & 0xFF));
+    const auto n8 = pad_name(name);
+    out.append(n8.data(), n8.size());
+    const auto len = static_cast<std::uint32_t>(body.size());
+    out.push_back(static_cast<char>((len >> 24) & 0xFF));
+    out.push_back(static_cast<char>((len >> 16) & 0xFF));
+    out.push_back(static_cast<char>((len >> 8) & 0xFF));
+    out.push_back(static_cast<char>(len & 0xFF));
+    out += body;
+    return out;
+}
+
+bool parse_complex_frame(const std::uint8_t* d, std::size_t n, test_frame& f) {
+    if (n < kComplexHeaderBytes)
+        return false;
+    f.msg_type = static_cast<std::int16_t>(
+        static_cast<std::uint16_t>((d[0] << 8) | d[1]));
+    std::memcpy(f.name.data(), d + 2, 8);
+    const std::uint32_t raw = (static_cast<std::uint32_t>(d[10]) << 24) |
+                              (static_cast<std::uint32_t>(d[11]) << 16) |
+                              (static_cast<std::uint32_t>(d[12]) << 8) |
+                              static_cast<std::uint32_t>(d[13]);
+    const auto len = static_cast<std::int32_t>(raw);
+    if (len < 0 || kComplexHeaderBytes + static_cast<std::size_t>(len) != n)
+        return false;
+    f.body.assign(reinterpret_cast<const char*>(d + kComplexHeaderBytes),
+                  static_cast<std::size_t>(len));
+    return true;
+}
+
+std::pair<streambuf_const_iter, bool> match_complex_header(
+    streambuf_const_iter begin, streambuf_const_iter end) {
+    const auto avail = static_cast<std::size_t>(end - begin);
+    if (avail < kComplexHeaderBytes)
+        return {begin, false}; // 头还没收全
+    const std::uint32_t raw =
+        (static_cast<std::uint32_t>(static_cast<std::uint8_t>(begin[10])) << 24) |
+        (static_cast<std::uint32_t>(static_cast<std::uint8_t>(begin[11])) << 16) |
+        (static_cast<std::uint32_t>(static_cast<std::uint8_t>(begin[12])) << 8) |
+        static_cast<std::uint32_t>(static_cast<std::uint8_t>(begin[13]));
+    const auto len = static_cast<std::int32_t>(raw);
+    if (len < 0)
+        return {begin, false}; // 非法长度：永远等不齐，最终由 read_until 上限关闭
+    if (static_cast<std::uint64_t>(len) + kComplexHeaderBytes > avail)
+        return {begin, false}; // body 还没收全
+    return {begin + static_cast<std::ptrdiff_t>(kComplexHeaderBytes + len),
+            true};
+}
+
+} // namespace
+
+static void test_complex_header_packets() {
+    std::printf("[test] complex-header packets\n");
+    io_context_pool pool(2);
+    pool.start();
+
+    auto server = Server::create(pool);
+    const uint16_t port = free_port();
+    server->set_on_connect([](const session_ptr& s) {
+        s->set_matcher(match_complex_header);
+        s->set_on_data([](const session_ptr& sess, const std::uint8_t* d,
+                          std::size_t n) -> std::int32_t {
+            sess->send(d, n); // 整帧原样回显
+            return static_cast<std::int32_t>(n);
+        });
+    });
+    CHECK(server->listen("127.0.0.1", port));
+
+    auto client = Client::create(pool);
+    client->set_endpoint("127.0.0.1", port);
+    client->set_matcher(match_complex_header);
+
+    std::mutex got_mutex;
+    std::vector<test_frame> got;
+    client->set_on_data([&](const std::uint8_t* d,
+                            std::size_t n) -> std::int32_t {
+        test_frame f;
+        if (!parse_complex_frame(d, n, f))
+            return -1;
+        std::lock_guard<std::mutex> lock(got_mutex);
+        got.push_back(std::move(f));
+        return static_cast<std::int32_t>(n);
+    });
+    client->start();
+    CHECK(wait_until([&] { return client->is_connected(); }, 3000));
+
+    const std::string binary_body("a\0b", 3);
+    const std::string binary_name("bin\0nm", 6);
+    const std::string big_body(4096, 'q');
+
+    // 依次发送：普通帧、空 body、二进制 name/body、两帧粘包、拆头、拆 body。
+    CHECK(client->send(build_complex_frame(1, "alpha", "hello")));
+    CHECK(client->send(build_complex_frame(-2, "neg", "")));
+    const std::string f3 = build_complex_frame(0x1234, binary_name, binary_body);
+    const std::string f4 = build_complex_frame(7, "two", "x");
+    CHECK(client->send(f3 + f4)); // 粘包
+    CHECK(client->send(build_complex_frame(8, "three", "yy")));
+
+    const std::string split = build_complex_frame(9, "split", "payload");
+    CHECK(client->send(split.substr(0, 5))); // 头只发 5 字节
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    CHECK(client->send(split.substr(5)));
+
+    const std::string big = build_complex_frame(10, "big", big_body);
+    CHECK(client->send(big.substr(0, kComplexHeaderBytes + 2000)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    CHECK(client->send(big.substr(kComplexHeaderBytes + 2000)));
+
+    CHECK(wait_until(
+        [&] {
+            std::lock_guard<std::mutex> lock(got_mutex);
+            return got.size() >= 7;
+        },
+        8000));
+
+    std::vector<test_frame> frames;
+    {
+        std::lock_guard<std::mutex> lock(got_mutex);
+        frames = got;
+    }
+    CHECK(frames.size() == 7);
+    CHECK(frames[0].msg_type == 1);
+    CHECK(frames[0].name == pad_name("alpha"));
+    CHECK(frames[0].body == "hello");
+    CHECK(frames[1].msg_type == -2);
+    CHECK(frames[1].body.empty());
+    CHECK(frames[2].msg_type == 0x1234);
+    CHECK(frames[2].name == pad_name(binary_name));
+    CHECK(frames[2].body == binary_body);
+    CHECK(frames[3].msg_type == 7);
+    CHECK(frames[3].name == pad_name("two"));
+    CHECK(frames[4].msg_type == 8);
+    CHECK(frames[5].msg_type == 9);
+    CHECK(frames[5].body == "payload");
+    CHECK(frames[6].msg_type == 10);
+    CHECK(frames[6].body == big_body);
+
+    client->stop();
+    server->stop();
+    pool.stop();
 }
 
 // ---------------------------------------------------------------------------
@@ -2149,6 +2324,7 @@ int main() {
     test_send_return_value();
     test_pure_components();
     test_length_prefix_packets();
+    test_complex_header_packets();
     test_stream_half_packet();
     test_decode_error_closes();
     test_recv_timeout();
