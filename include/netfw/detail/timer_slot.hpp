@@ -31,15 +31,9 @@ public:
     // 返回 false 表示定时器分配失败（调用方可据此决定是否降级/报错）。
     template <typename Handler>
     bool arm(net::io_context& io, int millis, Handler&& handler) {
-        if (!timer_) {
-            try {
-                timer_ = std::make_unique<net::steady_timer>(io);
-            } catch (const std::exception& e) {
-                NETFW_LOG(LogLevel::Error,
-                    "timer allocation failed: " << e.what());
-                return false;
-            }
-        }
+        if (!timer_) 
+             timer_ = std::make_unique<net::steady_timer>(io);
+
         timer_->expires_after(std::chrono::milliseconds(millis));
         timer_->async_wait(std::forward<Handler>(handler));
         return true;
