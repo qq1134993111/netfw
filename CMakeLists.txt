@@ -41,6 +41,9 @@ add_library(netfw
     src/recv_timeout.cpp
     src/heartbeat.cpp
     src/accept_loop.cpp
+    src/connect_flow.cpp
+    src/reconnect_policy.cpp
+    src/read_loop.cpp
     src/session.cpp
     src/session_manager.cpp
     src/client.cpp

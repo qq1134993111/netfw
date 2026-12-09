@@ -1,6 +1,7 @@
 // netfw/client.cpp - 客户端实现（设计文档 4）
 #include "netfw/client.hpp"
 
+#include "netfw/detail/connect_flow.hpp"
 #include "netfw/detail/send_core.hpp"
 #include "netfw/detail/timer.hpp"
 #include "netfw/io_context_pool.hpp"
@@ -16,7 +17,9 @@ namespace netfw {
 // ---------------------------------------------------------------------------
 
 Client::Client(io_context_pool& pool)
-    : pool_(pool), send_core_(std::make_shared<detail::send_core>()) {}
+    : pool_(pool),
+      connector_(std::make_shared<detail::connect_flow>()),
+      send_core_(std::make_shared<detail::send_core>()) {}
 
 std::shared_ptr<Client> Client::create(io_context_pool& pool) {
     // 构造函数私有，std::make_shared 无法访问；同 Server::create()。
@@ -32,23 +35,21 @@ Client::~Client() {
     // 与 Server 相同：析构可能发生在任意线程，不在这里直接销毁 asio 对象，
     // 而是把它们 move 进任务、post 回客户端自己的 io_context。任务不捕获
     // this，迟到的 handler 拿到的 weak_ptr 都已失效。
-    auto resolver = std::move(resolver_);
-    auto connect_timer = std::move(connect_timer_);
+    auto connector = connector_;
     auto reconnect_timer = std::move(reconnect_timer_);
     auto hb_timer = std::move(hb_timer_);
     auto sess = std::atomic_exchange_explicit(&session_, session_ptr{},
                                               std::memory_order_acq_rel);
-    net::post(*io, [resolver = std::move(resolver),
-                    connect_timer = std::move(connect_timer),
+    net::post(*io, [connector = std::move(connector),
                     reconnect_timer = std::move(reconnect_timer),
                     hb_timer = std::move(hb_timer),
                     sess]() mutable {
-        detail::cancel_timer(connect_timer);
+        if (connector)
+            connector->cancel();
         detail::cancel_timer(reconnect_timer);
         detail::cancel_timer(hb_timer);
         if (sess)
             sess->close();
-        resolver.reset();
     });
 }
 
@@ -81,7 +82,7 @@ void Client::clear_callbacks() {
     on_disconnected_ = {};
     on_data_ = {};
     matcher_ = {};
-    reconnect_fn_ = {};
+    reconnect_.clear_policy_fn();
     hb_fn_ = {};
 }
 
@@ -92,9 +93,7 @@ void Client::set_endpoint(std::string host, std::uint16_t port) {
 
 void Client::set_reconnect(int max_attempts, int interval_ms,
                            reconnect_policy_fn fn) {
-    max_reconnect_ = max_attempts;
-    reconnect_interval_ms_ = interval_ms;
-    reconnect_fn_ = std::move(fn);
+    reconnect_.configure(max_attempts, interval_ms, std::move(fn));
 }
 
 void Client::set_heartbeat(int interval_ms, std::string content,
@@ -207,35 +206,22 @@ session_ptr Client::session() const {
 // ---------------------------------------------------------------------------
 
 void Client::connect_flow_start() {
-    if (!resolver_)
-        resolver_ = std::make_unique<net::ip::tcp::resolver>(*io_.load());
-    const std::string port_str = std::to_string(port_);
+    // 一次连接尝试交给 connect_flow：resolve/open/connect/超时都在组件内，
+    // 成功时把已连接的 socket 交回这里创建 Session。
     auto weak = weak_from_this();
-    resolver_->async_resolve(
-        host_, port_str,
-        [weak](const error_code& ec,
-               net::ip::tcp::resolver::results_type results) {
-            auto self = weak.lock();
-            if (!self)
-                return;
-            if (ec) {
-                if (ec == net::error::operation_aborted)
-                    return;
-                NETFW_LOG(LogLevel::Warn, "client resolve failed: "
-                    << ec.message());
+    connector_->begin(
+        *io_.load(), host_, port_, connect_timeout_ms_, sock_opts_,
+        [weak](net::ip::tcp::socket&& socket) {
+            if (auto self = weak.lock())
+                self->on_socket_ready(std::move(socket));
+        },
+        [weak](const error_code& ec) {
+            if (auto self = weak.lock())
                 self->handle_error(ec);
-                return;
-            }
-            if (results.empty()) {
-                self->handle_error(net::error::host_not_found);
-                return;
-            }
-            self->do_connect(results);
         });
 }
 
-void Client::do_connect(
-    const net::ip::tcp::resolver::results_type& results) {
+void Client::on_socket_ready(net::ip::tcp::socket&& socket) {
     // 配置/回调在 start() 前已固定，io 线程直接读，不需要 mutex。
     // 发送队列复用 Client 持有的 send_core：每次连接只是换一个 attach 的
     // Session，Client::send() 无需关心当前是哪一个会话。
@@ -250,11 +236,11 @@ void Client::do_connect(
         sess->set_recv_timeout(recv_timeout_ms_);
     // streambuf 收缩策略：默认 0/0 = 关闭；这里无条件下发（0 也代表关闭）。
     sess->set_shrink_policy(shrink_threshold_, shrink_below_count_);
-    // connecting 是 atomic；session 走原子快照发布给用户线程。
+    // session 走原子快照发布给用户线程。
     std::atomic_store_explicit(&session_, sess, std::memory_order_release);
     connecting_ = true;
 
-    // 会话生命周期的回调只持弱引用：会话由 Client 的 `session_` 强持有，
+    // 会话生命周期的回调只持弱引用：会话由 Client 的 session_ 强持有，
     // 这里强捕获会构成引用循环。
     sess->set_on_data(
         [weak = weak_from_this()](const session_ptr&, const std::uint8_t* p,
@@ -282,102 +268,37 @@ void Client::do_connect(
             self->session_closed_on_io(ec);
     });
 
-    // 连接超时。
-    const int connect_timeout = connect_timeout_ms_;
-    if (connect_timeout > 0) {
-        connect_timer_ = detail::make_timer(*io_.load());
-        if (connect_timer_) {
-            auto weak = weak_from_this();
-            detail::arm_timer(*connect_timer_, connect_timeout,
-                [weak](const error_code& ec) {
-                    if (ec)
-                        return;
-                    auto self = weak.lock();
-                    if (!self)
-                        return;
-                    self->on_connect_timeout();
-                });
-        }
-    }
-
-    std::vector<net::ip::tcp::endpoint> endpoints(results.begin(),
-                                                  results.end());
-
-    // results 在 connect_flow_start 已检查非空，但 do_connect 也可单独进入；
-    // 空 vector 上不能调 front()。
-    if (endpoints.empty()) {
-        NETFW_LOG(LogLevel::Warn, "client resolve returned no endpoints");
-        handle_error(net::error::host_not_found);
+    sess->attach_socket(std::move(socket));
+    if (!sess->is_open() && sess->state() != SessionState::Connecting) {
+        // 例如 TLS context 创建失败
+        NETFW_LOG(LogLevel::Error, "client session setup failed");
+        handle_error(net::error::operation_not_supported);
         return;
     }
 
-    auto socket = std::make_unique<net::ip::tcp::socket>(*io_.load());
-    error_code open_ec;
-    socket->open(endpoints.front().protocol(), open_ec);
-    if (open_ec) {
-        NETFW_LOG(LogLevel::Warn, "client socket open failed: "
-            << open_ec.message());
-        handle_error(open_ec);
-        return;
-    }
-    socket_options::apply(*socket, sock_opts_);
-
-    // 在 unique_ptr 被 move 进 completion handler 之前先绑定 socket 引用。
-    // 参数求值顺序是未指定的：如果 handler 参数（move 了 `socket`）先被
-    // 求值，`*socket` 就会绑定到一个已被 move 走（为空）的指针，asio 的
-    // range_connect_op 之后会解引用它。
-    net::ip::tcp::socket& sock_ref = *socket;
     auto weak = weak_from_this();
-    net::async_connect(
-        sock_ref, endpoints,
-        [weak, sess, socket = std::move(socket)](
-            const error_code& ec, const net::ip::tcp::endpoint&) {
-            auto self = weak.lock();
-            if (!self)
+    if (sess->is_tls()) {
+        // 握手完成本来就派发在本 io 线程上（socket 在 connect_flow 里用
+        // 客户端的 io_context 构造），不需要再 post 绕一圈。
+        sess->async_handshake([weak, sess](const error_code& hec) {
+            auto s = weak.lock();
+            if (!s)
                 return;
-            if (ec) {
-                if (ec == net::error::operation_aborted)
-                    return; // 被 stop()/超时路径取消
-                NETFW_LOG(LogLevel::Warn, "client connect failed: "
-                    << ec.message());
-                self->handle_error(ec);
+            if (!s->still_current(sess))
                 return;
-            }
-            if (!self->still_current(sess))
-                return;
-            self->connect_timer_.reset();
-            sess->attach_socket(std::move(*socket));
-            if (!sess->is_open() &&
-                sess->state() != SessionState::Connecting) {
-                // 例如 TLS context 创建失败
-                NETFW_LOG(LogLevel::Error, "client session setup failed");
-                self->handle_error(net::error::operation_not_supported);
+            s->connecting_ = false;
+            if (hec) {
+                NETFW_LOG(LogLevel::Warn,
+                    "client TLS handshake failed: " << hec.message());
+                s->handle_error(hec);
                 return;
             }
-            if (sess->is_tls()) {
-                // 握手完成本来就派发在本 io 线程上（socket 在 do_connect
-                // 里用客户端的 io_context 构造），不需要再 post 绕一圈。
-                sess->async_handshake([weak, sess](const error_code& hec) {
-                    auto s = weak.lock();
-                    if (!s)
-                        return;
-                    if (!s->still_current(sess))
-                        return;
-                    s->connecting_ = false;
-                    if (hec) {
-                        NETFW_LOG(LogLevel::Warn,
-                            "client TLS handshake failed: "
-                            << hec.message());
-                        s->handle_error(hec);
-                        return;
-                    }
-                    s->on_connected_success(sess);
-                });
-            } else {
-                self->connecting_ = false;
-                self->on_connected_success(sess);
-            }
+            s->on_connected_success(sess);
         });
+    } else {
+        connecting_ = false;
+        on_connected_success(sess);
+    }
 }
 
 bool Client::still_current(const session_ptr& sess) {
@@ -404,18 +325,12 @@ void Client::on_connected_success(const session_ptr& sess) {
     start_hb();
 }
 
-void Client::on_connect_timeout() {
-    if (connecting_.load()) {
-        NETFW_LOG(LogLevel::Warn, "client connect timed out");
-        handle_error(net::error::timed_out);
-    }
-}
-
 void Client::handle_error(const error_code& ec) {
     connecting_ = false;
+    if (connector_)
+        connector_->cancel(); // 连接尝试可能还在 resolve/connect
     session_ptr sess = std::atomic_exchange_explicit(&session_, session_ptr{},
                                                      std::memory_order_acq_rel);
-    detail::cancel_timer(connect_timer_);
     // "抑制会话关闭回调"的决策与标志写入在本 io 线程内连续完成，
     // sess->close() 由紧接着读回的标志门控。handle_error / do_user_stop /
     // session_closed_on_io 都在同一个 io 线程串行执行，用户线程不碰
@@ -467,46 +382,14 @@ void Client::finish_attempt(const error_code& ec) {
 }
 
 bool Client::decide_reconnect() {
-    // 重连配置在 start() 前固定；user_stop / attempts 是 atomic 快照。
-    const int max_a = max_reconnect_;
-    const int interval = reconnect_interval_ms_;
-    const reconnect_policy_fn fn = reconnect_fn_;
-    const bool stopped = user_stop_.load();
-    const int current = attempts_.load();
-    last_wait_ms_ = -1; // io 线程独占
-    if (stopped)
-        return false;
-    if (fn) {
-        // 策略函数返回 want=false 表示"不再重连"（例如达到最大次数）；
-        // 配置的上限（max_a > 0 时 current < max_a）同样要满足。
-        bool want = false;
-        int wait = 0;
-        try {
-            auto result = fn(current, max_a, interval);
-            want = result.first;
-            wait = result.second;
-        } catch (const std::exception& e) {
-            NETFW_LOG(LogLevel::Error, "reconnect policy threw: " << e.what());
-            return false;
-        }
-        if (!want)
-            return false;
-        if (max_a > 0 && current >= max_a)
-            return false; // 配置的上限优先于策略 fn 的"想重连"
-        // last_wait_ms 是 io 独占状态，不需要 mutex；负值按 0（默认间隔）处理。
-        if (wait < 0)
-            wait = 0;
-        last_wait_ms_ = wait;
-        return true;
-    }
-    if (max_a <= 0)
-        return true; // unlimited
-    return current < max_a;
+    const auto result = reconnect_.decide(attempts_.load(), user_stop_.load());
+    last_wait_ms_ = result.first ? result.second : -1;
+    return result.first;
 }
 
 void Client::schedule_reconnect() {
     // 两者都由 io 线程独占访问（配置在 start() 前固定），不需要 mutex。
-    int wait = last_wait_ms_ > 0 ? last_wait_ms_ : reconnect_interval_ms_;
+    int wait = last_wait_ms_ >= 0 ? last_wait_ms_ : reconnect_.interval_ms();
     // 负 interval（用户配置错误）按 0 处理，避免传给 expires_after。
     if (wait < 0)
         wait = 0;
@@ -534,7 +417,8 @@ void Client::schedule_reconnect() {
 }
 
 void Client::do_user_stop() {
-    detail::cancel_timer(connect_timer_);
+    if (connector_)
+        connector_->cancel();
     detail::cancel_timer(reconnect_timer_);
     stop_hb();
 

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "netfw/compat.hpp"
+#include "netfw/detail/reconnect_policy.hpp"
 #include "netfw/session.hpp"
 #include "netfw/socket_options.hpp"
 
@@ -16,7 +17,8 @@ namespace netfw {
 class io_context_pool;
 
 namespace detail {
-class send_core; // 跨连接的发送队列（src/../detail/send_core.hpp）
+class send_core;    // 跨连接的发送队列（detail/send_core.hpp）
+class connect_flow; // 一次连接尝试（detail/connect_flow.hpp）
 }
 
 // TCP/TLS 客户端。**必须由 std::shared_ptr 持有**：所有异步回调都只持
@@ -119,7 +121,9 @@ private:
     std::string host_;         // set_endpoint() 设置，start() 前固定
     std::uint16_t port_ = 0;   // set_endpoint() 设置，start() 前固定
     std::atomic<net::io_context*> io_{nullptr}; // 由 start() 设置，跨线程读取
-    std::unique_ptr<net::ip::tcp::resolver> resolver_; // 仅 io 线程访问
+    // 连接尝试（resolve/open/connect/超时）由组件负责；异步 handler 在
+    // 组件内部用 shared_ptr 保活，Client 析构时把它投递回 io 线程 cancel。
+    std::shared_ptr<detail::connect_flow> connector_;
     // 发送队列由 Client 持有、Session 每次连接 attach 进来：Client::send()
     // 只碰这把队列锁，不需要再对 session_ 做 atomic load。
     std::shared_ptr<detail::send_core> send_core_;
@@ -142,9 +146,7 @@ private:
     std::atomic<bool> running_{false};
 
     // ---- 配置（start() 前设置一次，之后只读）----
-    int max_reconnect_ = 0; // 无策略函数时 <= 0 表示不限次数
-    int reconnect_interval_ms_ = 3000;
-    reconnect_policy_fn reconnect_fn_;
+    detail::reconnect_policy reconnect_;
     int hb_interval_ms_ = 0;
     std::string hb_content_;
     heartbeat_content_fn hb_fn_;
@@ -165,16 +167,14 @@ private:
     client_data_callback on_data_;
 
     // ---- 定时器（仅 io 线程访问）----
-    std::unique_ptr<net::steady_timer> connect_timer_;
     std::unique_ptr<net::steady_timer> reconnect_timer_;
     std::unique_ptr<net::steady_timer> hb_timer_;
 
     // ---- 内部实现（定义在 src/client.cpp）----
     bool still_current(const session_ptr& sess);
     void connect_flow_start();
-    void do_connect(const net::ip::tcp::resolver::results_type& results);
+    void on_socket_ready(net::ip::tcp::socket&& socket);
     void on_connected_success(const session_ptr& sess);
-    void on_connect_timeout();
     void handle_error(const error_code& ec);
     void session_closed_on_io(const error_code& ec);
     void finish_attempt(const error_code& ec);
