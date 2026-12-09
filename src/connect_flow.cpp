@@ -1,8 +1,10 @@
 // netfw/detail/connect_flow.cpp - 客户端一次连接尝试实现（内部）
 #include "netfw/detail/connect_flow.hpp"
 
-#include "netfw/detail/timer.hpp"
 #include "netfw/log.hpp"
+
+#include <chrono>
+#include <exception>
 
 #include <utility>
 #include <vector>
@@ -135,12 +137,18 @@ void connect_flow::fail(const error_code& ec) {
 }
 
 void connect_flow::arm_timeout() {
-    if (!timer_)
-        timer_ = make_timer(*io_);
-    if (!timer_)
-        return; // 降级：本次尝试没有连接超时
+    if (!timer_) {
+        try {
+            timer_ = std::make_unique<net::steady_timer>(*io_);
+        } catch (const std::exception& e) {
+            NETFW_LOG(LogLevel::Error,
+                "client connect timer allocation failed: " << e.what());
+            return; // 降级：本次尝试没有连接超时
+        }
+    }
+    timer_->expires_after(std::chrono::milliseconds(timeout_ms_));
     auto self = shared_from_this();
-    arm_timer(*timer_, timeout_ms_, [self](const error_code& ec) {
+    timer_->async_wait([self](const error_code& ec) {
         if (ec)
             return;
         if (!self->active_)

@@ -35,7 +35,6 @@ include/netfw/
   server.hpp             # 服务端（listen/stop、SessionManager、握手分发）
   detail/
     transport.hpp        # TCP/TLS 传输抽象（async_read_some / read_until / write / handshake）
-    timer.hpp            # 定时器创建/武装/取消的底层工具
     timer_slot.hpp       # 单个 steady_timer 的轻量封装（模板 arm，无 std::function）
     send_core.hpp        # 跨连接复用的发送队列
     recv_timeout.hpp     # 入站静默超时（接收看门狗）

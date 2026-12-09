@@ -1,9 +1,11 @@
 // netfw/detail/accept_loop.cpp - 服务端 accept 循环实现（内部）
 #include "netfw/detail/accept_loop.hpp"
 
-#include "netfw/detail/timer.hpp"
 #include "netfw/io_context_pool.hpp"
 #include "netfw/log.hpp"
+
+#include <chrono>
+#include <exception>
 
 namespace netfw {
 namespace detail {
@@ -121,8 +123,14 @@ void accept_loop::schedule_backoff() {
     // 用成员 timer 延迟重试，避免忙循环；timer 由本组件拥有，
     // shutdown()/start() 会取消它。分配失败（OOM）时不能让 accept
     // 停摆：清零计数、立即重试，退化为没有退避。
-    if (!backoff_timer_)
-        backoff_timer_ = make_timer(*io_);
+    if (!backoff_timer_) {
+        try {
+            backoff_timer_ = std::make_unique<net::steady_timer>(*io_);
+        } catch (const std::exception& e) {
+            NETFW_LOG(LogLevel::Error, "server backoff timer allocation "
+                "failed: " << e.what());
+        }
+    }
     if (!backoff_timer_) {
         NETFW_LOG(LogLevel::Error, "server backoff timer "
             "unavailable, retrying accept without backoff");
@@ -132,7 +140,8 @@ void accept_loop::schedule_backoff() {
     }
 
     auto self = shared_from_this();
-    arm_timer(*backoff_timer_, kBackoffDelayMs, [self](const error_code& tec) {
+    backoff_timer_->expires_after(std::chrono::milliseconds(kBackoffDelayMs));
+    backoff_timer_->async_wait([self](const error_code& tec) {
         if (tec)
             return; // 已取消
         self->consecutive_errors_ = 0;

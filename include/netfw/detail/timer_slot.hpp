@@ -2,8 +2,10 @@
 #pragma once
 
 #include "netfw/compat.hpp"
-#include "netfw/detail/timer.hpp"
+#include "netfw/log.hpp"
 
+#include <chrono>
+#include <exception>
 #include <memory>
 #include <utility>
 
@@ -30,16 +32,28 @@ public:
     template <typename Handler>
     bool arm(net::io_context& io, int millis, Handler&& handler) {
         if (!timer_) {
-            timer_ = make_timer(io);
-            if (!timer_)
-                return false; // 降级：本组件没有定时器
+            try {
+                timer_ = std::make_unique<net::steady_timer>(io);
+            } catch (const std::exception& e) {
+                NETFW_LOG(LogLevel::Error,
+                    "timer allocation failed: " << e.what());
+                return false;
+            }
         }
-        arm_timer(*timer_, millis, std::forward<Handler>(handler));
+        timer_->expires_after(std::chrono::milliseconds(millis));
+        timer_->async_wait(std::forward<Handler>(handler));
         return true;
     }
 
     // 取消挂起的等待并释放定时器（下次 arm 时重建）。
-    void cancel() { cancel_timer(timer_); }
+    // 用 error_code 版本：关闭/重置路径不能因为取消失败而抛出。
+    void cancel() {
+        if (!timer_)
+            return;
+        error_code ec;
+        timer_->cancel(ec);
+        timer_.reset();
+    }
 
 private:
     std::unique_ptr<net::steady_timer> timer_;
