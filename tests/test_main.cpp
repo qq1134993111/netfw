@@ -191,6 +191,24 @@ static void test_io_context_pool() {
     CHECK(!pool.Running());
 }
 
+// Stop() 之后必须能再次 Start()：io_context 需要 restart() 才能重新 run()。
+static void test_io_context_pool_restart() {
+    std::printf("[test] IoContextPool stop/start restart\n");
+    IoContextPool pool(2);
+    pool.Start();
+    std::atomic<int> hits{0};
+    net::post(pool.Next(), [&] { ++hits; });
+    CHECK(wait_until([&] { return hits.load() == 1; }));
+    pool.Stop();
+    CHECK(!pool.Running());
+
+    pool.Start();
+    CHECK(pool.Running());
+    net::post(pool.Next(), [&] { ++hits; });
+    CHECK(wait_until([&] { return hits.load() == 2; }));
+    pool.Stop();
+}
+
 // 抛异常的 handler 必须被记录日志、不能杀死工作线程，且 io_context
 // 之后必须继续服务（IoContextPool::RunContext）。
 static void test_pool_survives_handler_exception() {
@@ -2341,6 +2359,7 @@ int main() {
     test_log_location();
 #endif
     test_io_context_pool();
+    test_io_context_pool_restart();
     test_pool_survives_handler_exception();
     test_plain_echo();
     test_send_return_value();
