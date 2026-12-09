@@ -185,8 +185,10 @@ private:
 
     // ---- 异步发送队列 ----
     // 队列本身可以跨连接复用（Client 持有的 send_core）；Session 只在
-    // attach 期间拥有排空权。
+    // attach 期间拥有排空权。write_buf_ 是当前在飞消息的缓冲区（io 线程
+    // 独占）：地址稳定，asio 的 async_write 可以安全引用它直到完成回调。
     std::shared_ptr<detail::send_core> send_core_;
+    std::string write_buf_;
 
     // ---- 定时器 ----
     std::unique_ptr<net::steady_timer> recv_timer_;

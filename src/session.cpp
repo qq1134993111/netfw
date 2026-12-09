@@ -543,28 +543,23 @@ void Session::do_write() {
         !transport_)
         return; // 已关闭（或已被新连接取代）的会话不碰共享队列
 
-    // 队首由 send_core 给出：deque 的 push 不失效已有元素引用，异步写期间
-    // 地址稳定；完成回调弹出队首后才释放缓冲区。
-    const std::string* out = send_core_->begin_write(this);
-    if (!out)
+    // 把队首 move 到 write_buf_ 并从队列移除：完成回调里不再需要队列锁。
+    // write_buf_ 是会话成员、地址稳定，asio 的 async_write 可以一直引用它。
+    if (!send_core_->take_front(this, write_buf_))
         return;
 
-    // handler 持有 self，保证写期间 Session 不会析构（同 do_read）。
+    // handler 持有 self，保证写期间 Session（连同 write_buf_）不会析构。
     auto self = shared_from_this();
     transport_->async_write(
-        net::const_buffer(out->data(), out->size()),
+        net::const_buffer(write_buf_.data(), write_buf_.size()),
         [self](const error_code& ec) {
-            // 先结束这次写：弹出队首；若连接已换，send_core 会唤醒新会话
-            // 继续排空（more == false 的情况）。
-            const bool more = self->send_core_->finish_write(self.get());
             if (ec && ec != net::error::operation_aborted) {
                 NETFW_LOG(LogLevel::Warn, "session " << self->id_
                     << " write error: " << ec.message());
                 self->close_internal(ec);
                 return;
             }
-            if (more)
-                self->do_write();
+            self->do_write(); // 继续排空（没有消息时 take_front 会复位状态）
         });
 }
 
@@ -576,8 +571,8 @@ void Session::close_internal(const error_code& ec) {
     // 取消失败不能中断关闭流程：后面还有 socket 关闭和 on_closed 通知。
     detail::cancel_timer(recv_timer_);
     detail::cancel_timer(hb_timer_);
-    // 断开共享发送队列：在飞写的队首留给完成回调弹出，其余消息丢弃；
-    // 之后新连接可以 attach 到同一个 send_core 继续使用。
+    // 断开共享发送队列：未写消息立即丢弃；在飞消息已移入 write_buf_，
+    // 由完成回调和 ~Session 负责释放。之后新连接可以 attach 同一个 core。
     send_core_->detach(this);
     if (transport_) {
         // 只关 socket、取消挂起的操作；transport / streambuf 留给 ~Session
@@ -660,9 +655,11 @@ void Session::hb_fire() {
         return;
     if (hb_interval_ms_.load() <= 0)
         return;
-    // 只在发送队列空闲时发心跳：队列里还有业务数据（含正在写的那条）时
-    // 跳过这一轮，免得心跳挤在业务报文之间。队列非空本身说明链路有流量，
-    // 对端不会因静默超时；下一次心跳照常重挂，跳过不会让它停摆。
+    // 只在发送队列空闲时发心跳：还有未写的业务数据就跳过这一轮，免得
+    // 心跳挤在业务报文之间。队列非空本身说明链路有流量，对端不会因静默
+    // 超时；下一次心跳照常重挂，跳过不会让它停摆。
+    //（正在 async_write 的那条已经移出队列，因此它不会阻止心跳入队；
+    // 心跳只会排在它之后发送，不会插到报文中间。）
     const bool idle = send_core_->empty();
     // 拷贝而不是 move：hb_content 是每次心跳的持久模板，move 会把它掏空。
     // 读取在 io 线程、与 set_heartbeat 的写入串行，无需加锁。

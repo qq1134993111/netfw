@@ -15,8 +15,8 @@ namespace detail {
 // 每次连接 attach/detach。这样 Client::send() 只碰这把队列锁，不需要再对
 // session 的 shared_ptr 做 atomic load。
 //
-// 队列在连接切换时不会被清空：正在 async_write 的队首必须留到完成回调，
-// 换连接后由新的 Session 接着排空。
+// 消息一旦被 take_front 取走就离开队列（在飞缓冲区由会话自己持有），所以
+// 连接切换时队列里只有未写消息，detach 可以无条件清空。
 class send_core {
 public:
     // 任意线程：入队。当前没有 attach 的连接时返回 false（消息丢弃）。
@@ -29,12 +29,9 @@ public:
     void attach(const void* owner, std::function<void()> kick);
     void detach(const void* owner);
 
-    // io 线程：取出队首开始写。owner 不是当前连接、或没有消息时返回 nullptr。
-    const std::string* begin_write(const void* owner);
-
-    // io 线程：写完成。owner 仍是当前连接且队列还有消息时返回 true（调用方
-    // 直接继续 do_write）；否则返回 false，必要时已在锁外触发新连接的 kick。
-    bool finish_write(const void* owner);
+    // io 线程：把队首 move 到 out 并从队列移除。owner 不是当前连接、或
+    // 没有消息时返回 false。
+    bool take_front(const void* owner, std::string& out);
 
     // 任意线程：队列是否为空（用于心跳判断是否插队）。
     bool empty() const;
@@ -44,8 +41,7 @@ private:
     std::deque<std::string> queue_;
     const void* owner_ = nullptr;
     bool attached_ = false;
-    bool writing_ = false;   // 排空在途：kick 已投递或 async_write 正在进行
-    bool in_flight_ = false; // 正在等 async_write 的 completion
+    bool writing_ = false; // 排空在途：kick 已投递或 async_write 正在进行
     std::function<void()> kick_;
 };
 
