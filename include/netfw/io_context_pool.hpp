@@ -39,10 +39,10 @@ public:
     std::size_t Size() const { return contexts_.size(); }
 
     // 轮询选取下一个 io_context。
-    net::io_context& Next();
+    netfw::IoContext& Next();
     std::size_t NextIndex();
 
-    net::io_context& At(std::size_t index);
+    netfw::IoContext& At(std::size_t index);
 
 private:
     // 池内 io_context 的包装：把 execution_context 的 protected
@@ -52,26 +52,32 @@ private:
     // （释放 service）"，而队列里的 handler 可能持有 Server/Client 在析构时
     // post 出来的清理任务（acceptor、定时器、resolver、会话）——那些 asio
     // 对象可能属于另一个已经被销毁的上下文，析构时就会访问已释放的 service。
-    class PoolContext : public net::io_context {
+#if defined(NETFW_BOOST_ASIO_162)
+    // Boost 1.62 的 io_service 是单体类，没有 execution_context 的
+    // shutdown()/destroy()；析构顺序由 io_service 自己处理。
+    class PoolContext : public netfw::IoContext {};
+#else
+    class PoolContext : public netfw::IoContext {
     public:
-        using net::io_context::shutdown;
-        using net::io_context::destroy;
+        using netfw::IoContext::shutdown;
+        using netfw::IoContext::destroy;
     };
+#endif
 
     // 在调用方（工作线程）上运行一个 io_context。asio 通常会把异常拦在
     // completion handler 内部（io_context::catch_and_dispatch 会在 run()
     // 调用点重新抛出），因此 run() 在这里可能抛异常。捕获并记录日志，
     // 避免单个坏 handler 终止整个进程，然后继续运行——除非在展开栈期间
     // 池已被停止。
-    void RunContext(net::io_context& ctx);
+    void RunContext(netfw::IoContext& ctx);
 
     std::vector<std::unique_ptr<PoolContext>> contexts_;
     // work guard 保持每个 io_context 存活（否则没有待处理任务时 run()
     // 会立即返回，工作线程随之退出）。
 #if defined(NETFW_BOOST_ASIO_162)
-    std::vector<std::unique_ptr<net::io_context::work>> guards_;
+    std::vector<std::unique_ptr<netfw::IoContext::work>> guards_;
 #else
-    std::vector<net::executor_work_guard<net::io_context::executor_type>> guards_;
+    std::vector<net::executor_work_guard<netfw::IoContext::executor_type>> guards_;
 #endif
     std::vector<std::thread> workers_;
     std::atomic<std::size_t> cursor_{0};

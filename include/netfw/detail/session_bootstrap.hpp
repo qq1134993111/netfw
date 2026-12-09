@@ -33,7 +33,7 @@ using client_ready_handler = std::function<void(const session_ptr&)>;
 
 // 创建并配置 Session（不 Attach、不发布）。数据/关闭回调由调用方以
 // 弱引用包装后传入，避免会话和 Client 形成引用环。
-session_ptr MakeClientSession(net::io_context& io,
+session_ptr MakeClientSession(netfw::IoContext& io,
                                 const ClientSessionConfig& config,
                                 std::shared_ptr<SendQueue> core,
                                 client_data_handler on_data,

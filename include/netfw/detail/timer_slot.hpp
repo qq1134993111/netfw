@@ -28,11 +28,10 @@ public:
     TimerSlot& operator=(TimerSlot&&) = default;
 
     template <typename Handler>
-    void Arm(net::io_context& io, int millis, Handler&& handler) {
+    void Arm(netfw::IoContext& io, int millis, Handler&& handler) {
         if (!timer_)
             timer_ = std::make_unique<net::steady_timer>(io);
-        timer_->expires_after(std::chrono::milliseconds(millis));
-        timer_->async_wait(std::forward<Handler>(handler));
+        ArmTimer(*timer_, millis, std::forward<Handler>(handler));
     }
 
     // 取消挂起的等待并释放定时器（下次 Arm 时重建）。

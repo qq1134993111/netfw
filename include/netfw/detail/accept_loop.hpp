@@ -30,7 +30,7 @@ public:
     explicit AcceptLoop(IoContextPool& pool) : pool_(pool) {}
 
     // accept io 线程：解析/绑定/监听并启动循环。成功返回 true。
-    bool Start(net::io_context& io, const std::string& host,
+    bool Start(netfw::IoContext& io, const std::string& host,
                std::uint16_t port, socket_handler on_socket);
 
     // accept io 线程：取消退避、关闭 acceptor；可重复调用。
@@ -43,7 +43,7 @@ private:
     void ScheduleBackoff();
 
     IoContextPool& pool_;
-    net::io_context* io_ = nullptr;
+    netfw::IoContext* io_ = nullptr;
     std::unique_ptr<net::ip::tcp::acceptor> acceptor_;
     std::unique_ptr<net::steady_timer> backoff_timer_;
     // 连续 accept 错误计数；只在 accept_io 线程读写。

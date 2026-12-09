@@ -32,7 +32,7 @@ std::shared_ptr<Client> Client::Create(IoContextPool& pool) {
 
 Client::~Client() {
     running_.store(false);
-    net::io_context* io = io_.load();
+    netfw::IoContext* io = io_.load();
     if (!io)
         return; // 从未 Start()：没有需要归位到 io 线程的资源
 
@@ -41,10 +41,10 @@ Client::~Client() {
     // this，迟到的 handler 拿到的 weak_ptr 都已失效。
     auto connector = connector_;
     auto hb = heartbeat_;
-    auto reconnect = std::move(reconnect_);
+    auto reconnect = std::make_shared<detail::ReconnectScheduler>(std::move(reconnect_));
     auto sess = std::atomic_exchange_explicit(&session_, session_ptr{},
                                               std::memory_order_acq_rel);
-    net::post(*io, [connector = std::move(connector),
+    Post(*io, [connector = std::move(connector),
                     hb = std::move(hb),
                     reconnect = std::move(reconnect),
                     sess]() mutable {
@@ -52,7 +52,7 @@ Client::~Client() {
             connector->Cancel();
         if (hb)
             hb->Stop();
-        reconnect.Cancel();
+        reconnect->Cancel();
         if (sess)
             sess->Close();
     });
@@ -151,12 +151,12 @@ void Client::Start() {
     ever_connected_ = false;
     connecting_ = false;
     running_.store(true);
-    net::io_context& io = pool_.Next();
+    netfw::IoContext& io = pool_.Next();
     io_.store(&io);
     NETFW_LOG(LogLevel::Info, "client starting, connecting to "
         << host_ << ":" << port_);
     auto weak = weak_from_this();
-    net::dispatch(io, [weak] {
+    Dispatch(io, [weak] {
         if (auto self = weak.lock())
             self->ConnectFlowStart();
     });
@@ -168,9 +168,9 @@ void Client::Stop() {
         return;
     user_stop_ = true;
     running_.store(false);
-    if (net::io_context* io = io_.load()) {
+    if (netfw::IoContext* io = io_.load()) {
         auto weak = weak_from_this();
-        net::dispatch(*io, [weak] {
+        Dispatch(*io, [weak] {
             if (auto self = weak.lock())
                 self->DoUserStop();
         });

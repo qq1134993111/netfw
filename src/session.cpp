@@ -27,7 +27,7 @@ std::uint64_t Session::NextId() {
 // Session 公共 API
 // ---------------------------------------------------------------------------
 
-Session::Session(net::io_context& io, const std::shared_ptr<SessionManager>& mgr,
+Session::Session(netfw::IoContext& io, const std::shared_ptr<SessionManager>& mgr,
                  const SocketOptions& opts, const TlsConfig& tls,
                  std::shared_ptr<detail::SendQueue> send_queue)
     : io_(io), mgr_(mgr), opts_(opts), tls_(tls),
@@ -61,8 +61,13 @@ void Session::AttachSocket(net::ip::tcp::socket&& socket) {
     // io_context 上。asio 的执行上下文在 I/O 对象构造时固化，move 不会
     // 换绑；传进来一个绑在别处的 socket，它的反应堆注册和 completion
     // 派发都会留在那个上下文里，会话的串行化前提随之失效。
+#if defined(NETFW_BOOST_ASIO_162)
+    assert(static_cast<const void*>(&socket.get_io_service()) ==
+           static_cast<const void*>(&io_));
+#else
     assert(static_cast<const void*>(&socket.get_executor().context()) ==
            static_cast<const void*>(&io_));
+#endif
 #endif
     // 选项失败不拒绝会话（它们只是性能/保活优化），但要留痕。
     if (!SocketOptions::Apply(socket, opts_))
@@ -109,7 +114,7 @@ void Session::AttachSocket(net::ip::tcp::socket&& socket) {
     auto weak = weak_from_this();
     send_queue_->Attach(this, [weak] {
         if (auto s = weak.lock())
-            net::dispatch(s->io_, [s] {
+            Dispatch(s->io_, [s] {
                 s->write_pump_.Write(std::shared_ptr<void>(s));
             });
     });
@@ -127,7 +132,7 @@ void Session::Start() {
     auto weak = weak_from_this();
     // dispatch 而非 post：从会话自己的 io 线程调用时（Server/Client 的
     // 回调路径）就地执行，其他线程调用等价于 post。
-    net::dispatch(io_, [weak] {
+    Dispatch(io_, [weak] {
         auto s = weak.lock();
         if (!s) return;
         bool expected = false;
@@ -156,7 +161,7 @@ void Session::Close() {
     auto weak = weak_from_this();
     // dispatch：已在 io 线程上（例如从 on_data / on_close 回调里关闭会话）
     // 就地关闭；其他线程调用时等价于 post，仍然安全。
-    net::dispatch(io_, [weak] {
+    Dispatch(io_, [weak] {
         if (auto s = weak.lock())
             s->CloseInternal(net::error::operation_aborted);
     });
@@ -297,7 +302,7 @@ void Session::SetRecvTimeout(int millis) {
     auto weak = weak_from_this();
     // 配置写入必须归位到 io 线程（timer 归它独占）；dispatch 让
     // 从 on_connect 之类的回调里调用时直接生效。
-    net::dispatch(io_, [weak] {
+    Dispatch(io_, [weak] {
         if (auto s = weak.lock())
             s->recv_timeout_.Reload();
     });
@@ -312,7 +317,7 @@ void Session::SetHeartbeat(int millis, std::string content) {
     auto weak = weak_from_this();
     // hb_content 的写入在 io 线程完成，和心跳回调的读取串行，无需加锁。
     // dispatch 而非 post：从 on_connect 回调里设置心跳时就地生效。
-    net::dispatch(io_, [weak, content = std::move(content)] {
+    Dispatch(io_, [weak, content = std::move(content)] {
         auto s = weak.lock();
         if (!s) return;
         s->hb_content_ = std::move(content);
@@ -339,7 +344,7 @@ void Session::SetShrinkPolicy(std::size_t Threshold, int BelowCount) {
     // 收缩状态由 io 线程在 MaybeShrink 中无锁读写，所以写入要归位到
     // io 线程（dispatch：已在 io 线程时就地写）。
     auto weak = weak_from_this();
-    net::dispatch(io_, [weak, Threshold, BelowCount] {
+    Dispatch(io_, [weak, Threshold, BelowCount] {
         if (auto s = weak.lock())
             s->read_loop_.SetShrinkPolicy(Threshold, BelowCount);
     });

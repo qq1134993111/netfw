@@ -56,8 +56,8 @@ public:
     virtual void AsyncReadUntil(streambuf& buf, const matcher_fn& matcher,
                                   read_handler handler) = 0;
 
-    virtual void AsyncWrite(const net::const_buffer& buffer,
-                             write_handler handler) = 0;
+    virtual void AsyncWrite(const void* data, std::size_t size,
+                            write_handler handler) = 0;
 
     // 默认实现：不支持该操作（纯传输）。
     virtual void AsyncHandshake(handshake_handler handler) {

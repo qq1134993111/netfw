@@ -8,7 +8,7 @@
 namespace netfw {
 namespace detail {
 
-session_ptr MakeClientSession(net::io_context& io,
+session_ptr MakeClientSession(netfw::IoContext& io,
                                 const ClientSessionConfig& config,
                                 std::shared_ptr<SendQueue> core,
                                 client_data_handler on_data,

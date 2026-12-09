@@ -4,7 +4,7 @@
 namespace netfw {
 namespace detail {
 
-void Heartbeat::Start(net::io_context& io, std::weak_ptr<void> owner) {
+void Heartbeat::Start(netfw::IoContext& io, std::weak_ptr<void> owner) {
     io_ = &io;
     owner_ = std::move(owner);
     running_ = true;

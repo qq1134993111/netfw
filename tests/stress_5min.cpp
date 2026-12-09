@@ -37,7 +37,7 @@ matcher_fn make_line_matcher() {
 }
 
 std::uint16_t free_port() {
-    net::io_context io;
+    netfw::IoContext io;
     net::ip::tcp::acceptor a(io, {net::ip::tcp::v4(), 0});
     return a.local_endpoint().port();
 }

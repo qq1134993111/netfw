@@ -29,7 +29,7 @@ public:
     }
 
     // io 线程：绑定 io_context 与存活检测 owner，开始心跳。
-    void Start(net::io_context& io, std::weak_ptr<void> owner);
+    void Start(netfw::IoContext& io, std::weak_ptr<void> owner);
     // io 线程：Interval 变更后重挂/取消。
     void Reload();
     // io 线程：停止并解绑。
@@ -38,7 +38,7 @@ public:
 private:
     void Arm();
 
-    net::io_context* io_ = nullptr;
+    netfw::IoContext* io_ = nullptr;
     TimerSlot timer_;
     std::atomic<int> interval_ms_{0};
     std::weak_ptr<void> owner_;

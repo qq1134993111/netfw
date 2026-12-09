@@ -28,7 +28,7 @@ std::shared_ptr<Server> Server::Create(IoContextPool& pool) {
 Server::~Server() {
     listening_.store(false);
 
-    net::io_context* io = accept_io_.load();
+    netfw::IoContext* io = accept_io_.load();
     if (!io)
         return; // 从未 listen()：没有需要归位到 accept 线程的资源
 
@@ -38,7 +38,7 @@ Server::~Server() {
     // 释放后对象已不可再用，任何迟到的 handler 拿到的 weak_ptr 都已失效。
     auto loop = accept_loop_;
     auto mgr = std::move(mgr_);
-    net::post(*io, [loop = std::move(loop), mgr = std::move(mgr)]() mutable {
+    Post(*io, [loop = std::move(loop), mgr = std::move(mgr)]() mutable {
         if (loop)
             loop->Shutdown();
         if (mgr)
@@ -101,14 +101,14 @@ bool Server::Listen(const std::string& host, std::uint16_t port) {
     // Create() 保证对象一定由 shared_ptr 持有。
     auto self = shared_from_this();
 
-    net::io_context& io = pool_.Next();
+    netfw::IoContext& io = pool_.Next();
     accept_io_.store(&io);
 
     auto promise = std::make_shared<std::promise<bool>>();
     auto future = promise->get_future();
     // 任务强持有 self：listen() 阻塞期间即使调用方丢掉 shared_ptr，
     // DoListen 也一定能在仍存活的 Server 上执行完。
-    net::post(io, [self, host, port, promise] {
+    Post(io, [self, host, port, promise] {
         bool ok = false;
         try {
             ok = self->DoListen(host, port);
@@ -124,9 +124,9 @@ void Server::Stop() {
     bool expected = true;
     if (!listening_.compare_exchange_strong(expected, false))
         return; // 未在监听
-    if (net::io_context* io = accept_io_.load()) {
+    if (netfw::IoContext* io = accept_io_.load()) {
         auto weak = weak_from_this();
-        net::post(*io, [weak] {
+        Post(*io, [weak] {
             if (auto self = weak.lock())
                 self->Teardown();
         });
@@ -146,7 +146,7 @@ bool Server::DoListen(const std::string& host, std::uint16_t port) {
         return true;
 
     // 池已停止时 listen() 可能没来得及设置 accept_io_，解引用前先检查。
-    net::io_context* accept_io_ptr = accept_io_.load();
+    netfw::IoContext* accept_io_ptr = accept_io_.load();
     if (!accept_io_ptr) {
         NETFW_LOG(LogLevel::Error, "server DoListen: accept_io is null");
         return false;
@@ -161,10 +161,12 @@ bool Server::DoListen(const std::string& host, std::uint16_t port) {
             auto self = weak.lock();
             if (!self)
                 return; // Server 已析构：socket 随本回调释放
-            net::post(self->pool_.At(idx),
-                [weak, socket = std::move(socket), idx]() mutable {
+            auto holder =
+                std::make_shared<net::ip::tcp::socket>(std::move(socket));
+            Post(self->pool_.At(idx),
+                [weak, holder, idx]() mutable {
                     if (auto s = weak.lock())
-                        s->SetupSession(std::move(socket), s->pool_.At(idx));
+                        s->SetupSession(std::move(*holder), s->pool_.At(idx));
                 });
         });
     if (!ok)
@@ -175,7 +177,7 @@ bool Server::DoListen(const std::string& host, std::uint16_t port) {
 }
 
 void Server::SetupSession(net::ip::tcp::socket&& socket,
-                           net::io_context& target_io) {
+                           netfw::IoContext& target_io) {
     SocketOptions opts;
     TlsConfig tls;
     session_data_callback default_on_data;

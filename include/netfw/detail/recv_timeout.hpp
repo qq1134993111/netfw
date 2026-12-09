@@ -18,7 +18,7 @@ namespace detail {
 // 会话析构后迟到的回调安全地变成 no-op。
 class RecvTimeout {
 public:
-    explicit RecvTimeout(net::io_context& io) : io_(io) {}
+    explicit RecvTimeout(netfw::IoContext& io) : io_(io) {}
 
     void SetInterval(int millis) noexcept { interval_ms_.store(millis); }
     int Interval() const noexcept { return interval_ms_.load(); }
@@ -42,7 +42,7 @@ public:
 private:
     void Arm();
 
-    net::io_context& io_;
+    netfw::IoContext& io_;
     TimerSlot timer_;
     std::atomic<int> interval_ms_{0};
     std::weak_ptr<void> owner_;

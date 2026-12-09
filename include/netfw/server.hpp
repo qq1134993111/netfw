@@ -99,7 +99,7 @@ private:
 
     // ---- accept 状态（仅最近一次 listen 选中的 accept_io 线程访问）----
     std::atomic<bool> listening_{false};
-    std::atomic<net::io_context*> accept_io_{nullptr};
+    std::atomic<netfw::IoContext*> accept_io_{nullptr};
     // accept 循环：acceptor/退避/timer 都在里面；Server 析构时把它投递到
     // accept 线程执行 shutdown()，保证 asio 对象在所属线程销毁。
     std::shared_ptr<detail::AcceptLoop> accept_loop_;
@@ -107,7 +107,7 @@ private:
     // ---- 内部实现（定义在 src/server.cpp）----
     // 在 accept_io 线程上同步执行解析/绑定/监听；由 listen() post 调用。
     bool DoListen(const std::string& host, std::uint16_t port);
-    void SetupSession(net::ip::tcp::socket&& socket, net::io_context& target_io);
+    void SetupSession(net::ip::tcp::socket&& socket, netfw::IoContext& target_io);
     void FinishHandshake(const session_ptr& sess, const error_code& ec);
     void SessionGone(const session_ptr& sess, const error_code& ec);
     void Teardown();

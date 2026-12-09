@@ -31,7 +31,7 @@ void WritePump::Write(std::shared_ptr<void> keepalive) {
         return;
 
     transport_->AsyncWrite(
-        net::const_buffer(buf_.data(), buf_.size()),
+        buf_.data(), buf_.size(),
         [this, keep = std::move(keepalive)](const error_code& ec) {
             if (ec && ec != net::error::operation_aborted) {
                 if (on_error_)

@@ -53,7 +53,7 @@ public:
 
     // io 线程：按 Decision 等待后触发 on_timeout。
     // 定时器分配失败（OOM）按进程级异常处理，不在这里降级。
-    void Arm(net::io_context& io, const Decision& d,
+    void Arm(netfw::IoContext& io, const Decision& d,
              std::weak_ptr<void> owner);
 
     // io 线程：取消等待。

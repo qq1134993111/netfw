@@ -70,7 +70,7 @@ static bool wait_until(Pred pred, int timeout_ms = 5000) {
 }
 
 static uint16_t free_port() {
-    net::io_context io;
+    netfw::IoContext io;
     net::ip::tcp::acceptor acc(io);
     acc.open(net::ip::tcp::v4());
     acc.bind(net::ip::tcp::endpoint(net::ip::tcp::v4(), 0));
@@ -169,15 +169,15 @@ static void test_io_context_pool() {
     CHECK(pool.Running());
 
     std::atomic<int> hits{0};
-    std::vector<net::io_context*> seen;
+    std::vector<netfw::IoContext*> seen;
     std::mutex m;
     for (int i = 0; i < 9; ++i) {
-        net::io_context& ctx = pool.Next();
+        netfw::IoContext& ctx = pool.Next();
         {
             std::lock_guard<std::mutex> lock(m);
             seen.push_back(&ctx);
         }
-        net::post(ctx, [&hits] { ++hits; });
+        Post(ctx, [&hits] { ++hits; });
     }
     CHECK(wait_until([&] { return hits.load() == 9; }));
     {
@@ -204,7 +204,7 @@ static void test_pool_survives_handler_exception() {
 
     std::atomic<int> throws_done{0};
     std::atomic<int> after{0};
-    net::post(pinned, [&throws_done] {
+    Post(pinned, [&throws_done] {
         try {
             throw std::runtime_error("injected handler failure");
         } catch (...) {
@@ -216,7 +216,7 @@ static void test_pool_survives_handler_exception() {
 
     // post 在抛异常 handler 之后、同一个 io_context 上：即使前一个
     // handler 已让 run() 展开栈，它也必须仍然执行。
-    net::post(pinned, [&after] { ++after; });
+    Post(pinned, [&after] { ++after; });
     CHECK(wait_until([&] { return after.load() == 1; }));
 
     pool.Stop();
@@ -1176,7 +1176,7 @@ static void test_session_manager() {
     auto mgr = std::make_shared<SessionManager>();
     CHECK(mgr->Empty());
 
-    net::io_context& io = pool.Next();
+    netfw::IoContext& io = pool.Next();
     SocketOptions opts;
     TlsConfig tls;
     auto s1 = std::make_shared<Session>(io, mgr, opts, tls);

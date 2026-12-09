@@ -31,10 +31,16 @@ IoContextPool::~IoContextPool() {
     // 还活着），再统一释放 service。
     // 第二阶段之后各上下文的 service 链表已空，随后 ~io_context 再次调用
     // shutdown()/destroy() 都是 no-op。
+#if defined(NETFW_BOOST_ASIO_162)
+    // 1.62 没有两阶段销毁接口：Stop() 已 join 所有 worker，这里直接释放
+    // io_service（其析构会销毁队列中的 handler）。
+    contexts_.clear();
+#else
     for (auto& ctx : contexts_)
         ctx->shutdown();
     for (auto& ctx : contexts_)
         ctx->destroy();
+#endif
 }
 
 void IoContextPool::Start() {
@@ -45,15 +51,15 @@ void IoContextPool::Start() {
     guards_.clear();
     guards_.reserve(contexts_.size());
     for (std::size_t i = 0; i < contexts_.size(); ++i) {
-        net::io_context* ctx = contexts_[i].get();
+        netfw::IoContext* ctx = contexts_[i].get();
 #if defined(NETFW_BOOST_ASIO_162)
-        guards_.push_back(std::make_unique<net::io_context::work>(*ctx));
+        guards_.push_back(std::make_unique<netfw::IoContext::work>(*ctx));
 #else
         guards_.push_back(net::make_work_guard(*ctx));
 #endif
     }
     for (std::size_t i = 0; i < contexts_.size(); ++i) {
-        net::io_context* ctx = contexts_[i].get();
+        netfw::IoContext* ctx = contexts_[i].get();
         workers_.emplace_back([this, ctx] { RunContext(*ctx); });
     }
 }
@@ -76,7 +82,7 @@ void IoContextPool::Stop() {
     guards_.clear(); // 线程 join 之后再释放 work
 }
 
-void IoContextPool::RunContext(net::io_context& ctx) {
+void IoContextPool::RunContext(netfw::IoContext& ctx) {
     while (running_.load()) {
         try {
             ctx.run();
@@ -99,7 +105,7 @@ void IoContextPool::RunContext(net::io_context& ctx) {
     }
 }
 
-net::io_context& IoContextPool::Next() {
+netfw::IoContext& IoContextPool::Next() {
     return *contexts_[NextIndex()];
 }
 
@@ -109,7 +115,7 @@ std::size_t IoContextPool::NextIndex() {
     return idx;
 }
 
-net::io_context& IoContextPool::At(std::size_t index) {
+netfw::IoContext& IoContextPool::At(std::size_t index) {
     return *contexts_[index % contexts_.size()];
 }
 

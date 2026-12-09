@@ -11,7 +11,7 @@
 namespace netfw {
 namespace detail {
 
-void ConnectFlow::Begin(net::io_context& io, std::string host,
+void ConnectFlow::Begin(netfw::IoContext& io, std::string host,
                          std::uint16_t port, int timeout_ms,
                          const SocketOptions& opts,
                          socket_handler on_socket, error_handler on_error) {
@@ -44,35 +44,42 @@ void ConnectFlow::Cancel() {
 
 void ConnectFlow::DoResolve() {
     auto self = shared_from_this();
-    resolver_->async_resolve(
-        host_, port_str_,
-        [self](const error_code& ec,
-               net::ip::tcp::resolver::results_type results) {
-            if (!self->active_)
+    auto on_resolve = [self](const error_code& ec, ResolveResults results) {
+        if (!self->active_)
+            return;
+        if (ec) {
+            if (ec == net::error::operation_aborted)
                 return;
-            if (ec) {
-                if (ec == net::error::operation_aborted)
-                    return;
-                NETFW_LOG(LogLevel::Warn, "client resolve failed: "
-                    << ec.message());
-                self->Fail(ec);
-                return;
-            }
-            if (results.empty()) {
-                self->Fail(net::error::host_not_found);
-                return;
-            }
-            self->DoConnect(results);
-        });
+            NETFW_LOG(LogLevel::Warn, "client resolve failed: "
+                << ec.message());
+            self->Fail(ec);
+            return;
+        }
+        if (ResolveEmpty(results)) {
+            self->Fail(net::error::host_not_found);
+            return;
+        }
+        self->DoConnect(results);
+    };
+#if defined(NETFW_BOOST_ASIO_162)
+    resolver_->async_resolve(net::ip::tcp::resolver::query(host_, port_str_),
+                             std::move(on_resolve));
+#else
+    resolver_->async_resolve(host_, port_str_, std::move(on_resolve));
+#endif
 }
 
-void ConnectFlow::DoConnect(
-    const net::ip::tcp::resolver::results_type& results) {
+void ConnectFlow::DoConnect(const ResolveResults& results) {
     if (!active_ || !io_)
         return;
 
-    std::vector<net::ip::tcp::endpoint> endpoints(results.begin(),
-                                                  results.end());
+    std::vector<net::ip::tcp::endpoint> endpoints;
+#if defined(NETFW_BOOST_ASIO_162)
+    for (auto it = results; it != ResolveResults(); ++it)
+        endpoints.push_back(it->endpoint());
+#else
+    endpoints.assign(results.begin(), results.end());
+#endif
     if (endpoints.empty()) {
         NETFW_LOG(LogLevel::Warn, "client resolve returned no endpoints");
         Fail(net::error::host_not_found);
@@ -99,8 +106,8 @@ void ConnectFlow::DoConnect(
     auto self = shared_from_this();
     net::ip::tcp::socket& sock_ref = *socket_;
     net::async_connect(
-        sock_ref, endpoints,
-        [self](const error_code& ec, const net::ip::tcp::endpoint&) {
+        sock_ref, endpoints.begin(), endpoints.end(),
+        [self](const error_code& ec, const auto&) {
             if (!self->active_)
                 return;
             if (ec) {
@@ -138,9 +145,8 @@ void ConnectFlow::Fail(const error_code& ec) {
 void ConnectFlow::ArmTimeout() {
     if (!timer_)
         timer_ = std::make_unique<net::steady_timer>(*io_);
-    timer_->expires_after(std::chrono::milliseconds(timeout_ms_));
     auto self = shared_from_this();
-    timer_->async_wait([self](const error_code& ec) {
+    ArmTimer(*timer_, timeout_ms_, [self](const error_code& ec) {
         if (ec)
             return;
         if (!self->active_)

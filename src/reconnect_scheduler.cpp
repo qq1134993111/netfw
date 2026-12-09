@@ -51,7 +51,7 @@ ReconnectScheduler::Decision ReconnectScheduler::Plan(
     return d;
 }
 
-void ReconnectScheduler::Arm(net::io_context& io, const Decision& d,
+void ReconnectScheduler::Arm(netfw::IoContext& io, const Decision& d,
                               std::weak_ptr<void> owner) {
     return timer_.Arm(
         io, WaitMs(d), [this, owner = std::move(owner)](const error_code& ec) {

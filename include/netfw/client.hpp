@@ -121,7 +121,7 @@ private:
     IoContextPool& pool_;
     std::string host_;         // SetEndpoint() 设置，Start() 前固定
     std::uint16_t port_ = 0;   // SetEndpoint() 设置，Start() 前固定
-    std::atomic<net::io_context*> io_{nullptr}; // 由 Start() 设置，跨线程读取
+    std::atomic<netfw::IoContext*> io_{nullptr}; // 由 Start() 设置，跨线程读取
     // 连接尝试（resolve/open/connect/超时）由组件负责；异步 handler 在
     // 组件内部用 shared_ptr 保活，Client 析构时把它投递回 io 线程 cancel。
     std::shared_ptr<detail::ConnectFlow> connector_;

@@ -61,10 +61,10 @@ public:
         InvokeReadUntil(socket_, buf, matcher, std::move(handler));
     }
 
-    void AsyncWrite(const net::const_buffer& buffer,
-                     write_handler handler) override {
+    void AsyncWrite(const void* data, std::size_t size,
+                    write_handler handler) override {
         net::async_write(
-            socket_, buffer,
+            socket_, net::buffer(data, size),
             [handler](const error_code& ec, std::size_t) { handler(ec); });
     }
 
@@ -88,10 +88,19 @@ class TlsTransport final : public Transport {
 public:
     TlsTransport(net::ip::tcp::socket&& socket,
                  std::unique_ptr<net::ssl::context> context, bool as_client)
-        : context_(std::move(context)),
-          stream_(std::make_unique<net::ssl::stream<net::ip::tcp::socket>>(
-              std::move(socket), *context_)),
-          as_client_(as_client) {}
+        : context_(std::move(context)), as_client_(as_client) {
+#if defined(NETFW_BOOST_ASIO_162)
+        // 1.62 的 ssl::stream 不能从已有 socket move 构造（要求 copy），
+        // 先用 io_service 建 stream，再把已连接的 socket move 进 next_layer。
+        net::io_service& io = socket.get_io_service();
+        stream_ = std::make_unique<net::ssl::stream<net::ip::tcp::socket>>(
+            io, *context_);
+        stream_->next_layer() = std::move(socket);
+#else
+        stream_ = std::make_unique<net::ssl::stream<net::ip::tcp::socket>>(
+            std::move(socket), *context_);
+#endif
+    }
 
     net::ip::tcp::socket& Socket() override { return stream_->next_layer(); }
     bool IsTls() const override { return true; }
@@ -113,10 +122,10 @@ public:
         InvokeReadUntil(*stream_, buf, matcher, std::move(handler));
     }
 
-    void AsyncWrite(const net::const_buffer& buffer,
-                     write_handler handler) override {
+    void AsyncWrite(const void* data, std::size_t size,
+                    write_handler handler) override {
         net::async_write(
-            *stream_, buffer,
+            *stream_, net::buffer(data, size),
             [handler](const error_code& ec, std::size_t) { handler(ec); });
     }
 

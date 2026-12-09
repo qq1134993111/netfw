@@ -9,7 +9,7 @@
 namespace netfw {
 namespace detail {
 
-bool AcceptLoop::Start(net::io_context& io, const std::string& host,
+bool AcceptLoop::Start(netfw::IoContext& io, const std::string& host,
                         std::uint16_t port, socket_handler on_socket) {
     io_ = &io;
     on_socket_ = std::move(on_socket);
@@ -23,22 +23,23 @@ bool AcceptLoop::Start(net::io_context& io, const std::string& host,
 
     net::ip::tcp::resolver resolver(io);
     error_code ec;
-    auto results = resolver.resolve(host, std::to_string(port), ec);
-    if (ec || results.empty()) {
+    auto results = Resolve(resolver, host, std::to_string(port), ec);
+    if (ec || ResolveEmpty(results)) {
         NETFW_LOG(LogLevel::Error, "server resolve/Bind-prep failed for "
             << host << ":" << port << ": "
             << (ec ? ec.message() : std::string("no results")));
         return false;
     }
 
+    const auto endpoint = FirstEndpoint(results);
     acceptor_ = std::make_unique<net::ip::tcp::acceptor>(io);
-    acceptor_->open(results.begin()->endpoint().protocol(), ec);
+    acceptor_->open(endpoint.protocol(), ec);
     if (!ec)
         acceptor_->set_option(net::socket_base::reuse_address(true), ec);
     if (!ec)
-        acceptor_->bind(*results.begin(), ec);
+        acceptor_->bind(endpoint, ec);
     if (!ec)
-        acceptor_->listen(net::socket_base::max_listen_connections, ec);
+        acceptor_->listen(MaxListenConnections(), ec);
     if (ec) {
         NETFW_LOG(LogLevel::Error, "server listen failed on " << host << ":"
             << port << ": " << ec.message());
@@ -116,8 +117,7 @@ void AcceptLoop::ScheduleBackoff() {
         backoff_timer_ = std::make_unique<net::steady_timer>(*io_);
 
     auto self = shared_from_this();
-    backoff_timer_->expires_after(std::chrono::milliseconds(kBackoffDelayMs));
-    backoff_timer_->async_wait([self](const error_code& tec) {
+    ArmTimer(*backoff_timer_, kBackoffDelayMs, [self](const error_code& tec) {
         if (tec)
             return; // 已取消
         self->consecutive_errors_ = 0;

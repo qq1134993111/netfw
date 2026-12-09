@@ -25,7 +25,7 @@ public:
     ConnectFlow() = default;
 
     // 开始一次尝试。timeout_ms <= 0 表示不设连接超时。
-    void Begin(net::io_context& io, std::string host, std::uint16_t port,
+    void Begin(netfw::IoContext& io, std::string host, std::uint16_t port,
                int timeout_ms, const SocketOptions& opts,
                socket_handler on_socket, error_handler on_error);
 
@@ -34,12 +34,12 @@ public:
 
 private:
     void DoResolve();
-    void DoConnect(const net::ip::tcp::resolver::results_type& results);
+    void DoConnect(const ResolveResults& results);
     void Fail(const error_code& ec);
     void ArmTimeout();
     void StopTimer();
 
-    net::io_context* io_ = nullptr;
+    netfw::IoContext* io_ = nullptr;
     std::unique_ptr<net::ip::tcp::resolver> resolver_;
     std::unique_ptr<net::steady_timer> timer_;
     std::unique_ptr<net::ip::tcp::socket> socket_;

@@ -89,9 +89,7 @@ void ReadLoop::OnReadSomeDone(const error_code& ec, std::size_t n,
         return;
     }
 
-    auto bufs = buf_->data();
-    const std::uint8_t* ptr =
-        static_cast<const std::uint8_t*>(bufs.data());
+    const std::uint8_t* ptr = BufferData(*buf_);
     Deliver(ptr, len, std::move(keepalive));
 }
 
@@ -141,9 +139,7 @@ void ReadLoop::OnReadUntilDone(const error_code& ec, std::size_t matched,
         return;
     }
 
-    auto bufs = buf_->data();
-    const std::uint8_t* ptr =
-        static_cast<const std::uint8_t*>(bufs.data());
+    const std::uint8_t* ptr = BufferData(*buf_);
     Deliver(ptr, matched, std::move(keepalive));
 }
 
@@ -189,13 +185,13 @@ void ReadLoop::MaybeShrink(std::size_t delivered) {
         return;
     if (!buf_ || buf_->size() != 0)
         return; // 还有残留数据；保留分配
-    const std::size_t old_capacity = buf_->capacity();
+    const std::size_t old_capacity = BufferCapacity(*buf_);
     buf_ = std::make_unique<streambuf>();
     NETFW_LOG(LogLevel::Info, "session " << session_id_
         << " streambuf shrunk: shrink_threshold=" << shrink_.Threshold()
         << ", shrink_below_count=" << shrink_.BelowCount()
-        << ", capacity " << old_capacity << " -> " << buf_->capacity()
-        << " bytes");
+        << ", capacity " << old_capacity << " -> "
+        << BufferCapacity(*buf_) << " bytes");
 }
 
 } // namespace detail

@@ -12,6 +12,7 @@
 
 #if defined(NETFW_USE_BOOST_ASIO)
 #  include <boost/asio.hpp>
+#  include <boost/asio/steady_timer.hpp>
 #  ifdef NETFW_HAS_TLS
 #    include <boost/asio/ssl.hpp>
 #  endif
@@ -30,6 +31,7 @@
 #  include <boost/system/error_code.hpp>
 #endif
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -50,6 +52,97 @@ using error_code = boost::system::error_code;
 using error_code = net::error_code;
 #endif
 using streambuf  = net::streambuf;
+
+// Boost.Asio 1.62 还没有 io_context（只有 io_service）；统一别名，其他代码
+// 只使用 netfw::IoContext。
+#if defined(NETFW_BOOST_ASIO_162)
+using IoContext = net::io_service;
+#else
+using IoContext = net::io_context;
+#endif
+
+// Boost.Asio 1.62 的 resolver 没有 results_type；同步/异步 resolve 返回
+// resolver::iterator。统一成 ResolveResults，并提供两个小工具。
+#if defined(NETFW_BOOST_ASIO_162)
+using ResolveResults = net::ip::tcp::resolver::iterator;
+inline bool ResolveEmpty(const ResolveResults& r) {
+    return r == ResolveResults();
+}
+inline net::ip::tcp::endpoint FirstEndpoint(const ResolveResults& r) {
+    return r->endpoint();
+}
+inline int MaxListenConnections() {
+    return net::socket_base::max_connections;
+}
+#else
+using ResolveResults = net::ip::tcp::resolver::results_type;
+inline bool ResolveEmpty(const ResolveResults& r) { return r.empty(); }
+inline net::ip::tcp::endpoint FirstEndpoint(const ResolveResults& r) {
+    return r.begin()->endpoint();
+}
+inline int MaxListenConnections() {
+    return net::socket_base::max_listen_connections;
+}
+#endif
+
+// 同步 resolve：1.62 只有 query 重载，新版用 host/service 重载。
+inline ResolveResults Resolve(net::ip::tcp::resolver& resolver,
+                              const std::string& host,
+                              const std::string& service, error_code& ec) {
+#if defined(NETFW_BOOST_ASIO_162)
+    return resolver.resolve(net::ip::tcp::resolver::query(host, service), ec);
+#else
+    return resolver.resolve(host, service, ec);
+#endif
+}
+
+// Boost.Asio 1.62 还没有 free function post/dispatch，用 io_service 成员。
+template <class Handler>
+inline void Post(IoContext& io, Handler&& handler) {
+#if defined(NETFW_BOOST_ASIO_162)
+    io.post(std::forward<Handler>(handler));
+#else
+    net::post(io, std::forward<Handler>(handler));
+#endif
+}
+
+template <class Handler>
+inline void Dispatch(IoContext& io, Handler&& handler) {
+#if defined(NETFW_BOOST_ASIO_162)
+    io.dispatch(std::forward<Handler>(handler));
+#else
+    net::dispatch(io, std::forward<Handler>(handler));
+#endif
+}
+
+// Boost.Asio 1.62 的 basic_waitable_timer 只有 expires_from_now()。
+template <class Handler>
+inline void ArmTimer(net::steady_timer& timer, int millis, Handler&& handler) {
+#if defined(NETFW_BOOST_ASIO_162)
+    timer.expires_from_now(std::chrono::milliseconds(millis));
+#else
+    timer.expires_after(std::chrono::milliseconds(millis));
+#endif
+    timer.async_wait(std::forward<Handler>(handler));
+}
+
+// 1.62 的 streambuf::data() 是 const_buffers_1（buffer_cast 可用）；
+// 新版是单段 const_buffer（用 data()）。
+inline const std::uint8_t* BufferData(const net::streambuf& buf) {
+#if defined(NETFW_BOOST_ASIO_162)
+    return net::buffer_cast<const std::uint8_t*>(buf.data());
+#else
+    return static_cast<const std::uint8_t*>(buf.data().data());
+#endif
+}
+
+inline std::size_t BufferCapacity(const net::streambuf& buf) {
+#if defined(NETFW_BOOST_ASIO_162)
+    return buf.max_size(); // 1.62 没有 capacity()，用 max_size 近似日志值
+#else
+    return buf.capacity();
+#endif
+}
 
 namespace detail {
 

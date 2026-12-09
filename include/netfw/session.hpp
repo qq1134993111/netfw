@@ -57,7 +57,7 @@ public:
     // 以便管理（服务端侧）。`SendQueue`（可选）是跨连接复用的发送队列：
     // Client 传入自己持有的实例，使 Client::Send() 不必再查/持有会话；
     // 服务端会话传空，由 Session 自建。
-    Session(net::io_context& io, const std::shared_ptr<SessionManager>& mgr,
+    Session(netfw::IoContext& io, const std::shared_ptr<SessionManager>& mgr,
             const SocketOptions& opts, const TlsConfig& tls,
             std::shared_ptr<detail::SendQueue> SendQueue = nullptr);
     ~Session();
@@ -158,7 +158,7 @@ private:
     // io_context，除非重新引入 strand 之类的串行化。需要跨线程访问的
     // 字段用原子量或 mutex，见各字段注释。
     // ------------------------------------------------------------------
-    net::io_context& io_;
+    netfw::IoContext& io_;
     std::weak_ptr<SessionManager> mgr_; // 未被管理时为空（客户端侧）
     SocketOptions opts_;
     TlsConfig tls_;
