@@ -134,12 +134,38 @@ public:
     {
         std::lock_guard<std::mutex> lock(config_mutex_);
         match_condition_ = std::move(condition);
+        length_prefixed_codec_.reset();
     }
 
     void ClearMatchCondition()
     {
         std::lock_guard<std::mutex> lock(config_mutex_);
         match_condition_ = nullptr;
+        length_prefixed_codec_.reset();
+    }
+
+    // 固定长度头模式的服务端级默认配置（staged）：Start 时快照，新接受的
+    // 会话在 OnAccept 之前套用；OnAccept/OnConnect 中仍可按会话覆盖。
+    template <typename HeaderT, typename HeaderParser>
+    void SetLengthPrefixed(std::int32_t header_size, HeaderParser&& header_parser)
+    {
+        if (header_size <= 0)
+        {
+            ClearLengthPrefixed();
+            return;
+        }
+        auto codec = MakeLengthPrefixedCodec<HeaderT>(
+            static_cast<std::size_t>(header_size), std::forward<HeaderParser>(header_parser));
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        match_condition_ = nullptr;
+        length_prefixed_codec_ = std::move(codec);
+    }
+
+    void ClearLengthPrefixed()
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        match_condition_ = nullptr;
+        length_prefixed_codec_.reset();
     }
 
     void SetDelimiter(std::string delimiter)
@@ -575,6 +601,7 @@ private:
             active_socket_options_ = socket_options_;
             active_callbacks_ = callbacks_;
             active_match_condition_ = match_condition_;
+            active_length_prefixed_codec_ = length_prefixed_codec_;
         }
 
         std::shared_ptr<TlsContextBundle> tls_bundle;
@@ -804,8 +831,15 @@ private:
             return;
         }
 
-        // 套用服务端级包模式配置（在 OnAccept 之前，便于回调内按会话覆盖）。
-        session->SetMatchCondition(active_match_condition_);
+        // 套用服务端级读模式配置（在 OnAccept 之前，便于回调内按会话覆盖）。
+        if (active_length_prefixed_codec_)
+        {
+            session->SetLengthPrefixedCodec(active_length_prefixed_codec_);
+        }
+        else
+        {
+            session->SetMatchCondition(active_match_condition_);
+        }
 
         const OnAcceptCallback& on_accept = active_callbacks_.on_accept;
         if (on_accept)
@@ -875,6 +909,8 @@ private:
     SocketOptions active_socket_options_;
     BuffersMatchCondition match_condition_;
     BuffersMatchCondition active_match_condition_;
+    LengthPrefixedCodecPtr length_prefixed_codec_;
+    LengthPrefixedCodecPtr active_length_prefixed_codec_;
 
     LifecycleControl<LifecycleState> lifecycle_;
     mutable std::mutex admission_mutex_;

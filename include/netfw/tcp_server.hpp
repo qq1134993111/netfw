@@ -114,6 +114,20 @@ public:
         core_->SetDelimiter(std::move(delimiter));
     }
 
+    // 固定长度消息头模式（与 delimiter/match 条件互斥），对所有新会话生效。
+    // 具体类型的 parser 填入 header 并返回还需接收的 body 字节数（<=0 为协议错误）；
+    // 完整帧交付的 OnData 仍收整包，回调内可用 netfw::GetCurrentFrameHeader<HeaderT>() 取 HeaderT。
+    template <typename HeaderT, typename HeaderParser>
+    void SetLengthPrefixed(std::int32_t header_size, HeaderParser&& header_parser)
+    {
+        core_->SetLengthPrefixed<HeaderT>(header_size, std::forward<HeaderParser>(header_parser));
+    }
+
+    void ClearLengthPrefixed()
+    {
+        core_->ClearLengthPrefixed();
+    }
+
     LifecycleResult Start(const std::string& host, std::uint16_t port, bool wait = true)
     {
         core_->SetSocketOptions(this->SnapshotSocketOptions());

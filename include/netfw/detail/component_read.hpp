@@ -2,6 +2,7 @@
 
 #include "asio_compat.hpp"
 #include "component_read_shrink.hpp"
+#include "length_prefixed_codec.hpp"
 #include "allocator.hpp"
 #include "../error.hpp"
 #include "../log.hpp"
@@ -17,10 +18,21 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 namespace netfw
 {
+
+// ReadComponent 的三种互斥读模式。Stream 为逐次 async_read_some；Packet 为
+// async_read_until + match_condition（含 SetDelimiter）；LengthPrefixed 为固定头模式。
+enum class ReadMode : std::uint8_t
+{
+    Stream = 0,
+    Packet = 1,
+    LengthPrefixed = 2,
+};
+
 namespace detail
 {
 
@@ -79,7 +91,9 @@ inline BuffersMatchCondition MakeDelimiterMatchCondition(std::string delimiter)
 }
 
 // CRTP 读组件：
-// 流模式使用 async_read_some；包模式使用 async_read_until + match_condition。
+// 流模式使用 async_read_some；包模式使用 async_read_until + match_condition；
+// 固定头模式先收 header，由 parser 填 HeaderT 并返回还差的 body 字节数，
+// 然后再收 body 并以整包调用 OnData。
 // 所有回调都在连接 strand 上执行，streambuf 的指针与容量不会在异步读
 // 尚未完成时被收缩替换。
 template <typename Derived>
@@ -94,7 +108,11 @@ public:
     void SetMatchCondition(MatchCondition condition)
     {
         match_condition_ = std::move(condition);
-        packet_mode_.store(static_cast<bool>(match_condition_), std::memory_order_release);
+        // 三种读模式互斥：设置 delimiter/match 条件即退出固定头模式。
+        length_prefixed_codec_.reset();
+        length_prefixed_header_state_.reset();
+        read_mode_.store(match_condition_ ? ReadMode::Packet : ReadMode::Stream,
+                         std::memory_order_release);
     }
 
     // 便捷匹配器：按完整分隔符（例如 "\r\n\r\n"）切包。
@@ -110,11 +128,61 @@ public:
 
     void ClearMatchCondition()
     {
-        match_condition_ = nullptr;
-        packet_mode_.store(false, std::memory_order_release);
+        SetMatchCondition(MatchCondition{});
     }
 
-    // 读缓冲收缩仅在包模式下生效：完整包交付后，若缓冲区大小曾达到阈值、
+    // 固定长度消息头模式：header_size 为固定头长度；parser 被调用时收到完整的
+    // header 和连接私有的 HeaderT 对象，必须填充字段并返回“后续还需要接收的
+    // 字节数”（不含 header），返回值 <=0 按协议错误关闭连接。解析只做一次，
+    // 成功收到完整帧后 OnData 仍收到整包地址和长度，可在回调内用
+    // netfw::GetCurrentFrameHeader<HeaderT>() 取到解析好的同一份 HeaderT。
+    template <typename HeaderT, typename HeaderParser>
+    void SetLengthPrefixed(std::int32_t header_size, HeaderParser&& header_parser)
+    {
+        if (header_size <= 0)
+        {
+            ClearLengthPrefixed();
+            return;
+        }
+        SetLengthPrefixedCodec(detail::MakeLengthPrefixedCodec<HeaderT>(
+            static_cast<std::size_t>(header_size), std::forward<HeaderParser>(header_parser)));
+    }
+
+    // 内部/快照传播用：直接接受类型擦除后的 codec，并为当前连接创建专属 HeaderT。
+    void SetLengthPrefixedCodec(detail::LengthPrefixedCodecPtr codec)
+    {
+        if (!codec)
+        {
+            ClearLengthPrefixed();
+            return;
+        }
+        match_condition_ = nullptr;
+        length_prefixed_codec_ = std::move(codec);
+        length_prefixed_header_state_ = LengthPrefixedHeaderStatePtr(
+            length_prefixed_codec_->make_header_state(),
+            length_prefixed_codec_->delete_header_state);
+        read_mode_.store(ReadMode::LengthPrefixed, std::memory_order_release);
+    }
+
+    void ClearLengthPrefixed() noexcept
+    {
+        match_condition_ = nullptr;
+        length_prefixed_codec_.reset();
+        length_prefixed_header_state_.reset();
+        read_mode_.store(ReadMode::Stream, std::memory_order_release);
+    }
+
+    ReadMode GetReadMode() const noexcept
+    {
+        return read_mode_.load(std::memory_order_acquire);
+    }
+
+    bool IsLengthPrefixedMode() const noexcept
+    {
+        return GetReadMode() == ReadMode::LengthPrefixed;
+    }
+
+    // 读缓冲收缩在包模式和固定长度头模式下生效：完整包交付后，若缓冲区大小曾达到阈值、
     // 随后连续 streak 次交付前的缓冲量都低于阈值，则重建 streambuf。
     // threshold 为 0 或 streak 为 0 时关闭收缩；流模式当前不做缓冲收缩。
     void SetShrinkPolicy(std::size_t threshold_bytes, std::size_t streak_count)
@@ -137,7 +205,7 @@ public:
         return read_chunk_bytes_;
     }
 
-    // 读缓冲上限，流模式与包模式共用；0 表示不限制。
+    // 读缓冲上限，三种读模式共用；固定头模式下也用作整帧（头+体）上限；0 表示不限制。
     // 达到上限时不再预留新的读缓冲，并按协议错误关闭连接。
     void SetMaxReadBufferBytes(std::size_t bytes) noexcept
     {
@@ -175,7 +243,7 @@ public:
 
     bool IsPacketMode() const noexcept
     {
-        return packet_mode_.load(std::memory_order_acquire);
+        return GetReadMode() == ReadMode::Packet;
     }
 
 protected:
@@ -196,7 +264,9 @@ private:
         {
             recv_buf_ = std::make_unique<ReceiveBuffer>();
         }
-        if (!packet_mode_)
+        const ReadMode mode = GetReadMode();
+
+        if (mode == ReadMode::Stream)
         {
             const std::size_t buffered = recv_buf_->size();
             if (max_read_buffer_bytes_ != 0 && buffered >= max_read_buffer_bytes_)
@@ -228,7 +298,7 @@ private:
                             self->HandleSomeRead(ec, bytes);
                         })));
         }
-        else
+        else if (mode == ReadMode::Packet)
         {
             AsyncReadUntilMatch(
                 derived.Stream(), *recv_buf_, match_condition_,
@@ -238,6 +308,10 @@ private:
                         [self](const ErrorCode& ec, std::size_t bytes) {
                             self->HandleUntilRead(ec, bytes);
                         })));
+        }
+        else if (mode == ReadMode::LengthPrefixed)
+        {
+            DoLengthPrefixedHeaderRead();
         }
     }
 
@@ -335,6 +409,238 @@ private:
             return;
         }
         ProcessBufferedPacket(matched);
+    }
+
+    // 固定长度头模式：参考 asio::async_read + asio::transfer_exactly 的两段读法。
+    // DoLengthPrefixedHeaderRead 精确读 header_size 字节，完成回调 HandleHeaderRead
+    // 解析出 body_size 后调用 DoLengthPrefixedBodyRead；后者精确读 body_size 字节，
+    // 完成回调 HandleBodyRead 交付整包并 ContinueReading 进入下一帧。
+    // 不保存整帧长度状态：body_size 由函数参数与回调闭包传递。两段读取都直接用
+    // asio::transfer_exactly(header_size) / asio::transfer_exactly(body_size)。
+    void DoLengthPrefixedHeaderRead()
+    {
+        const std::size_t header_size = length_prefixed_codec_->header_size;
+        if (header_size >
+            static_cast<std::size_t>((std::numeric_limits<std::int32_t>::max)()))
+        {
+            const std::string reason =
+                "fixed-header size exceeds int32 limit: header=" + std::to_string(header_size);
+            NETFW_LOG_WARN(derived.GetLogSink(),
+                           std::string("ReadComponent protocol error: ") + reason);
+            FailReadOnProtocolError();
+            return;
+        }
+
+        auto self = derived.shared_from_this();
+        IssueLengthPrefixedRead(
+            header_size,
+            [self](const ErrorCode& ec, std::size_t bytes) {
+                self->HandleHeaderRead(ec, bytes);
+            });
+    }
+
+    void HandleHeaderRead(const ErrorCode& ec, std::size_t bytes)
+    {
+        Derived& derived = *static_cast<Derived*>(this);
+        if (!read_active_.load(std::memory_order_acquire) || !derived.IsReadable())
+        {
+            return;
+        }
+        if (ec)
+        {
+            NETFW_LOG_WARN(derived.GetLogSink(),
+                           std::string("ReadComponent length-prefixed read error: ") +
+                               ec.message());
+            FailReadOnProtocolError(ec);
+            return;
+        }
+        // asio::async_read 已把字节提交到 *recv_buf_，这里不能再次 commit。
+        buffered_read_bytes_.store(recv_buf_->size(), std::memory_order_release);
+
+        const std::size_t header_size = length_prefixed_codec_->header_size;
+        if (recv_buf_->size() < header_size)
+        {
+            const std::string reason =
+                "fixed-header exact read incomplete: buffered=" +
+                std::to_string(recv_buf_->size()) + ", expected=" +
+                std::to_string(header_size);
+            NETFW_LOG_WARN(derived.GetLogSink(),
+                           std::string("ReadComponent protocol error: ") + reason);
+            FailReadOnProtocolError();
+            return;
+        }
+
+        BuffersConstIter begin = netfw::asio::buffers_begin(recv_buf_->data());
+        const char* header = reinterpret_cast<const char*>(std::addressof(*begin));
+        std::int32_t body_bytes = 0;
+        try
+        {
+            body_bytes = length_prefixed_codec_->parse_header(
+                length_prefixed_codec_->context, header,
+                length_prefixed_header_state_.get());
+        }
+        catch (const std::exception& error)
+        {
+            const std::string reason =
+                std::string("fixed-header parser threw: ") + error.what();
+            NETFW_LOG_WARN(derived.GetLogSink(),
+                           std::string("ReadComponent protocol error: ") + reason);
+            FailReadOnProtocolError();
+            return;
+        }
+        catch (...)
+        {
+            NETFW_LOG_WARN(derived.GetLogSink(),
+                           "ReadComponent protocol error: fixed-header parser threw unknown exception");
+            FailReadOnProtocolError();
+            return;
+        }
+        if (body_bytes <= 0)
+        {
+            const std::string reason =
+                "fixed-header parser returned invalid body length: " +
+                std::to_string(body_bytes);
+            NETFW_LOG_WARN(derived.GetLogSink(),
+                           std::string("ReadComponent protocol error: ") + reason);
+            FailReadOnProtocolError();
+            return;
+        }
+
+        const std::size_t body_size = static_cast<std::size_t>(body_bytes);
+        if (body_size >
+            static_cast<std::size_t>((std::numeric_limits<std::int32_t>::max)()) - header_size)
+        {
+            const std::string reason =
+                "fixed-header total frame length exceeds int32 limit: header=" +
+                std::to_string(header_size) + ", body=" + std::to_string(body_size);
+            NETFW_LOG_WARN(derived.GetLogSink(),
+                           std::string("ReadComponent protocol error: ") + reason);
+            FailReadOnProtocolError();
+            return;
+        }
+        const std::size_t total = header_size + body_size;
+        if (max_read_buffer_bytes_ != 0 && total > max_read_buffer_bytes_)
+        {
+            const std::string reason =
+                "fixed-header total frame exceeds max read buffer: total=" +
+                std::to_string(total) + ", limit=" +
+                std::to_string(max_read_buffer_bytes_);
+            NETFW_LOG_WARN(derived.GetLogSink(),
+                           std::string("ReadComponent protocol error: ") + reason);
+            FailReadOnProtocolError();
+            return;
+        }
+        DoLengthPrefixedBodyRead(body_size);
+    }
+
+    void DoLengthPrefixedBodyRead(std::size_t body_size)
+    {
+        Derived& derived = *static_cast<Derived*>(this);
+        if (!read_active_.load(std::memory_order_acquire) || !derived.IsReadable() ||
+            !length_prefixed_codec_)
+        {
+            return;
+        }
+
+        auto self = derived.shared_from_this();
+        IssueLengthPrefixedRead(
+            body_size,
+            [self, body_size](const ErrorCode& ec, std::size_t bytes) {
+                self->HandleBodyRead(ec, bytes, body_size);
+            });
+    }
+
+    void HandleBodyRead(const ErrorCode& ec, std::size_t bytes,
+                        std::size_t body_size)
+    {
+        Derived& derived = *static_cast<Derived*>(this);
+        if (!read_active_.load(std::memory_order_acquire) || !derived.IsReadable())
+        {
+            return;
+        }
+        if (ec)
+        {
+            NETFW_LOG_WARN(derived.GetLogSink(),
+                           std::string("ReadComponent length-prefixed read error: ") +
+                               ec.message());
+            FailReadOnProtocolError(ec);
+            return;
+        }
+        // asio::async_read 已把 body 字节提交到 *recv_buf_，不能再次 commit。
+        buffered_read_bytes_.fetch_add(recv_buf_->size(), std::memory_order_release);
+        if (bytes > 0)
+        {
+            derived.ResetReadTimeout();
+        }
+
+        const std::size_t header_size = length_prefixed_codec_->header_size;
+        const std::size_t frame_bytes = header_size + body_size;
+        if (recv_buf_->size() < frame_bytes)
+        {
+            const std::string reason =
+                "fixed-header body read incomplete: buffered=" +
+                std::to_string(recv_buf_->size()) + ", expected=" +
+                std::to_string(frame_bytes);
+            NETFW_LOG_WARN(derived.GetLogSink(),
+                           std::string("ReadComponent protocol error: ") + reason);
+            FailReadOnProtocolError();
+            return;
+        }
+
+        const std::size_t available = recv_buf_->size();
+        const std::int32_t consumed = DeliverLengthPrefixedFrame(
+            frame_bytes, length_prefixed_header_state_.get(),
+            length_prefixed_codec_->type_token);
+        this->Track(available);
+        if (consumed <= 0 || static_cast<std::size_t>(consumed) != frame_bytes)
+        {
+            const std::string reason =
+                "fixed-header OnData must consume the whole frame: consumed=" +
+                std::to_string(consumed) + ", delivered=" + std::to_string(frame_bytes);
+            NETFW_LOG_WARN(derived.GetLogSink(),
+                           std::string("ReadComponent protocol error: ") + reason);
+            FailReadOnProtocolError();
+            return;
+        }
+
+        recv_buf_->consume(frame_bytes);
+        buffered_read_bytes_.store(recv_buf_->size(), std::memory_order_release);
+        if (this->ShrinkBufferIfNeeded(recv_buf_))
+        {
+            buffered_read_bytes_.store(recv_buf_->size(), std::memory_order_release);
+        }
+
+        // 整帧已消费；recv_buf_ 为空。回到头部阶段，继续读下一帧。
+        ContinueReading();
+    }
+
+    template <typename Handler>
+    void IssueLengthPrefixedRead(std::size_t expected_bytes, Handler handler)
+    {
+        Derived& derived = *static_cast<Derived*>(this);
+        if (max_read_buffer_bytes_ != 0 &&
+            recv_buf_->size() + expected_bytes > max_read_buffer_bytes_)
+        {
+            const std::string reason =
+                "fixed-header exact read exceeds max read buffer: buffered=" +
+                std::to_string(recv_buf_->size()) + ", expected=" +
+                std::to_string(expected_bytes) + ", limit=" +
+                std::to_string(max_read_buffer_bytes_);
+            NETFW_LOG_WARN(derived.GetLogSink(),
+                           std::string("ReadComponent protocol error: ") + reason);
+            FailReadOnProtocolError();
+            return;
+        }
+
+        // 本阶段直接用 asio::transfer_exactly(expected_bytes) 精确读取。
+        // async_read 的完成回调是具名的 HandleHeaderRead / HandleBodyRead。
+        // transfer_exactly 只在整段读完后回调，没有逐块进度可挂钩，因此读超时
+        // 在本阶段开始时重置（同时 handler 完成后也会 ResetReadTimeout）。
+        derived.ResetReadTimeout();
+        netfw::asio::async_read(
+            derived.Stream(), *recv_buf_,
+            netfw::asio::transfer_exactly(expected_bytes),
+            BindToStrand(derived.Strand(), MakeAllocHandler(std::move(handler))));
     }
 
     // 流模式：把当前缓冲中全部可用字节一次性交给 OnData；剩余字节留在
@@ -474,6 +780,16 @@ private:
         return consumed;
     }
 
+    // 固定头模式专用：仅在这一条交付路径上短暂设置线程局部 HeaderT 上下文；
+    // 流/包模式调用 DeliverBuffered 时不写线程局部、不走任何额外分支。
+    std::int32_t DeliverLengthPrefixedFrame(std::size_t deliver,
+                                             const void* frame_header,
+                                             const void* frame_header_type)
+    {
+        CurrentFrameHeaderScope current_header_scope(frame_header_type, frame_header);
+        return DeliverBuffered(deliver);
+    }
+
     // 读/协议错误统一出口：停止读循环并按 ec 进入连接错误关闭流程。
     // 调用方在调用前以 WARN 记录原因；本函数自身不写日志。
     // 协议错误的默认错误码仍为 fault；异步读错误可直接传入读取到的 ec。
@@ -498,8 +814,10 @@ private:
 
     std::unique_ptr<ReceiveBuffer> recv_buf_;
     std::atomic<bool> read_active_{false};
+    detail::LengthPrefixedCodecPtr length_prefixed_codec_;
+    LengthPrefixedHeaderStatePtr length_prefixed_header_state_{nullptr, nullptr};
 
-    std::atomic<bool> packet_mode_{false};
+    std::atomic<ReadMode> read_mode_{ReadMode::Stream};
     MatchCondition match_condition_;
     std::size_t read_chunk_bytes_ = kDefaultReadChunkBytes;
     std::size_t max_read_buffer_bytes_ = kDefaultMaxReadBufferBytes;
@@ -508,4 +826,5 @@ private:
 };
 
 } // namespace detail
+
 } // namespace netfw

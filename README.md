@@ -9,7 +9,7 @@
 - 单连接全异步串行：服务端每个 Session 使用独立 strand，客户端连接尝试共享所属 `ClientCore` 的 strand；所有读、写、心跳、超时、关闭链都在同一 strand 执行。
 - 完整写队列：任意线程并发 `Send`，内部 `std::deque<std::string>` 串行化，任何时刻至多一个 `async_write`，字节不交错。
 - 发送背压：`SetMaxSendBytes` 超限返回 `SendResult::QueueFull`，**不断开连接**。
-- 读语义：流模式 `async_read_some`、包模式 `async_read_until`；`OnData` 的 `>0 / 0 / <0` 消费契约、`streambuf` 收缩策略。
+- 读语义：流模式 `async_read_some`、包模式 `async_read_until`、固定长度头模式（用 `asio::async_read` 精确读取固定 header 和指定长度 body）；`OnData` 的消费契约、`streambuf` 收缩策略。
 - 心跳、接收空闲超时、动态退避重连、逐项 Socket 选项。
 - TLS 单向/双向校验、SNI、ALPN、证书与私钥加载。
 - 少锁状态机、回调线程内同步启停自动降级、防悬空回调、防重入。
@@ -31,6 +31,7 @@ netfw/
 │       ├── asio_compat.hpp
 │       ├── allocator.hpp
 │       ├── component_read.hpp / component_read_shrink.hpp / component_write.hpp
+│       ├── length_prefixed_codec.hpp
 │       ├── component_heartbeat.hpp / component_timeout.hpp
 │       ├── component_acceptor.hpp / component_reconnect.hpp / component_session_manager.hpp
 │       ├── component_connect.hpp
@@ -362,6 +363,42 @@ session->SetShrinkPolicy(64 * 1024, 3); // 阈值 64KiB，连续 3 次未达阈�
 - `SetShrinkPolicy` 由 CRTP 基类 [ReadBufferShrinkPolicy\<Derived\>](<./netfw/include/netfw/detail/component_read_shrink.hpp>) 管理阈值、连续低水位计数和收缩计数，并负责重建 streambuf、保留尚未消费字节；`ReadComponent` 继承该策略，只在收缩成功后刷新缓冲字节快照。成功收缩会输出 `DEBUG` 日志（高频，默认 `Info` 级别下不输出），包含 `session_id`（客户端连接为 `0`）、`threshold_bytes`、`streak_count`、`old_capacity`、`new_size`、`new_capacity`；Boost 1.62 没有 `streambuf::capacity()`，其容量字段记录为 `n/a`。阈值或次数为 `0` 时关闭收缩；收缩在无挂起读且回调返回后进行；服务端可通过 `session->GetReadShrinkCount()` 观察收缩次数。
 - `TcpClient`/`TcpsClient` 和 `TcpSession`/`TcpsSession` 提供 `SetReadChunk(bytes)`（`GetReadChunk()` 可读取当前值），设置流模式 `async_read_some` 每次 `streambuf::prepare` 的字节数，默认 `8192`；传 `0` 会被忽略。客户端门面的值走 staged 配置并在下一轮 `Start` 时快照到连接；Session 应在 `OnAccept`/`OnConnect` 中、启动读循环之前设置。
 
+#### 固定长度消息头 + 可变消息体模式
+
+这是与流模式、包模式互斥的第三种读模式：
+
+```cpp
+struct MyHeader
+{
+    // 业务字段（HeaderT 需可默认构造）
+};
+
+auto parse_header = [](const char* raw, MyHeader& h) -> std::int32_t {
+    // raw 指向已收齐的 header_size 字节；这里解析一次并填 h
+    h.body_size = ...;
+    return h.body_size; // 还需要接收的字节数（不含 header）；<=0 按协议错误关闭
+};
+
+client.SetLengthPrefixed<MyHeader>(4, parse_header); // staged，下一次 Start 生效
+server.SetLengthPrefixed<MyHeader>(4, parse_header); // Start 时快照，对新会话生效
+// 也可在 OnAccept/OnConnect 中按会话设置：session->SetLengthPrefixed<MyHeader>(4, parse_header);
+
+client.SetOnData([&client](const std::uint8_t* frame, std::size_t len) -> std::int32_t {
+    const MyHeader* h = netfw::GetCurrentFrameHeader<MyHeader>(); // 只在 OnData 回调内有效
+    if (h == nullptr) return -1;
+    // frame/len 仍是整包（header + body），len == 4 + h->body_size
+    return static_cast<std::int32_t>(len); // 固定头模式必须整包消费
+});
+```
+
+- `SetLengthPrefixed<HeaderT>(header_size, parser)` 直接保存具体 `HeaderParser` 模板类型（lambda、函数指针或 `std::function` 均可），不要求 `std::function`；codec 不使用虚函数，只用静态 thunk 函数指针做类型擦除。`LengthPrefixedCodec`、`MakeLengthPrefixedCodec`、HeaderT 类型令牌与回调上下文已拆到独立的 `detail/length_prefixed_codec.hpp`。codec 描述符与具体 `HeaderParser` 存储合并为同一次 shared 分配（alias `shared_ptr`，不再嵌套 `shared_ptr<const void>`）；每条连接的 `HeaderT` 状态由 codec 的 make/delete thunk 配合 `std::unique_ptr<void, void(*)(void*)>` 独占管理，省去逐连接的控制块。外层 `LengthPrefixedCodecPtr` 仍为 `shared_ptr`，因为配置快照和多个 Session 确实共享同一个不可变 codec；每帧热路径只读普通字段，不做引用计数操作。parser 必须是 const 可调用且结果可转换为 `std::int32_t`，签名为 `(const char*, HeaderT&)`。框架只在完整 header 到齐时调用它一次：parser 填连接私有的 `HeaderT` 并返回“后续还需要接收的字节数”。该值必须 `>0`；`<=0`、抛异常、`header_size + 返回值 > INT32_MAX` 或超过 `SetMaxReadBufferBytes` 都以 `fault` 关闭连接，且不调用 `OnData`。
+- header 和 body 分别通过 `asio::async_read(..., asio::transfer_exactly(header_size))` 和 `asio::async_read(..., asio::transfer_exactly(body_size))` 精确读取，支持分片到达且不会越过帧边界多读；body 收齐后才调用一次 `OnData(frame, len)`，`frame` 从 header 起、`len = header_size + 返回值`，并须返回等长的消费计数。读流程为 `DoLengthPrefixedHeaderRead()` → `HandleHeaderRead` 解析 header 得到 body_size → `DoLengthPrefixedBodyRead(body_size)` → `HandleBodyRead` → 整帧 `OnData` → `ContinueReading()`；不额外保存整帧长度状态。
+- 在 `OnData` 回调内通过 `netfw::GetCurrentFrameHeader<HeaderT>()` 取得解析好的连接私有 `HeaderT`，不依赖 session/client 对象：它读取当前线程正在执行的 `OnData` 回调上下文。只有固定头模式、处于 `OnData` 回调期间且模板类型与 `SetLengthPrefixed<HeaderT>` 一致时返回指针（同一份解析结果，没有二次解析）；流模式、包模式、回调外或类型不匹配一律返回 `nullptr`。指针是借用，仅本次回调有效；嵌套回调时返回最内层当前帧的 HeaderT。 流/包模式不使用该上下文：`DeliverBuffered` 保持原签名，回调投递时不构造 Header 作用域、不写线程局部。
+- 固定头模式的 `SetReadTimeout` 以精确读阶段为单位：在每段 `async_read` 开始前及该段完成时重置。`asio::transfer_exactly` 只在整段完成后回调，分片到达不会逐块重置；流/包模式仍按每次读到有效字节重置。`SetMaxReadBufferBytes` 同时作为整帧上限；`SetShrinkPolicy` 也在固定头模式完整帧交付后生效。
+- 三种读模式互斥：`SetDelimiter` / `SetMatchCondition` / `ClearMatchCondition` 会退出固定头模式，`SetLengthPrefixed` 会清除 delimiter/match 条件；`ClearLengthPrefixed` 或 `header_size <= 0` 回退到流模式（要清除已配置的 parser 请调用 `ClearLengthPrefixed`）。
+- `ReadComponent` 内部用 `std::atomic<ReadMode>` 表示三种状态，`netfw::ReadMode { Stream, Packet, LengthPrefixed }`，不再使用 `packet_mode_` 布尔值。Session 可调用 `GetReadMode()`；`IsPacketMode()` 仅对 `Packet` 为真，`IsLengthPrefixedMode()` 仅对 `LengthPrefixed` 为真。
+- 跨模式示例 [length_prefixed_packet_demo.cpp](<./examples/length_prefixed_packet_demo.cpp>)：客户端使用固定头模式，服务端使用自定义 `SetMatchCondition` 的包模式，同一个 `[type:1][flags:1][body_size:2 BE] + body` 协议两端都能按完整帧交付。它覆盖头拆分、两帧粘包、body 内含换行/NUL 和回显验证；构建目标是 `netfw_length_prefixed_packet_demo`，也作为同名 CTest 运行。
+
 ### 回调与配置快照（热路径无锁）
 
 `OnData` 等数据热路径不再加锁复制 `std::function`：
@@ -369,8 +406,8 @@ session->SetShrinkPolicy(64 * 1024, 3); // 阈值 64KiB，连续 3 次未达阈�
 - 服务端在 `BeginStart` 将回调集合与 Socket 选项从 staged 配置复制一份 `active_callbacks_` / `active_socket_options_`；`OnData`、`OnConnect`、`OnTlsHandshake`、`OnClose`、`OnAccept` 以及 Accept 时的 Socket 选项都直接读取 active 快照，不再持有 `config_mutex_`。
 - 客户端在每次运行的 `BeginStart` 复制 `active_callbacks_` 与 `active_connection_config_`；`OnConnectionData` 直接调用 active 的 `on_data`，移除了逐包的 `config_mutex_` 和 `current_mutex_` 检查。旧连接因 `terminal_notified_`、关闭标志与 strand 串行化不会再把数据投递到已切换的新连接。
 - 客户端自动重连的每次尝试复用本次运行的 active 配置，不再为每个重连尝试重新加锁读取 staged 配置。
-- 回调与连接配置的 setter 仍加锁，仅写 staged 数据。运行期调用 setter 不会产生数据竞争，也不会影响当前正在运行的连接；修改在完全 `Stop()` 后下一次 `Start()` 时生效。包括 `SetOnData`、`SetDelimiter`、`SetShrinkPolicy`、`SetHeartbeat`、`SetReadTimeout`、`SetReadChunk`、`SetMaxSendBytes`、`SetSocketOptions` 与 TLS 配置。
-- `SetReconnect`（退避策略）与 `SetLogger` 仍是可运行期更新的线程安全配置，不走上述快照。会话级的 `SetMatchCondition/SetDelimiter/SetHeartbeat/SetReadTimeout/SetReadChunk/SetShrinkPolicy` 仍应在连接启动前（例如 `OnAccept` 或 `OnConnect` 内）设置。
+- 回调与连接配置的 setter 仍加锁，仅写 staged 数据。运行期调用 setter 不会产生数据竞争，也不会影响当前正在运行的连接；修改在完全 `Stop()` 后下一次 `Start()` 时生效。包括 `SetOnData`、`SetDelimiter`、`SetLengthPrefixed`、`SetShrinkPolicy`、`SetHeartbeat`、`SetReadTimeout`、`SetReadChunk`、`SetMaxSendBytes`、`SetSocketOptions` 与 TLS 配置。
+- `SetReconnect`（退避策略）与 `SetLogger` 仍是可运行期更新的线程安全配置，不走上述快照。会话级的 `SetMatchCondition/SetDelimiter/SetLengthPrefixed/SetHeartbeat/SetReadTimeout/SetReadChunk/SetShrinkPolicy` 仍应在连接启动前（例如 `OnAccept` 或 `OnConnect` 内）设置。
 - 服务端回调可能被多个会话所在的不同工作线程并发调用，用户回调捕获的可变状态必须自行使用原子量、互斥量或只在单个 strand 上访问；这也是原设计对多会话回调的要求。
 - 锁仍保留在真正需要保护共享可变状态的地方：会话表、发送队列、生命周期状态机、日志输出、staged 配置 setter、重连配置及跨线程 `Send` 的当前连接查找。
 
@@ -379,7 +416,7 @@ session->SetShrinkPolicy(64 * 1024, 3); // 阈值 64KiB，连续 3 次未达阈�
 ```cpp
 client.SetHeartbeat(5000, "ping");
 client.SetHeartbeat(5000, {}, [] { return make_payload(); }); // 动态生成优先于固定内容
-client.SetReadTimeout(30000);          // 毫秒；0 关闭；每次读到有效字节重置
+client.SetReadTimeout(30000);          // 毫秒；0 关闭；流/包模式逐块重置，固定头模式按精确读阶段
 client.SetSocketNoDelay(true).SetSocketKeepAlive(true, 30, 5, 3)
       .SetSocketRecvBufSize(256 * 1024).SetSocketSendBufSize(256 * 1024)
       .SetSocketReuseAddr(true).SetSocketReusePort(false);

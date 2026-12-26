@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -24,6 +25,41 @@ std::size_t CountOccurrences(const std::string& haystack, const std::string& nee
         position += needle.size();
     }
     return count;
+}
+
+struct TestLengthHeader
+{
+    std::uint8_t type = 0;
+    std::uint8_t flags = 0;
+    std::uint16_t body_size = 0;
+};
+
+struct OtherTestLengthHeader
+{
+    int value = 0;
+};
+
+std::int32_t ParseTestLengthHeader(const char* raw, TestLengthHeader& parsed)
+{
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(raw);
+    parsed.type = bytes[0];
+    parsed.flags = bytes[1];
+    parsed.body_size = static_cast<std::uint16_t>(
+        (static_cast<std::uint16_t>(bytes[2]) << 8) | bytes[3]);
+    return static_cast<std::int32_t>(parsed.body_size);
+}
+
+std::string MakeTestLengthFrame(std::uint8_t type, std::uint8_t flags,
+                                const std::string& body)
+{
+    std::string frame;
+    frame.reserve(4 + body.size());
+    frame.push_back(static_cast<char>(type));
+    frame.push_back(static_cast<char>(flags));
+    frame.push_back(static_cast<char>((body.size() >> 8) & 0xff));
+    frame.push_back(static_cast<char>(body.size() & 0xff));
+    frame.append(body);
+    return frame;
 }
 
 void TestPacketFraming()
@@ -860,6 +896,484 @@ void TestReadErrorWarnLogging()
     }
 }
 
+// 固定长度消息头模式：头/体分别拆包、头体粘包、连续多帧、HeaderT 一次解析复用。
+void TestLengthPrefixedFraming()
+{
+    netfw::IoContextPool pool(4);
+    CHECK(pool.Start());
+
+    std::atomic<int> server_parse_calls{0};
+    std::atomic<int> client_parse_calls{0};
+    std::atomic<int> server_data_calls{0};
+    std::atomic<int> client_data_calls{0};
+    std::atomic<bool> server_accessor_ok{true};
+    std::atomic<bool> client_accessor_ok{true};
+    std::mutex server_mutex;
+    std::mutex client_mutex;
+    std::vector<TestLengthHeader> server_headers;
+    std::vector<TestLengthHeader> client_headers;
+    std::vector<std::string> server_frames;
+    std::vector<std::string> client_frames;
+
+    netfw::TcpServer server(pool);
+    server.SetLengthPrefixed<TestLengthHeader>(
+        4, [&](const char* raw, TestLengthHeader& parsed) -> std::int32_t {
+            ++server_parse_calls;
+            return ParseTestLengthHeader(raw, parsed);
+        });
+    server.SetOnData([&](const netfw::TcpServer::SessionPtr& session,
+                         const std::uint8_t* frame, std::size_t len) -> std::int32_t {
+        const TestLengthHeader* header = netfw::GetCurrentFrameHeader<TestLengthHeader>();
+        const OtherTestLengthHeader* wrong =
+            netfw::GetCurrentFrameHeader<OtherTestLengthHeader>();
+        if (header == nullptr || wrong != nullptr)
+        {
+            server_accessor_ok.store(false);
+        }
+        if (header != nullptr)
+        {
+            {
+                std::lock_guard<std::mutex> lock(server_mutex);
+                server_headers.push_back(*header);
+                server_frames.emplace_back(reinterpret_cast<const char*>(frame), len);
+            }
+            // 回显整包，同时验证客户端也能用原签名收到整帧和解析好的 HeaderT。
+            session->Send(std::string(reinterpret_cast<const char*>(frame), len));
+        }
+        ++server_data_calls;
+        return static_cast<std::int32_t>(len);
+    });
+    CHECK(server.Start("127.0.0.1", 0, true) == netfw::LifecycleResult::Ok);
+
+    netfw::TcpClient client(pool);
+    client.SetLengthPrefixed<TestLengthHeader>(
+        4, [&](const char* raw, TestLengthHeader& parsed) -> std::int32_t {
+            ++client_parse_calls;
+            return ParseTestLengthHeader(raw, parsed);
+        });
+    client.SetOnData([&](const std::uint8_t* frame, std::size_t len) -> std::int32_t {
+        const TestLengthHeader* header = netfw::GetCurrentFrameHeader<TestLengthHeader>();
+        const OtherTestLengthHeader* wrong =
+            netfw::GetCurrentFrameHeader<OtherTestLengthHeader>();
+        if (header == nullptr || wrong != nullptr)
+        {
+            client_accessor_ok.store(false);
+        }
+        if (header != nullptr)
+        {
+            std::lock_guard<std::mutex> lock(client_mutex);
+            client_headers.push_back(*header);
+            client_frames.emplace_back(reinterpret_cast<const char*>(frame), len);
+        }
+        ++client_data_calls;
+        return static_cast<std::int32_t>(len);
+    });
+    CHECK(netfw::GetCurrentFrameHeader<TestLengthHeader>() == nullptr);
+    CHECK(client.Start("127.0.0.1", server.GetPort(), true) ==
+          netfw::LifecycleResult::Ok);
+    CHECK(WAIT_FOR(server.GetSessionCount() == 1, 1000));
+    {
+        auto sessions = server.GetAllSessions();
+        CHECK(sessions.size() == 1);
+        CHECK(sessions.front()->GetReadMode() == netfw::ReadMode::LengthPrefixed);
+        CHECK(sessions.front()->IsLengthPrefixedMode());
+        CHECK(!sessions.front()->IsPacketMode());
+        CHECK(netfw::GetCurrentFrameHeader<TestLengthHeader>() == nullptr);
+    }
+
+    const std::string first = MakeTestLengthFrame(0x11, 0x05, "abcd");
+    CHECK(client.Send(first.substr(0, 2)) == static_cast<int>(netfw::SendResult::Ok));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK(server_parse_calls.load() == 0);
+    CHECK(server_data_calls.load() == 0);
+
+    CHECK(client.Send(first.substr(2, 2)) == static_cast<int>(netfw::SendResult::Ok));
+    CHECK(WAIT_FOR(server_parse_calls.load() == 1, 1000));
+    CHECK(server_data_calls.load() == 0);
+
+    CHECK(client.Send(first.substr(4, 2)) == static_cast<int>(netfw::SendResult::Ok));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK(server_data_calls.load() == 0);
+
+    CHECK(client.Send(first.substr(6)) == static_cast<int>(netfw::SendResult::Ok));
+    CHECK(WAIT_FOR(server_data_calls.load() == 1 && client_data_calls.load() == 1, 2000));
+    CHECK(server_accessor_ok.load());
+    CHECK(client_accessor_ok.load());
+    CHECK(client_parse_calls.load() == 1);
+    {
+        std::lock_guard<std::mutex> lock(server_mutex);
+        CHECK(server_headers.size() == 1);
+        CHECK(server_headers[0].type == 0x11);
+        CHECK(server_headers[0].flags == 0x05);
+        CHECK(server_headers[0].body_size == 4);
+        CHECK(server_frames[0] == first);
+    }
+    {
+        std::lock_guard<std::mutex> lock(client_mutex);
+        CHECK(client_headers.size() == 1);
+        CHECK(client_headers[0].type == 0x11);
+        CHECK(client_headers[0].flags == 0x05);
+        CHECK(client_headers[0].body_size == 4);
+        CHECK(client_frames[0] == first);
+    }
+    CHECK(netfw::GetCurrentFrameHeader<TestLengthHeader>() == nullptr);
+    {
+        auto sessions = server.GetAllSessions();
+        CHECK(sessions.size() == 1);
+        CHECK(netfw::GetCurrentFrameHeader<TestLengthHeader>() == nullptr);
+    }
+
+    // 同一个 Send 里放两帧：一次 read 可能同时拿到头、体、下一帧，仍应各交付一次。
+    const std::string second = MakeTestLengthFrame(0x22, 0x01, "hello");
+    const std::string third = MakeTestLengthFrame(0x33, 0x00, "xyz!");
+    CHECK(client.Send(second + third) == static_cast<int>(netfw::SendResult::Ok));
+    CHECK(WAIT_FOR(server_data_calls.load() == 3 && client_data_calls.load() == 3, 2000));
+    CHECK(server_parse_calls.load() == 3);
+    CHECK(client_parse_calls.load() == 3);
+    CHECK(server_accessor_ok.load());
+    CHECK(client_accessor_ok.load());
+    {
+        std::lock_guard<std::mutex> lock(server_mutex);
+        CHECK(server_headers.size() == 3);
+        CHECK(server_headers[1].type == 0x22);
+        CHECK(server_headers[2].type == 0x33);
+        CHECK(server_frames[1] == second);
+        CHECK(server_frames[2] == third);
+    }
+    {
+        std::lock_guard<std::mutex> lock(client_mutex);
+        CHECK(client_headers.size() == 3);
+        CHECK(client_headers[1].type == 0x22);
+        CHECK(client_headers[2].type == 0x33);
+        CHECK(client_frames[1] == second);
+        CHECK(client_frames[2] == third);
+    }
+
+    CHECK(client.Stop(true) == netfw::LifecycleResult::Ok);
+    CHECK(server.Stop(true) == netfw::LifecycleResult::Ok);
+    pool.Stop();
+    pool.Join();
+}
+
+// 解析器返回 <=0 必须是协议错误：不调用 OnData、以 fault 关闭。
+// 另外验证 header 返回的总长度超过读缓冲上限时在收 body 前就失败。
+void TestLengthPrefixedInvalidHeaders()
+{
+    for (const std::int32_t invalid : {0, -1})
+    {
+        netfw::IoContextPool pool(2);
+        CHECK(pool.Start());
+
+        std::atomic<int> data_calls{0};
+        std::atomic<int> closes{0};
+        std::atomic<int> close_value{0};
+        netfw::TcpServer server(pool);
+        server.SetLengthPrefixed<TestLengthHeader>(
+            4, [invalid](const char*, TestLengthHeader&) -> std::int32_t {
+                return invalid;
+            });
+        server.SetOnData([&](const netfw::TcpServer::SessionPtr&,
+                             const std::uint8_t*, std::size_t len) -> std::int32_t {
+            ++data_calls;
+            return static_cast<std::int32_t>(len);
+        });
+        server.SetOnClose([&](const netfw::TcpServer::SessionPtr&,
+                              const netfw::ErrorCode& ec) {
+            close_value.store(ec.value());
+            ++closes;
+        });
+        CHECK(server.Start("127.0.0.1", 0, true) == netfw::LifecycleResult::Ok);
+
+        std::atomic<int> disconnected{0};
+        netfw::TcpClient client(pool);
+        client.SetOnDisconnected([&](const netfw::ErrorCode&, bool) { ++disconnected; });
+        CHECK(client.Start("127.0.0.1", server.GetPort(), true) ==
+              netfw::LifecycleResult::Ok);
+        const std::string header_only = MakeTestLengthFrame(0x44, 0, "x").substr(0, 4);
+        CHECK(client.Send(header_only) == static_cast<int>(netfw::SendResult::Ok));
+        CHECK(WAIT_FOR(closes.load() == 1, 2000));
+        CHECK(WAIT_FOR(disconnected.load() == 1, 2000));
+        CHECK(close_value.load() == static_cast<int>(netfw::asio::error::fault));
+        CHECK(data_calls.load() == 0);
+
+        CHECK(client.Stop(true) == netfw::LifecycleResult::Ok);
+        CHECK(server.Stop(true) == netfw::LifecycleResult::Ok);
+        pool.Stop();
+        pool.Join();
+    }
+
+    {
+        netfw::IoContextPool pool(2);
+        CHECK(pool.Start());
+        std::atomic<int> data_calls{0};
+        std::atomic<int> close_value{0};
+        netfw::TcpServer server(pool);
+        server.SetLengthPrefixed<TestLengthHeader>(
+            4, [](const char* raw, TestLengthHeader& parsed) -> std::int32_t {
+                return ParseTestLengthHeader(raw, parsed); // 5 byte body
+            });
+        server.SetOnAccept([](const netfw::TcpServer::SessionPtr& session) {
+            session->SetMaxReadBufferBytes(8); // 4 + 5 > 8
+        });
+        server.SetOnData([&](const netfw::TcpServer::SessionPtr&,
+                             const std::uint8_t*, std::size_t len) -> std::int32_t {
+            ++data_calls;
+            return static_cast<std::int32_t>(len);
+        });
+        server.SetOnClose([&](const netfw::TcpServer::SessionPtr&,
+                              const netfw::ErrorCode& ec) {
+            close_value.store(ec.value());
+        });
+        CHECK(server.Start("127.0.0.1", 0, true) == netfw::LifecycleResult::Ok);
+        netfw::TcpClient client(pool);
+        CHECK(client.Start("127.0.0.1", server.GetPort(), true) ==
+              netfw::LifecycleResult::Ok);
+        CHECK(client.Send(MakeTestLengthFrame(0x55, 0, "hello").substr(0, 4)) ==
+              static_cast<int>(netfw::SendResult::Ok));
+        CHECK(WAIT_FOR(close_value.load() != 0, 2000));
+        CHECK(close_value.load() == static_cast<int>(netfw::asio::error::fault));
+        CHECK(data_calls.load() == 0);
+        CHECK(client.Stop(true) == netfw::LifecycleResult::Ok);
+        CHECK(server.Stop(true) == netfw::LifecycleResult::Ok);
+        pool.Stop();
+        pool.Join();
+    }
+}
+
+// 流/包模式下 GetCurrentFrameHeader 必须返回 nullptr；固定头模式才返回有效指针。
+void TestLengthPrefixedAccessorOnlyInFixedHeaderMode()
+{
+    for (const bool delimiter_mode : {false, true})
+    {
+        netfw::IoContextPool pool(2);
+        CHECK(pool.Start());
+        std::atomic<int> server_data_calls{0};
+        std::atomic<int> client_data_calls{0};
+        std::atomic<bool> accessor_ok{true};
+
+        netfw::TcpServer server(pool);
+        if (delimiter_mode)
+        {
+            server.SetDelimiter("\n");
+        }
+        server.SetOnData([&](const netfw::TcpServer::SessionPtr& session,
+                             const std::uint8_t* data, std::size_t len) -> std::int32_t {
+            if (netfw::GetCurrentFrameHeader<TestLengthHeader>() != nullptr ||
+                netfw::GetCurrentFrameHeader<OtherTestLengthHeader>() != nullptr)
+            {
+                accessor_ok.store(false);
+            }
+            ++server_data_calls;
+            session->Send(std::string(reinterpret_cast<const char*>(data), len));
+            return static_cast<std::int32_t>(len);
+        });
+        CHECK(server.Start("127.0.0.1", 0, true) == netfw::LifecycleResult::Ok);
+
+        netfw::TcpClient client(pool);
+        client.SetOnData([&](const std::uint8_t*, std::size_t len) -> std::int32_t {
+            if (netfw::GetCurrentFrameHeader<TestLengthHeader>() != nullptr ||
+                netfw::GetCurrentFrameHeader<OtherTestLengthHeader>() != nullptr)
+            {
+                accessor_ok.store(false);
+            }
+            ++client_data_calls;
+            return static_cast<std::int32_t>(len);
+        });
+        CHECK(client.Start("127.0.0.1", server.GetPort(), true) ==
+              netfw::LifecycleResult::Ok);
+        CHECK(WAIT_FOR(server.GetSessionCount() == 1, 1000));
+        {
+            auto sessions = server.GetAllSessions();
+            CHECK(sessions.size() == 1);
+            CHECK(sessions.front()->GetReadMode() ==
+                  (delimiter_mode ? netfw::ReadMode::Packet : netfw::ReadMode::Stream));
+            CHECK(sessions.front()->IsPacketMode() == delimiter_mode);
+            CHECK(!sessions.front()->IsLengthPrefixedMode());
+        }
+        CHECK(netfw::GetCurrentFrameHeader<TestLengthHeader>() == nullptr);
+        CHECK(client.Send(delimiter_mode ? "hello\n" : "hello") ==
+              static_cast<int>(netfw::SendResult::Ok));
+        CHECK(WAIT_FOR(server_data_calls.load() == 1 && client_data_calls.load() == 1, 2000));
+        CHECK(accessor_ok.load());
+
+        CHECK(client.Stop(true) == netfw::LifecycleResult::Ok);
+        CHECK(server.Stop(true) == netfw::LifecycleResult::Ok);
+        pool.Stop();
+        pool.Join();
+    }
+}
+
+// 服务端包模式（自定义 match condition 按 header 长度切帧）与客户端固定头模式
+// 读同一种协议：验证两种模式的边界判断对同一帧达成一致。
+std::pair<netfw::BuffersConstIter, bool> MatchTestLengthFrame(
+    netfw::BuffersConstIter begin, netfw::BuffersConstIter end)
+{
+    constexpr std::size_t header_size = 4;
+    const std::size_t available = static_cast<std::size_t>(end - begin);
+    if (available < header_size)
+    {
+        return {begin, false}; // 保留不足的消息头，等下一次读
+    }
+    const std::size_t body_size =
+        (static_cast<std::size_t>(*(begin + 2)) << 8) |
+        static_cast<std::size_t>(*(begin + 3));
+    const std::size_t total = header_size + body_size;
+    if (available < total)
+    {
+        return {begin, false}; // 保留完整前缀，继续等 body
+    }
+    return {begin + static_cast<std::ptrdiff_t>(total), true};
+}
+
+void TestLengthPrefixedClientWithPacketServer()
+{
+    netfw::IoContextPool pool(3);
+    CHECK(pool.Start());
+
+    std::atomic<int> server_data_calls{0};
+    std::atomic<int> client_data_calls{0};
+    std::atomic<int> client_parse_calls{0};
+    std::atomic<bool> accessors_ok{true};
+    std::mutex server_mutex;
+    std::mutex client_mutex;
+    std::vector<std::string> server_frames;
+    std::vector<std::string> client_frames;
+
+    netfw::TcpServer server(pool);
+    server.SetMatchCondition(&MatchTestLengthFrame);
+    server.SetOnData([&](const netfw::TcpServer::SessionPtr& session,
+                         const std::uint8_t* frame, std::size_t len) -> std::int32_t {
+        const TestLengthHeader header = [&] {
+            TestLengthHeader h;
+            ParseTestLengthHeader(reinterpret_cast<const char*>(frame), h);
+            return h;
+        }();
+        if (header.body_size == 0 || static_cast<std::size_t>(header.body_size) + 4 != len ||
+            netfw::GetCurrentFrameHeader<TestLengthHeader>() != nullptr)
+        {
+            accessors_ok.store(false);
+        }
+        {
+            std::lock_guard<std::mutex> lock(server_mutex);
+            server_frames.emplace_back(reinterpret_cast<const char*>(frame), len);
+        }
+        ++server_data_calls;
+        session->Send(std::string(reinterpret_cast<const char*>(frame), len));
+        return static_cast<std::int32_t>(len);
+    });
+    CHECK(server.Start("127.0.0.1", 0, true) == netfw::LifecycleResult::Ok);
+
+    netfw::TcpClient client(pool);
+    client.SetLengthPrefixed<TestLengthHeader>(
+        4, [&](const char* raw, TestLengthHeader& parsed) -> std::int32_t {
+            ++client_parse_calls;
+            return ParseTestLengthHeader(raw, parsed);
+        });
+    client.SetOnData([&](const std::uint8_t* frame, std::size_t len) -> std::int32_t {
+        const TestLengthHeader* header = netfw::GetCurrentFrameHeader<TestLengthHeader>();
+        if (header == nullptr || static_cast<std::size_t>(header->body_size) + 4 != len)
+        {
+            accessors_ok.store(false);
+        }
+        {
+            std::lock_guard<std::mutex> lock(client_mutex);
+            client_frames.emplace_back(reinterpret_cast<const char*>(frame), len);
+        }
+        ++client_data_calls;
+        return static_cast<std::int32_t>(len);
+    });
+    CHECK(client.Start("127.0.0.1", server.GetPort(), true) ==
+          netfw::LifecycleResult::Ok);
+    CHECK(WAIT_FOR(server.GetSessionCount() == 1, 1000));
+    {
+        auto sessions = server.GetAllSessions();
+        CHECK(sessions.size() == 1);
+        CHECK(sessions.front()->GetReadMode() == netfw::ReadMode::Packet);
+        CHECK(sessions.front()->IsPacketMode());
+        CHECK(!sessions.front()->IsLengthPrefixedMode());
+    }
+
+    const std::string first = MakeTestLengthFrame(0x41, 0x00, "hello");
+    CHECK(client.Send(first.substr(0, 2)) == static_cast<int>(netfw::SendResult::Ok));
+    CHECK(client.Send(first.substr(2)) == static_cast<int>(netfw::SendResult::Ok));
+    CHECK(WAIT_FOR(server_data_calls.load() == 1 && client_data_calls.load() == 1, 2000));
+
+    const std::string second = MakeTestLengthFrame(0x42, 0x01, "line1\nline2");
+    const std::string third = MakeTestLengthFrame(0x43, 0x02, std::string("a\0b", 3));
+    CHECK(client.Send(second + third) == static_cast<int>(netfw::SendResult::Ok));
+    CHECK(WAIT_FOR(server_data_calls.load() == 3 && client_data_calls.load() == 3, 2000));
+    CHECK(client_parse_calls.load() == 3);
+    CHECK(accessors_ok.load());
+    {
+        std::lock_guard<std::mutex> lock(server_mutex);
+        CHECK(server_frames.size() == 3);
+        CHECK(server_frames[0] == first);
+        CHECK(server_frames[1] == second);
+        CHECK(server_frames[2] == third);
+    }
+    {
+        std::lock_guard<std::mutex> lock(client_mutex);
+        CHECK(client_frames.size() == 3);
+        CHECK(client_frames[0] == first);
+        CHECK(client_frames[1] == second);
+        CHECK(client_frames[2] == third);
+    }
+    CHECK(netfw::GetCurrentFrameHeader<TestLengthHeader>() == nullptr);
+
+    CHECK(client.Stop(true) == netfw::LifecycleResult::Ok);
+    CHECK(server.Stop(true) == netfw::LifecycleResult::Ok);
+    pool.Stop();
+    pool.Join();
+}
+
+// 直接使用 asio::transfer_exactly 后，完成回调只在整段读完后触发：读超时以
+// header / body 阶段为单位重置。header 已完整、body 只到了一部分时仍应超时。
+void TestLengthPrefixedReadTimeout()
+{
+    netfw::IoContextPool pool(3);
+    CHECK(pool.Start());
+
+    netfw::TcpServer server(pool);
+    CHECK(server.Start("127.0.0.1", 0, true) == netfw::LifecycleResult::Ok);
+
+    std::atomic<int> data_calls{0};
+    std::atomic<int> disconnected{0};
+    std::atomic<int> disconnect_error{0};
+    netfw::TcpClient client(pool);
+    client.SetReadTimeout(200);
+    client.SetLengthPrefixed<TestLengthHeader>(
+        4, [](const char* raw, TestLengthHeader& parsed) -> std::int32_t {
+            return ParseTestLengthHeader(raw, parsed);
+        });
+    client.SetOnData([&](const std::uint8_t*, std::size_t len) -> std::int32_t {
+        ++data_calls;
+        return static_cast<std::int32_t>(len);
+    });
+    client.SetOnDisconnected([&](const netfw::ErrorCode& ec, bool) {
+        disconnect_error.store(ec.value());
+        ++disconnected;
+    });
+    CHECK(client.Start("127.0.0.1", server.GetPort(), true) ==
+          netfw::LifecycleResult::Ok);
+    CHECK(WAIT_FOR(server.GetSessionCount() == 1, 1000));
+    auto sessions = server.GetAllSessions();
+    CHECK(sessions.size() == 1);
+    const netfw::TcpServer::SessionPtr session = sessions.front();
+
+    const std::string frame = MakeTestLengthFrame(0x61, 0, "abcd1234");
+    // 发完整 header 和 2 字节 body；async_read 正等待剩余 6 字节 body。
+    CHECK(session->Send(frame.substr(0, 6)) ==
+          static_cast<int>(netfw::SendResult::Ok));
+    CHECK(WAIT_FOR(disconnected.load() == 1, 2000));
+    CHECK(disconnect_error.load() == static_cast<int>(netfw::asio::error::timed_out));
+    CHECK(data_calls.load() == 0);
+
+    CHECK(client.Stop(true) == netfw::LifecycleResult::Ok);
+    CHECK(server.Stop(true) == netfw::LifecycleResult::Ok);
+    pool.Stop();
+    pool.Join();
+}
+
 } // namespace
 
 int main()
@@ -877,5 +1391,10 @@ int main()
         TestStreamReadBufferLimit();
         TestMaxSessions();
         TestReadErrorWarnLogging();
+        TestLengthPrefixedFraming();
+        TestLengthPrefixedInvalidHeaders();
+        TestLengthPrefixedAccessorOnlyInFixedHeaderMode();
+        TestLengthPrefixedClientWithPacketServer();
+        TestLengthPrefixedReadTimeout();
     });
 }

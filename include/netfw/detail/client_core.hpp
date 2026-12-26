@@ -45,6 +45,7 @@ struct ClientConnectionConfig
     std::size_t read_chunk_bytes = kDefaultReadChunkBytes;
     std::size_t max_read_buffer_bytes = kDefaultMaxReadBufferBytes;
     BuffersMatchCondition match_condition;
+    LengthPrefixedCodecPtr length_prefixed_codec;
     std::size_t shrink_threshold = 0;
     std::size_t shrink_streak = 0;
 };
@@ -196,12 +197,39 @@ public:
     {
         std::lock_guard<std::mutex> lock(config_mutex_);
         config_.match_condition = std::move(condition);
+        config_.length_prefixed_codec.reset();
     }
 
     void ClearMatchCondition()
     {
         std::lock_guard<std::mutex> lock(config_mutex_);
         config_.match_condition = nullptr;
+        config_.length_prefixed_codec.reset();
+    }
+
+    // 固定长度头模式（与 delimiter/match 互斥）。传入非法 header_size
+    // 等价于 ClearLengthPrefixed，回退流模式；真正的解析/长度校验在连接收到完整
+    // header 后由 parser 执行，返回值 <=0 按协议错误关闭连接。
+    template <typename HeaderT, typename HeaderParser>
+    void SetLengthPrefixed(std::int32_t header_size, HeaderParser&& header_parser)
+    {
+        if (header_size <= 0)
+        {
+            ClearLengthPrefixed();
+            return;
+        }
+        auto codec = detail::MakeLengthPrefixedCodec<HeaderT>(
+            static_cast<std::size_t>(header_size), std::forward<HeaderParser>(header_parser));
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        config_.match_condition = nullptr;
+        config_.length_prefixed_codec = std::move(codec);
+    }
+
+    void ClearLengthPrefixed()
+    {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        config_.match_condition = nullptr;
+        config_.length_prefixed_codec.reset();
     }
 
     void SetDelimiter(std::string delimiter)
@@ -733,6 +761,7 @@ private:
         snapshot.read_chunk_bytes = config_.read_chunk_bytes;
         snapshot.max_read_buffer_bytes = config_.max_read_buffer_bytes;
         snapshot.match_condition = config_.match_condition;
+        snapshot.length_prefixed_codec = config_.length_prefixed_codec;
         snapshot.shrink_threshold = config_.shrink_threshold;
         snapshot.shrink_streak = config_.shrink_streak;
         return snapshot;
@@ -1051,6 +1080,7 @@ private:
         std::size_t read_chunk_bytes = kDefaultReadChunkBytes;
         std::size_t max_read_buffer_bytes = kDefaultMaxReadBufferBytes;
         BuffersMatchCondition match_condition;
+        LengthPrefixedCodecPtr length_prefixed_codec;
         std::size_t shrink_threshold = 0;
         std::size_t shrink_streak = 0;
         TlsConfig tls_config;

@@ -56,6 +56,10 @@ public:
         this->SetReadChunk(config.read_chunk_bytes);
         this->SetMaxReadBufferBytes(config.max_read_buffer_bytes);
         this->SetMatchCondition(config.match_condition);
+        if (config.length_prefixed_codec)
+        {
+            this->SetLengthPrefixedCodec(config.length_prefixed_codec);
+        }
         this->SetShrinkPolicy(config.shrink_threshold, config.shrink_streak);
     }
 
@@ -412,6 +416,21 @@ public:
     void SetDelimiter(std::string delimiter)
     {
         core_->SetDelimiter(std::move(delimiter));
+    }
+
+    // 固定长度消息头模式（与 delimiter/match 条件互斥）。具体类型的 parser 收到
+    // 完整 header 并填充 HeaderT、返回还需接收的 body 字节数（<=0 按协议错误）；
+    // 整帧收齐后 OnData 仍收到整包 frame/len；回调内可用
+    // netfw::GetCurrentFrameHeader<HeaderT>() 取到同一份已解析 HeaderT。
+    template <typename HeaderT, typename HeaderParser>
+    void SetLengthPrefixed(std::int32_t header_size, HeaderParser&& header_parser)
+    {
+        core_->SetLengthPrefixed<HeaderT>(header_size, std::forward<HeaderParser>(header_parser));
+    }
+
+    void ClearLengthPrefixed()
+    {
+        core_->ClearLengthPrefixed();
     }
 
     void SetShrinkPolicy(std::size_t threshold_bytes, std::size_t streak_count)

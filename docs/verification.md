@@ -1,7 +1,7 @@
 # netfw 验证记录（2026-12-26）
 
-本轮按用户要求实际执行了 Windows 与 WSL 的编译/回归测试，并在 WSL 下测试内存泄漏和数据竞争。
-覆盖 Plain TCP / TLS 两种传输，流模式 / 包模式两种读模式，以及 Boost.Asio 新版本、独立 Asio、Boost 1.62 老版本。
+本轮按用户要求实际执行了 Windows 与 WSL 的编译/回归测试，并在 WSL 下测试内存泄漏和数据竞争。第 8 节追加固定长度消息头模式（第三种读模式）的回归结果。
+覆盖 Plain TCP / TLS 两种传输，流模式 / 包模式，以及 Boost.Asio 新版本、独立 Asio、Boost 1.62 老版本；第 8 节追加固定长度消息头模式的验证。
 
 ## 结论
 
@@ -244,3 +244,49 @@ ASan+LSan+UBSan 合计 829430 帧 / 3062079001 回显字节 / qfull 426863；TSa
 - 复测：WSL C++17（Boost 1.90 / standalone / Boost 1.62 TLS）、WSL C++20、Windows C++17 四变体和
   Windows C++20 全部 7/7 CTest passed；WSL C++17 四个 Sanitizer 树和 C++20 的 ASan/LSan/UBSan、TSan
   均为 7/7 passed。新测试只在错误分支运行，正常成功路径的性能测试/日志优化结论不受影响。
+## 8. 固定长度消息头模式（2026-12-26 追加）
+
+- 新增第三种互斥读模式：`SetLengthPrefixed<HeaderT>(header_size, parser)`（Client/Server 门面及 Session 继承的 `ReadComponent`）。后续按反馈移除 `std::function` 与虚函数：`HeaderParser` 的具体类型由函数模板推导并直接保存在 `LengthPrefixedCodecStorage<HeaderT, HeaderParser>` 中；`LengthPrefixedCodec` 改为非多态字段结构，header_size/type_token 是普通字段，parse/建状态通过按 HeaderT+HeaderParser 生成的静态 thunk 函数指针调用（无虚表）。codec 相关定义（含 `MakeLengthPrefixedCodec`、类型令牌和帧回调上下文）拆到独立 `detail/length_prefixed_codec.hpp`。`netfw::GetCurrentFrameHeader` 自由函数只比较 type token 指针（线程局部、按回调作用域保存），不再挂在 client/session 上；流/包模式的 `DeliverBuffered` 保持无上下文参数的原始签名：不写线程局部、不构造 Header 作用域；只有固定头模式的专用包装调用 `CurrentFrameHeaderScope`。完整 header 到齐后 parser 只调用一次，填充连接私有的 `HeaderT` 并返回后续还差的 body 字节数；返回值 <=0、抛异常、总长度超过 `INT32_MAX` 或 `SetMaxReadBufferBytes` 都按协议错误 `fault` 关闭，不调用 `OnData`。
+- `ReadComponent` 原 `packet_mode_` 原子布尔改为 `std::atomic<ReadMode> read_mode_`，`netfw::ReadMode { Stream, Packet, LengthPrefixed }`；`GetReadMode()` 查询，`IsPacketMode()`/`IsLengthPrefixedMode()` 用枚举比较。SetMatchCondition/SetDelimiter、SetLengthPrefixed、Clear* 各自完整更新状态，`DoRead` 按枚举区分三条读路径。
+- 读状态机改用 `asio::async_read` + `asio::transfer_exactly(header_size)` / `asio::transfer_exactly(body_size)`：HandleHeaderRead 解析完整 header 并调用 DoLengthPrefixedBodyRead(body_size)，HandleBodyRead 交付整包；不再为固定头模式使用 `async_read_some`。读取直接以 `asio::transfer_exactly` completion condition 作为 `async_read` 参数，没有自定义包装；`SetReadTimeout` 在每段精确读开始前和完成时重置，超时以 header/body 阶段为单位（分片到达不会逐块重置）。body 收齐后 `OnData(const uint8_t* frame, std::size_t len)` 仍收整包（`len = header_size + 返回值`），须消费整帧。`SetShrinkPolicy` 在完整帧交付后生效。
+- 固定头状态机拆成 `DoLengthPrefixedHeaderRead()` / `HandleHeaderRead(ec,bytes)` 与 `DoLengthPrefixedBodyRead(body_size)` / `HandleBodyRead(ec,bytes,body_size)` 两阶段；异步读完成回调是具名 handler，不直接回调 Do*。删除了 `length_prefixed_frame_bytes_` 成员，body 长度通过函数参数和续读闭包携带，读满后 consume 并 `ContinueReading()` 进入下一帧。
+- 内存/所有权优化：`LengthPrefixedCodecStorage` 同时放具体 HeaderParser 与 codec 描述符，`MakeLengthPrefixedCodec` 只做一次 shared 分配并通过 alias shared_ptr 返回 codec 指针；原来的内部 `shared_ptr<const void> storage` 被裸 context 指针取代。每条连接的 HeaderT 状态从 `shared_ptr<void>` 改为 `unique_ptr<void, void(*)(void*)>`（codec 保存 make/delete thunk），无逐连接 shared 控制块。外层 `LengthPrefixedCodecPtr` 仍为 shared_ptr，因为服务端多个会话与配置快照共享同一不可变 codec；读热路径不做引用计数操作。
+- `netfw::GetCurrentFrameHeader<HeaderT>()` 是自由函数：在 `OnData` 回调内且固定头模式、模板类型匹配时返回当前连接私有 `HeaderT` 指针；流/包模式、回调外、类型不匹配返回 `nullptr`。指针仅回调期间有效，类型检查不依赖 RTTI。没有 client/session 访问器拷贝；流/包模式交付路径不设置线程局部上下文，也不增加作用域对象构造。
+- 新增回归（并入已有协议/TLS 测试，并新增独立 CTest `length_prefixed_packet_demo`；CTest 目标总数为 8）：
+  - `TestLengthPrefixedFraming`：头 2+2、body 2+2 分段、整包含头访问、HeaderT 只解析一次（parse_calls == data_calls）、一次读两帧、客户端/服务端回调内访问指针、错误类型 nullptr、回调外 nullptr；
+  - `TestLengthPrefixedInvalidHeaders`：parser 返回 0 / -1 无 `OnData` 且服务器 `OnClose(fault)`；声明的整帧超过 `SetMaxReadBufferBytes` 在收 body 前 fault；
+  - `TestLengthPrefixedAccessorOnlyInFixedHeaderMode`：流模式与 delimiter 包模式中客户端和服务端访问器都返回 nullptr；
+  - `TestTlsLengthPrefixedFraming`：TLS 下 server 级配置 + `OnAccept` session 级覆盖，验证整帧与 client/session 的 HeaderT 指针。
+  - `TestLengthPrefixedClientWithPacketServer`：客户端用固定头模式，服务端用 `SetMatchCondition`（包模式）按同一个 4 字节长度头算整帧边界；覆盖头/体拆分、两帧粘包、body 含换行/NUL、回显与双方读模式断言；
+  - `TestLengthPrefixedReadTimeout`：发送完整 header + 2 字节 body 后停止，验证直接 `transfer_exactly` 读 body 时阶段超时仍以 `timed_out` 关闭且不调用 OnData。
+- 跨模式 demo：`examples/length_prefixed_packet_demo.cpp`（可执行/CTest 名 `netfw_length_prefixed_packet_demo`）客户端 `SetLengthPrefixed<DemoHeader>`，服务端自定义 match condition 的包模式；协议为 `[type:1][flags:1][body_size:2 BE] + body`，展示不依赖换行分隔符、body 可含 `\n`/`\0` 的用法。独立运行也通过（3 帧回显验证）。
+
+以下表格是移除 `std::function`、虚函数，做 HeaderParser 模板化，把访问器改为 `netfw::GetCurrentFrameHeader` 自由函数，换成三态 `std::atomic<ReadMode>`，把固定头读改为 `asio::async_read` + `asio::transfer_exactly` 精确长度读，完成 codec 单次分配 / HeaderT 状态 unique_ptr 优化，并把两阶段异步完成回调拆为 `HandleHeaderRead` / `HandleBodyRead`、直接以 `asio::transfer_exactly` 作为 async_read completion condition 后的最终复测结果。
+
+| 平台 / 变体 | CTest 结果 |
+|---|---:|
+| WSL Boost 1.90 C++17 | 8/8 passed，3.60 s |
+| WSL Boost 1.90 C++20 | 8/8 passed，3.64 s |
+| WSL standalone Asio 1.30.2 | 8/8 passed，3.67 s |
+| WSL Boost 1.62 非 TLS | 8/8 passed，3.07 s |
+| WSL Boost 1.62 TLS 兼容分支 | 8/8 passed，3.56 s |
+| Windows Boost 1.89（vcpkg） | 8/8 passed，19.70 s |
+| Windows standalone Asio 1.32 | 8/8 passed，19.72 s |
+| Windows Boost 1.62 非 TLS | 8/8 passed，19.04 s |
+| Windows Boost 1.62 TLS | 8/8 passed，19.70 s |
+| Windows Boost 1.89 C++20 | 8/8 passed，19.65 s |
+
+8 棵 WSL sanitizer 树均重建并跑完完整 CTest（8/8；ASan/LSan/UBSan 配置 leak/halt_on_error，TSan 配置 halt_on_error）：
+
+| Sanitizer 构建树 | CTest 结果 |
+|---|---:|
+| wsl-asan-ubsan（Boost 1.90） | 8/8 passed，5.42 s |
+| wsl-tsan（Boost 1.90） | 8/8 passed，4.81 s |
+| wsl-standalone-asan-ubsan | 8/8 passed，5.32 s |
+| wsl-standalone-tsan | 8/8 passed，4.83 s |
+| soak-boost162-asan（Boost 1.62 TLS） | 8/8 passed，5.16 s |
+| soak-boost162-tsan（Boost 1.62 TLS） | 8/8 passed，4.69 s |
+| wsl-boost-cxx20-asan-ubsan | 8/8 passed，5.45 s |
+| wsl-boost-cxx20-tsan | 8/8 passed，4.83 s |
+
+日志：build/logs/length-*.log。本轮未把固定头模式接入 `soak_demo` 的 180 秒长稳场景；上面的新回归和 sanitizer 全套 CTest 覆盖了新增状态机，之前 180 秒结论仍适用于流/包模式。

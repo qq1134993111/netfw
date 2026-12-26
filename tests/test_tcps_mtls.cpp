@@ -353,6 +353,87 @@ void TestTlsHandshakeTimeout()
     pool.Join();
 }
 
+struct TlsLengthTestHeader
+{
+    std::uint8_t type = 0;
+    std::uint16_t body_size = 0;
+};
+
+void TestTlsLengthPrefixedFraming()
+{
+    netfw::IoContextPool pool(3);
+    CHECK(pool.Start());
+
+    std::atomic<int> server_data_calls{0};
+    std::atomic<int> client_data_calls{0};
+    std::atomic<bool> accessors_ok{true};
+
+    netfw::TcpsServer server(pool);
+    server.LoadCerts(CertPath("server.crt"), CertPath("server.key"));
+    server.SetVerifyMode(netfw::TlsVerifyMode::None);
+    const auto parse_header = [](const char* raw, TlsLengthTestHeader& parsed) -> std::int32_t {
+        const auto* p = reinterpret_cast<const std::uint8_t*>(raw);
+        parsed.type = p[0];
+        parsed.body_size = static_cast<std::uint16_t>(
+            (static_cast<std::uint16_t>(p[2]) << 8) | p[3]);
+        return static_cast<std::int32_t>(parsed.body_size);
+    };
+    // 先验证服务端门面的默认配置，再在 OnAccept 中按会话覆盖（两者都走同一 codec）。
+    server.SetLengthPrefixed<TlsLengthTestHeader>(4, parse_header);
+    server.SetOnAccept([&](const netfw::TcpsServer::SessionPtr& session) {
+        session->SetLengthPrefixed<TlsLengthTestHeader>(4, parse_header);
+    });
+    server.SetOnData([&](const netfw::TcpsServer::SessionPtr& session,
+                         const std::uint8_t* frame, std::size_t len) -> std::int32_t {
+        const TlsLengthTestHeader* h = netfw::GetCurrentFrameHeader<TlsLengthTestHeader>();
+        if (h == nullptr || h->type != 0x77 || h->body_size != 6 || len != 10)
+        {
+            accessors_ok.store(false);
+        }
+        ++server_data_calls;
+        session->Send(std::string(reinterpret_cast<const char*>(frame), len));
+        return static_cast<std::int32_t>(len);
+    });
+    CHECK(server.Start("127.0.0.1", 0, true) == netfw::LifecycleResult::Ok);
+
+    std::atomic<int> connected{0};
+    netfw::TcpsClient client(pool);
+    client.LoadCerts("", "", CertPath("ca.crt"));
+    client.SetVerifyMode(netfw::TlsVerifyMode::Peer);
+    client.SetServerName("localhost");
+    client.SetLengthPrefixed<TlsLengthTestHeader>(4, parse_header);
+    client.SetOnConnected([&] { ++connected; });
+    client.SetOnData([&](const std::uint8_t* frame, std::size_t len) -> std::int32_t {
+        if (netfw::GetCurrentFrameHeader<TlsLengthTestHeader>() == nullptr ||
+            netfw::GetCurrentFrameHeader<netfw::TcpSession>() != nullptr)
+        {
+            accessors_ok.store(false);
+        }
+        (void)frame;
+        ++client_data_calls;
+        return static_cast<std::int32_t>(len);
+    });
+    CHECK(client.Start("127.0.0.1", server.GetPort(), true) ==
+          netfw::LifecycleResult::Ok);
+    CHECK(WAIT_FOR(connected.load() == 1, 2000));
+    CHECK(netfw::GetCurrentFrameHeader<TlsLengthTestHeader>() == nullptr);
+
+    std::string frame;
+    frame.push_back(static_cast<char>(0x77));
+    frame.push_back(static_cast<char>(0x00));
+    frame.push_back(static_cast<char>(0x00));
+    frame.push_back(static_cast<char>(0x06));
+    frame.append("tlsbod");
+    CHECK(client.Send(frame) == static_cast<int>(netfw::SendResult::Ok));
+    CHECK(WAIT_FOR(server_data_calls.load() == 1 && client_data_calls.load() == 1, 2000));
+    CHECK(accessors_ok.load());
+
+    CHECK(client.Stop(true) == netfw::LifecycleResult::Ok);
+    CHECK(server.Stop(true) == netfw::LifecycleResult::Ok);
+    pool.Stop();
+    pool.Join();
+}
+
 } // namespace
 
 int main()
@@ -362,5 +443,6 @@ int main()
         TestMutualTlsAndVerificationFailures();
         TestTlsPeerVerificationRequiresName();
         TestTlsHandshakeTimeout();
+        TestTlsLengthPrefixedFraming();
     });
 }
