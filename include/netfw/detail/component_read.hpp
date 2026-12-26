@@ -420,15 +420,6 @@ private:
     void DoLengthPrefixedHeaderRead()
     {
         Derived& derived = *static_cast<Derived*>(this);
-        if (!read_active_.load(std::memory_order_acquire) || !derived.IsReadable() ||
-            !length_prefixed_codec_)
-        {
-            return;
-        }
-        if (!recv_buf_)
-        {
-            recv_buf_ = std::make_unique<ReceiveBuffer>();
-        }
 
         const std::size_t header_size = length_prefixed_codec_->header_size;
         if (header_size >
@@ -478,10 +469,6 @@ private:
         }
         // asio::async_read 已把字节提交到 *recv_buf_，这里不能再次 commit。
         buffered_read_bytes_.store(recv_buf_->size(), std::memory_order_release);
-        if (bytes > 0)
-        {
-            derived.ResetReadTimeout();
-        }
 
         const std::size_t header_size = length_prefixed_codec_->header_size;
         if (recv_buf_->size() < header_size)
@@ -660,9 +647,8 @@ private:
 
         // 本阶段直接用 asio::transfer_exactly(expected_bytes) 精确读取。
         // async_read 的完成回调是具名的 HandleHeaderRead / HandleBodyRead。
-        // transfer_exactly 只在整段读完后回调，没有逐块进度可挂钩，因此读超时
-        // 在本阶段开始时重置（同时 handler 完成后也会 ResetReadTimeout）。
-        derived.ResetReadTimeout();
+        // transfer_exactly 只在整段读完后回调，没有逐块进度可挂钩；
+        // 读超时由对应 handler 在该段成功完成后的 ResetReadTimeout 统一重置。
         netfw::asio::async_read(
             derived.Stream(), *recv_buf_,
             netfw::asio::transfer_exactly(expected_bytes),

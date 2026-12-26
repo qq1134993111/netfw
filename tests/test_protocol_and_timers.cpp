@@ -1399,8 +1399,8 @@ void TestLengthPrefixedClientWithPacketServer()
     pool.Join();
 }
 
-// 直接使用 asio::transfer_exactly 后，完成回调只在整段读完后触发：读超时以
-// header / body 阶段为单位重置。header 已完整、body 只到了一部分时仍应超时。
+// 固定头模式只在 HandleBodyRead 完整收到一帧后重置接收定时器：先收完整一帧，
+// 再发送不完整的下一帧（header + 2 字节 body），应因超时断开且不再触发 OnData。
 void TestLengthPrefixedReadTimeout()
 {
     netfw::IoContextPool pool(3);
@@ -1434,12 +1434,17 @@ void TestLengthPrefixedReadTimeout()
     const netfw::TcpServer::SessionPtr session = sessions.front();
 
     const std::string frame = MakeTestLengthFrame(0x61, 0, "abcd1234");
-    // 发完整 header 和 2 字节 body；async_read 正等待剩余 6 字节 body。
-    CHECK(session->Send(frame.substr(0, 6)) ==
+    CHECK(session->Send(frame) == static_cast<int>(netfw::SendResult::Ok));
+    CHECK(WAIT_FOR(data_calls.load() == 1, 2000));
+
+    // 完整 body 的 HandleBodyRead 启动 200ms 定时器；下一帧只有 header + 2 字节
+    // body（还差 6 字节），header 读完后不重置超时，应等待 body 超时断开。
+    const std::string next = MakeTestLengthFrame(0x62, 0, "nextbody");
+    CHECK(session->Send(next.substr(0, 6)) ==
           static_cast<int>(netfw::SendResult::Ok));
     CHECK(WAIT_FOR(disconnected.load() == 1, 2000));
     CHECK(disconnect_error.load() == static_cast<int>(netfw::asio::error::timed_out));
-    CHECK(data_calls.load() == 0);
+    CHECK(data_calls.load() == 1);
 
     CHECK(client.Stop(true) == netfw::LifecycleResult::Ok);
     CHECK(server.Stop(true) == netfw::LifecycleResult::Ok);
