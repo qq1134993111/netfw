@@ -178,6 +178,16 @@ void TestPacketZeroReturnFaults()
     std::atomic<int> server_closes{0};
     std::atomic<int> close_value{0};
     netfw::TcpServer server(pool);
+    std::mutex warn_mutex;
+    std::vector<std::string> warn_logs;
+    server.SetLogger([&](netfw::LogLevel level, const std::string& message,
+                         const char*, const char*, std::uint32_t) {
+        if (level == netfw::LogLevel::Warn)
+        {
+            std::lock_guard<std::mutex> lock(warn_mutex);
+            warn_logs.push_back(message);
+        }
+    });
     server.SetOnAccept([](const netfw::TcpServer::SessionPtr& session) {
         session->SetDelimiter("\n");
     });
@@ -207,6 +217,20 @@ void TestPacketZeroReturnFaults()
           static_cast<int>(netfw::asio::error::fault));
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     CHECK(data_calls == 1);
+    {
+        std::lock_guard<std::mutex> lock(warn_mutex);
+        bool found_reason = false;
+        for (const auto& message : warn_logs)
+        {
+            if (message.find("ReadComponent protocol error: ") != std::string::npos &&
+                message.find("packet OnData must consume the whole packet") !=
+                    std::string::npos)
+            {
+                found_reason = true;
+            }
+        }
+        CHECK(found_reason);
+    }
 
     CHECK(client.Stop(true) == netfw::LifecycleResult::Ok);
     CHECK(server.Stop(true) == netfw::LifecycleResult::Ok);
@@ -564,12 +588,16 @@ void TestStreambufShrink()
     netfw::TcpServer server(pool);
     std::mutex shrink_log_mutex;
     std::vector<std::string> shrink_logs;
-    server.SetLogger([&](netfw::LogLevel, const std::string& message,
+    const netfw::LogLevel previous_log_level = netfw::GetLogLevel();
+    netfw::SetLogLevel(netfw::LogLevel::Debug); // shrink 日志已降为 Debug
+    netfw::LogLevel shrink_log_level = netfw::LogLevel::Trace;
+    server.SetLogger([&](netfw::LogLevel level, const std::string& message,
                          const char*, const char*, std::uint32_t) {
         if (message.find("streambuf shrunk:") != std::string::npos)
         {
             std::lock_guard<std::mutex> lock(shrink_log_mutex);
             shrink_logs.push_back(message);
+            shrink_log_level = level;
         }
     });
     server.SetOnAccept([](const netfw::TcpServer::SessionPtr& new_session) {
@@ -652,6 +680,10 @@ void TestStreambufShrink()
     CHECK(shrink_log.find(" old_capacity=") != std::string::npos);
     CHECK(shrink_log.find(" new_size=") != std::string::npos);
     CHECK(shrink_log.find(" new_capacity=") != std::string::npos);
+    {
+        std::lock_guard<std::mutex> lock(shrink_log_mutex);
+        CHECK(shrink_log_level == netfw::LogLevel::Debug);
+    }
 
     // 收缩后再次发送大数据，验证 buffer 替换没有破坏协议状态。
     const std::size_t before_big = [&] {
@@ -669,6 +701,7 @@ void TestStreambufShrink()
     CHECK(server.Stop(true) == netfw::LifecycleResult::Ok);
     pool.Stop();
     pool.Join();
+    netfw::SetLogLevel(previous_log_level);
 }
 
 // DOS-002 回归：流模式 OnData 一直返回 0（等更多数据）时，读缓冲必须受上界
@@ -760,6 +793,73 @@ void TestMaxSessions()
     pool.Join();
 }
 
+// HandleReadError 之前必须先有 WARN，说明是传输读错误还是协议错误；
+// 对同一路径同时覆盖 stream 的 async_read_some 与 packet 的 async_read_until。
+void TestReadErrorWarnLogging()
+{
+    for (const bool packet_mode : {false, true})
+    {
+        netfw::IoContextPool pool(2);
+        CHECK(pool.Start());
+
+        netfw::TcpServer server(pool);
+        if (packet_mode)
+        {
+            server.SetDelimiter("\n");
+        }
+        std::mutex log_mutex;
+        std::vector<std::string> warn_logs;
+        std::atomic<bool> warn_seen_before_close{false};
+        std::atomic<int> closes{0};
+        server.SetLogger([&](netfw::LogLevel level, const std::string& message,
+                             const char*, const char*, std::uint32_t) {
+            if (level == netfw::LogLevel::Warn)
+            {
+                std::lock_guard<std::mutex> lock(log_mutex);
+                warn_logs.push_back(message);
+            }
+        });
+        server.SetOnClose([&](const netfw::TcpServer::SessionPtr&,
+                              const netfw::ErrorCode&) {
+            {
+                std::lock_guard<std::mutex> lock(log_mutex);
+                warn_seen_before_close.store(!warn_logs.empty());
+            }
+            ++closes;
+        });
+        server.SetOnData([](const netfw::TcpServer::SessionPtr&,
+                             const std::uint8_t*, std::size_t len) -> std::int32_t {
+            return static_cast<std::int32_t>(len);
+        });
+        CHECK(server.Start("127.0.0.1", 0, true) == netfw::LifecycleResult::Ok);
+
+        netfw::IoContextType raw_io;
+        netfw::asio::ip::tcp::socket peer(raw_io);
+        netfw::ErrorCode ec;
+        peer.connect(netfw::asio::ip::tcp::endpoint(
+                         netfw::asio::ip::address_v4::loopback(), server.GetPort()), ec);
+        CHECK(!ec);
+        CHECK(WAIT_FOR(server.GetSessionCount() == 1, 1000));
+        peer.shutdown(netfw::asio::ip::tcp::socket::shutdown_both, ec);
+        ec.clear();
+        peer.close(ec);
+        CHECK(WAIT_FOR(closes.load() == 1, 2000));
+
+        std::lock_guard<std::mutex> lock(log_mutex);
+        CHECK(warn_seen_before_close.load());
+        CHECK(warn_logs.size() == 1);
+        CHECK(warn_logs[0].find(packet_mode
+                                    ? "ReadComponent packet read error: "
+                                    : "ReadComponent stream read error: ") !=
+              std::string::npos);
+        CHECK(warn_logs[0].size() > 30);
+
+        CHECK(server.Stop(true) == netfw::LifecycleResult::Ok);
+        pool.Stop();
+        pool.Join();
+    }
+}
+
 } // namespace
 
 int main()
@@ -776,5 +876,6 @@ int main()
         TestStreambufShrink();
         TestStreamReadBufferLimit();
         TestMaxSessions();
+        TestReadErrorWarnLogging();
     });
 }

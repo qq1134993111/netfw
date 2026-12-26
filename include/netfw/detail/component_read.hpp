@@ -202,6 +202,12 @@ private:
             if (max_read_buffer_bytes_ != 0 && buffered >= max_read_buffer_bytes_)
             {
                 // OnData 一直不消费：不再预留缓冲，直接终止读循环并关闭连接。
+                const std::string reason =
+                    "stream read buffer limit reached before prepare: buffered=" +
+                    std::to_string(buffered) + ", limit=" +
+                    std::to_string(max_read_buffer_bytes_);
+                NETFW_LOG_WARN(derived.GetLogSink(),
+                               std::string("ReadComponent protocol error: ") + reason);
                 FailReadOnProtocolError();
                 return;
             }
@@ -244,8 +250,9 @@ private:
         }
         if (ec)
         {
-            read_active_.store(false, std::memory_order_release);
-            derived.HandleReadError(ec);
+            NETFW_LOG_WARN(derived.GetLogSink(),
+                           std::string("ReadComponent stream read error: ") + ec.message());
+            FailReadOnProtocolError(ec);
             return;
         }
         // commit 只推进 streambuf 指针，不分配内存，也不会抛异常。
@@ -255,6 +262,12 @@ private:
         if (max_read_buffer_bytes_ != 0 &&
             recv_buf_->size() > max_read_buffer_bytes_)
         {
+            const std::string reason =
+                "stream read buffer limit exceeded after read: buffered=" +
+                std::to_string(recv_buf_->size()) + ", limit=" +
+                std::to_string(max_read_buffer_bytes_);
+            NETFW_LOG_WARN(derived.GetLogSink(),
+                           std::string("ReadComponent protocol error: ") + reason);
             FailReadOnProtocolError();
             return;
         }
@@ -274,8 +287,9 @@ private:
         }
         if (ec)
         {
-            read_active_.store(false, std::memory_order_release);
-            derived.HandleReadError(ec);
+            NETFW_LOG_WARN(derived.GetLogSink(),
+                           std::string("ReadComponent packet read error: ") + ec.message());
+            FailReadOnProtocolError(ec);
             return;
         }
         if (bytes > 0)
@@ -284,14 +298,21 @@ private:
         }
         if (!recv_buf_ || !match_condition_)
         {
-            read_active_.store(false, std::memory_order_release);
-            derived.HandleReadError(MakeErrorCode(netfw::asio::error::fault));
+            NETFW_LOG_WARN(derived.GetLogSink(),
+                           "ReadComponent protocol error: packet read state missing receive buffer or match condition");
+            FailReadOnProtocolError();
             return;
         }
         if (max_read_buffer_bytes_ != 0 &&
             recv_buf_->size() > max_read_buffer_bytes_)
         {
             // 自定义 match_condition 可以长时间不匹配，交付前先兜住缓冲上界。
+            const std::string reason =
+                "packet read buffer limit exceeded before delivery: buffered=" +
+                std::to_string(recv_buf_->size()) + ", limit=" +
+                std::to_string(max_read_buffer_bytes_);
+            NETFW_LOG_WARN(derived.GetLogSink(),
+                           std::string("ReadComponent protocol error: ") + reason);
             FailReadOnProtocolError();
             return;
         }
@@ -304,6 +325,12 @@ private:
         {
             // 零长度包（如匹配条件返回 {begin, true} 且 begin 为缓冲区开头）
             // 或非法长度：按解包失败关闭连接。
+            const std::string reason =
+                "packet read matched invalid length: matched=" +
+                std::to_string(matched) + ", buffered=" +
+                std::to_string(recv_buf_->size());
+            NETFW_LOG_WARN(derived.GetLogSink(),
+                           std::string("ReadComponent protocol error: ") + reason);
             FailReadOnProtocolError();
             return;
         }
@@ -330,6 +357,12 @@ private:
         const std::int32_t consumed = DeliverBuffered(available);
         if (consumed < 0 || static_cast<std::size_t>(consumed) > available)
         {
+            const std::string reason =
+                "stream OnData returned invalid consumption: consumed=" +
+                std::to_string(consumed) + ", delivered=" +
+                std::to_string(available);
+            NETFW_LOG_WARN(derived.GetLogSink(),
+                           std::string("ReadComponent protocol error: ") + reason);
             FailReadOnProtocolError();
             return;
         }
@@ -359,6 +392,8 @@ private:
         if (ready_bytes == 0)
         {
             // 零长度包没有可交付的数据，直接按解包失败关闭，不调用 OnData。
+            NETFW_LOG_WARN(derived.GetLogSink(),
+                           "ReadComponent protocol error: packet read got a zero-length packet");
             FailReadOnProtocolError();
             return;
         }
@@ -376,6 +411,12 @@ private:
         // 包模式必须整包消费：返回 0 或部分消费会把同一包的尾部重新匹配为新包。
         if (consumed <= 0 || static_cast<std::size_t>(consumed) != deliver)
         {
+            const std::string reason =
+                "packet OnData must consume the whole packet: consumed=" +
+                std::to_string(consumed) + ", delivered=" +
+                std::to_string(deliver);
+            NETFW_LOG_WARN(derived.GetLogSink(),
+                           std::string("ReadComponent protocol error: ") + reason);
             FailReadOnProtocolError();
             return;
         }
@@ -433,12 +474,14 @@ private:
         return consumed;
     }
 
-    // 协议/回调错误：停止读循环并进入连接的错误关闭流程。
-    void FailReadOnProtocolError()
+    // 读/协议错误统一出口：停止读循环并按 ec 进入连接错误关闭流程。
+    // 调用方在调用前以 WARN 记录原因；本函数自身不写日志。
+    // 协议错误的默认错误码仍为 fault；异步读错误可直接传入读取到的 ec。
+    void FailReadOnProtocolError(
+        const ErrorCode& ec = MakeErrorCode(netfw::asio::error::fault))
     {
         read_active_.store(false, std::memory_order_release);
-        static_cast<Derived*>(this)->HandleReadError(
-            MakeErrorCode(netfw::asio::error::fault));
+        static_cast<Derived*>(this)->HandleReadError(ec);
     }
 
     // 当前已在 strand 上，直接发起下一次异步读；对象已关闭或停止读时退出。

@@ -68,6 +68,61 @@ void TestLogging()
     netfw::SetLogLevel(netfw::LogLevel::Info);
 }
 
+// 日志快照必须在调用 callback 前释放所有配置锁：callback 内可再次
+// SetLogger；同时验证并发切换全局 logger 与写日志不产生数据竞争。
+void TestLoggingSnapshotAndConcurrency()
+{
+    netfw::SetLogLevel(netfw::LogLevel::Info);
+
+    std::atomic<int> calls{0};
+    std::atomic<int> replacement_calls{0};
+    netfw::SetLogger(
+        [&](netfw::LogLevel, const std::string&, const char*, const char*,
+            std::uint32_t) {
+            ++calls;
+            netfw::SetLogger(
+                [&](netfw::LogLevel, const std::string&, const char*, const char*,
+                    std::uint32_t) { ++replacement_calls; });
+        });
+    NETFW_LOG_ERROR(nullptr, "logger-reentrant");
+    CHECK(calls.load() == 1);
+    CHECK(replacement_calls.load() == 0);
+    NETFW_LOG_ERROR(nullptr, "logger-replacement");
+    CHECK(replacement_calls.load() == 1);
+
+    std::atomic<int> live_hits{0};
+    auto live = [&](netfw::LogLevel, const std::string&, const char*, const char*,
+                    std::uint32_t) { ++live_hits; };
+    std::thread switcher([&] {
+        for (int i = 0; i < 200; ++i)
+        {
+            netfw::SetLogger(live);
+            netfw::SetLogger(netfw::LoggerCallback{});
+        }
+        netfw::SetLogger(live);
+    });
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t)
+    {
+        workers.emplace_back([&] {
+            for (int i = 0; i < 2000; ++i)
+            {
+                NETFW_LOG_ERROR(nullptr, "logger-concurrent-switch");
+            }
+        });
+    }
+    switcher.join();
+    for (auto& worker : workers)
+    {
+        worker.join();
+    }
+    netfw::SetLogger(live);
+    NETFW_LOG_ERROR(nullptr, "logger-final");
+    CHECK(live_hits.load() > 0);
+    netfw::SetLogger(netfw::LoggerCallback{});
+    netfw::SetLogLevel(netfw::LogLevel::Info);
+}
+
 void TestPool()
 {
     // io_context 与 work guard 在构造时按线程数一次性创建：Size() 固定，启动前即可取用上下文。
@@ -224,6 +279,7 @@ int main()
 {
     return testfw::RunMain("pool_and_compat", [] {
         TestLogging();
+        TestLoggingSnapshotAndConcurrency();
         TestPool();
         TestAllocator();
         TestLifecycleOutcomeGeneration();

@@ -79,28 +79,30 @@ read_timeout_ms=10000、max_queued=65536、read_chunk=347、inflight_window=128�
 tls_ok == 4、tls_failed == 0）、双向心跳计数 > 0、包模式读缓冲收缩 > 0；数据校验逐 lane 比较序号与
 确定性 payload。所有场景都满足这些不变量。
 
+2.1/2.2 的数字是加入日志优化后的最终树复跑；2.3/2.5 是此前额外后端覆盖的结果。
+
 ### 2.1 ASan + LSan + UBSan（Boost.Asio 1.90）
 
 | 场景 | active_ms | sent = received | 回显字节 | QueueFull 重试 | 最大未完成帧 | 心跳 S2C / C2S | 包模式收缩 | RSS start/end/peak KiB |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| plain/stream | 180002 | 167148 | 617049323 | 308 | 128 | 4292 / 2856 | 0 | 41152 / 190288 / 227756 |
-| plain/packet | 180000 | 242838 | 896500257 | 268429 | 128 | 4250 / 2814 | 4173 | 41348 / 211840 / 271720 |
-| tls/stream | 180000 | 142763 | 527001146 | 969 | 128 | 4293 / 2856 | 0 | 59380 / 202620 / 239268 |
-| tls/packet | 180003 | 194392 | 717655511 | 2896 | 128 | 4272 / 2840 | 37462 | 59860 / 207860 / 246108 |
+| plain/stream | 180000 | 192358 | 710143639 | 282 | 128 | 4295 / 2859 | 0 | 41160 / 190032 / 227968 |
+| plain/packet | 180001 | 263803 | 973916129 | 418659 | 128 | 4255 / 2825 | 4663 | 41272 / 214988 / 286900 |
+| tls/stream | 180001 | 157477 | 581342065 | 2156 | 128 | 4295 / 2859 | 0 | 59684 / 204064 / 241420 |
+| tls/packet | 180001 | 215792 | 796677168 | 5766 | 128 | 4280 / 2844 | 41505 | 60120 / 209864 / 246972 |
 
-总计 747141 帧 / 2758206237 回显字节；四场景均 exit 0。日志在 build/soak-logs/asan-*.log，未见
+总计 829430 帧 / 3062079001 回显字节；四场景均 exit 0。日志在 build/soak-logs/asan-*.log，未见
 AddressSanitizer、LeakSanitizer 或 UBSan 报告。
 
 ### 2.2 TSan（Boost.Asio 1.90）
 
 | 场景 | active_ms | sent = received | 回显字节 | QueueFull 重试 | 最大未完成帧 | 心跳 S2C / C2S | 包模式收缩 | RSS start/end/peak KiB |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| plain/stream | 180003 | 102563 | 378572558 | 1573 | 128 | 4295 / 2859 | 0 | 31620 / 52508 / 57072 |
-| plain/packet | 180006 | 202224 | 746536470 | 36336 | 128 | 4243 / 2810 | 3009 | 31712 / 61464 / 61992 |
-| tls/stream | 180000 | 89925 | 331939385 | 1592 | 128 | 4296 / 2859 | 0 | 46120 / 67044 / 67172 |
-| tls/packet | 180000 | 160441 | 592295843 | 4066 | 128 | 4270 / 2837 | 29227 | 46276 / 69580 / 69580 |
+| plain/stream | 180001 | 98544 | 363728530 | 3092 | 128 | 4293 / 2857 | 0 | 31644 / 53608 / 57260 |
+| plain/packet | 180000 | 200049 | 738526657 | 91609 | 128 | 4240 / 2812 | 2727 | 31832 / 61704 / 62368 |
+| tls/stream | 180001 | 91472 | 337636329 | 2162 | 128 | 4296 / 2860 | 0 | 46004 / 67060 / 67740 |
+| tls/packet | 180002 | 160792 | 593595841 | 6160 | 128 | 4272 / 2839 | 29232 | 46176 / 63388 / 69832 |
 
-总计 555153 帧 / 2049344256 回显字节；四场景均 exit 0。日志在 build/soak-logs/tsan-*.log，未见
+总计 550857 帧 / 2033487357 回显字节；四场景均 exit 0。日志在 build/soak-logs/tsan-*.log，未见
 ThreadSanitizer 的 data race / deadlock 报告。
 
 ### 2.3 独立 Asio 1.30.2 后端（额外全时长复跑）
@@ -123,7 +125,7 @@ ASan 合计 815221 帧 / 3009574974 回显字节 / qfull 258780；TSan 合计 60
 ### 2.4 内存趋势与检测器确认
 
 - ASAN_OPTIONS 设置了 quarantine_size_mb=64，RSS 包含 Sanitizer 自身开销。ASan 场景在 ~10 s 预热后
-  RSS 在约 220–272 MiB 区间波动（TSan 约 52–70 MiB），没有随测试时间持续线性增长；结束时 LSan
+  RSS 在约 215–280 MiB 区间波动（TSan 约 52–68 MiB），没有随测试时间持续线性增长；结束时 LSan
   没有报告 leaked allocation。
 - 正对照：在 WSL 编译运行故意 new char[64] 的探针，LeakSanitizer 报 “detected memory leaks /
   64 byte(s) leaked in 1 allocation(s)”；故意让两个线程无同步写同一 int 的探针，ThreadSanitizer
@@ -191,3 +193,54 @@ ASan+LSan+UBSan 与 TSan 各四个场景均 PASS，末行 STRESS SANITIZER MATRI
 - Windows 未运行内存/竞争 Sanitizer；本轮 Windows 的结论是编译、7/7 回归及 5 秒四模式 soak 快速检查通过。
 - Sanitizer 阴性结果只说明在本次负载、连接数、时长和调度范围内没有检测到问题，不代表对任意使用方式的
   形式化保证。完整原始日志在 build/soak-logs/ 与 build/logs/。
+
+## 6. 日志优化（2026-12-26 追加）
+
+### 6.1 修改
+
+- **高频日志降级**：包模式 streambuf shrink 的 INFO 日志改为 DEBUG（component_read_shrink.hpp）；默认 Info 级别下不再输出，测试改为在 Debug 级别下断言日志级别。
+- **一次快照**：NETFW_LOG 宏现在只调用 detail::CaptureLogger 取得一个持有 shared_ptr 的 LoggerSnapshot，再用同一快照判断是否启用并调用；不再 ShouldLog + WriteLog 各取一次。C++17 下启用日志的配置锁从约 2–4 次降为最多 1 次。
+- **原子快速路径**：未设置 logger、回退到全局但没有全局 logger、或实例 override 为空时，用原子标志/状态直接返回，不进入 mutex；级别低于全局最低级别仍只做原子读取并短路不构造日志文本。callback 仍然在所有框架锁释放后调用。
+- **C++20 原子 shared_ptr 分支**：当标准库定义 __cpp_lib_atomic_shared_ptr 时，全局 logger 与 LogSink override 改用 std::atomic<std::shared_ptr<...>>，不再使用显式 mutex（NETFW_HAS_ATOMIC_SHARED_PTR=1）。C++17 默认构建保留单次 mutex 快照路径，不提高最低语言标准。
+- 新增 TestLoggingSnapshotAndConcurrency：callback 内重新 SetLogger（验证无死锁）+ 4 个线程并发写日志同时切换全局 logger；原有 logger override、级别短路、空 override 测试保留。
+
+### 6.2 验证结果
+
+| 项目 | 结果 |
+|---|---|
+| WSL GCC 15.2 C++17：Boost 1.90 / standalone Asio / Boost 1.62 TLS | 全部 7/7 CTest passed |
+| WSL GCC 15.2 C++20：Boost 1.90 | 普通 7/7；TSan 7/7；ASan+LSan+UBSan 7/7 |
+| Windows MSVC 19.52 C++17：Boost 1.89 / standalone Asio / Boost 1.62 (TLS on/off) | 全部 7/7 CTest passed |
+| Windows MSVC 19.52 C++20：Boost 1.89 | 7/7 CTest passed |
+| WSL C++17 Sanitizer 全套 CTest（Boost 与 standalone 的 ASan/LSan/UBSan、TSan） | 各 7/7 passed |
+| 日志优化后 180 秒四模式长稳（Boost 1.90） | ASan+LSan+UBSan 4/4，TSan 4/4，均 exit 0，无 sanitizer 报告 |
+
+优化后 180 秒复跑（4 连接/场景、active_ms≥180000）结果：
+ASan+LSan+UBSan 合计 829430 帧 / 3062079001 回显字节 / qfull 426863；TSan 合计 550857 帧 / 2033487357 字节 / qfull 103023。
+四次场景的 max_outstanding 均为 128、双向心跳、TLS 4/4、包模式 shrink 命中；ASan RSS 10 秒后在约 215–280 MiB，TSan 约 52–68 MiB，无持续线性增长。
+（2.3/2.5 的 standalone 与 Boost 1.62 TLS 180 秒数据是日志优化前额外覆盖；最终树对它们复跑了 CTest。）
+
+### 6.3 方案 3 的判断
+
+- GCC 15.2（libstdc++）与 MSVC 19.52 在 C++20 下都提供 __cpp_lib_atomic_shared_ptr；实测 probe 确认 C++20 时 NETFW_HAS_ATOMIC_SHARED_PTR 为 1，C++17 时为 0。
+- 已在 C++20 构建打开 std::atomic<std::shared_ptr> 路径并通过普通 / ASan / TSan 全套 CTest；没有把最低标准强制升到 C++20，因为项目原本要求 C++17。
+- GCC libstdc++ 的 std::atomic<std::shared_ptr<int>>::is_always_lock_free == 0，因此不把它宣传成真正无锁；它省的是框架显式 mutex 和双次快照，内部实现仍可能使用锁。默认 C++17 的一次快照路径已经满足正确性与低开销目标；C++20 自动启用标准原子 shared_ptr 路径。
+
+## 7. ReadComponent 读错误 WARN 日志（2026-12-26 追加）
+
+- FailReadOnProtocolError 现在接受 const ErrorCode& ec，默认 MakeErrorCode(fault)；函数自身只做
+  read_active_=false + HandleReadError(ec)，不写日志。直接读错误和协议错误共用这个出口。
+- HandleSomeRead / HandleUntilRead 的异步读 ec 分支先在调用点以 WARN 记录
+  "ReadComponent stream read error: <ec.message()>" 或 "ReadComponent packet read error: <ec.message()>"，
+  再调用 FailReadOnProtocolError(ec)。缺失 receive buffer / match condition 的 packet 分支同样走协议错误日志。
+- 协议/消费错误在每个 FailReadOnProtocolError() 调用点前先用 WARN "ReadComponent protocol error: <reason>"
+  记录具体原因，再调用默认 ec=fault 的 FailReadOnProtocolError()。原因覆盖 stream 读缓冲上限、
+  packet 读缓冲上限、packet 匹配长度非法、stream OnData 消费值非法、零长度包、packet 未整包消费以及缺失 packet 状态。
+- 覆盖了 ReadComponent 中所有 HandleReadError 调用（都经统一出口），日志发生在 OnClose/OnDisconnected 之前。
+- 回归测试：
+  - 新增 TestReadErrorWarnLogging：分别以 stream 和 packet 模式建立 raw TCP 连接后关闭，断言收到
+    Warn 级 "ReadComponent {stream,packet} read error:"，且 OnClose 回调执行时日志已经产生；
+  - TestPacketZeroReturnFaults 断言 protocol error 日志包含 "packet OnData must consume the whole packet"。
+- 复测：WSL C++17（Boost 1.90 / standalone / Boost 1.62 TLS）、WSL C++20、Windows C++17 四变体和
+  Windows C++20 全部 7/7 CTest passed；WSL C++17 四个 Sanitizer 树和 C++20 的 ASan/LSan/UBSan、TSan
+  均为 7/7 passed。新测试只在错误分支运行，正常成功路径的性能测试/日志优化结论不受影响。

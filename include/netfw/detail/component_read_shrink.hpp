@@ -102,7 +102,9 @@ public:
 #else
         new_capacity = std::to_string(buffer->capacity());
 #endif
-        NETFW_LOG_INFO(
+        // 每次成功收缩都会触发一次；默认 Info 下高频包模式的日志本身和
+        // 快照锁都会成为热点，因此这条诊断日志降为 Debug。
+        NETFW_LOG_DEBUG(
             log,
             "streambuf shrunk: session_id=" +
                 std::to_string(GetShrinkLogSessionId()) +

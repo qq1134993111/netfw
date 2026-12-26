@@ -13,6 +13,14 @@
 #include <string_view>
 #include <utility>
 
+#if defined(__cpp_lib_atomic_shared_ptr) && (__cpp_lib_atomic_shared_ptr >= 201711L)
+// C++20: the callback holder can be loaded/stored without an explicit mutex.
+// C++17 keeps the mutex snapshot path below.
+#  define NETFW_HAS_ATOMIC_SHARED_PTR 1
+#else
+#  define NETFW_HAS_ATOMIC_SHARED_PTR 0
+#endif
+
 namespace netfw
 {
 
@@ -34,9 +42,17 @@ namespace detail
 
 struct GlobalLogState
 {
+#if NETFW_HAS_ATOMIC_SHARED_PTR
+    std::atomic<std::shared_ptr<const LoggerCallback>> callback{};
+    std::atomic<int> minimum_level{static_cast<int>(LogLevel::Info)};
+#else
     std::mutex mutex;
     std::shared_ptr<const LoggerCallback> callback;
+    // Fast path flag. SetLogger is the only writer and mutex still protects
+    // callback replacement; readers that see false need not take the lock.
+    std::atomic<bool> has_callback{false};
     std::atomic<int> minimum_level{static_cast<int>(LogLevel::Info)};
+#endif
 };
 
 inline GlobalLogState& GetGlobalLogState()
@@ -45,12 +61,81 @@ inline GlobalLogState& GetGlobalLogState()
     return state;
 }
 
+#if NETFW_HAS_ATOMIC_SHARED_PTR
+inline bool GlobalLoggerMayExist() noexcept
+{
+    // C++20 loads the atomic shared_ptr directly, so no separate fast flag is
+    // needed. Kept for the common CaptureLogger shape shared with C++17.
+    return true;
+}
+
+inline std::shared_ptr<const LoggerCallback> GetGlobalLogger()
+{
+    return GetGlobalLogState().callback.load(std::memory_order_acquire);
+}
+#else
+inline bool GlobalLoggerMayExist() noexcept
+{
+    return GetGlobalLogState().has_callback.load(std::memory_order_acquire);
+}
+
 inline std::shared_ptr<const LoggerCallback> GetGlobalLogger()
 {
     auto& state = GetGlobalLogState();
+    if (!state.has_callback.load(std::memory_order_acquire))
+    {
+        return {};
+    }
     std::lock_guard<std::mutex> lock(state.mutex);
     return state.callback;
 }
+#endif
+
+// A normalized logger callback captured once for one log call. The hot
+// logging macro uses this snapshot for both the enable check and invocation;
+// it must not call ShouldLog and then WriteLog (which would snapshot twice).
+struct LoggerSnapshot
+{
+    LoggerSnapshot() = default;
+
+    explicit LoggerSnapshot(std::shared_ptr<const LoggerCallback> callback)
+        : callback_(std::move(callback))
+    {
+    }
+
+    explicit operator bool() const noexcept
+    {
+        return callback_ && *callback_;
+    }
+
+    void Invoke(LogLevel level, std::string message, const char* filename,
+                const char* func, std::uint32_t line) const
+    {
+        if (!callback_ || !*callback_)
+        {
+            return;
+        }
+        try
+        {
+            (*callback_)(level, message, filename, func, line);
+        }
+        catch (const std::exception& error)
+        {
+            std::fprintf(stderr,
+                         "netfw: logger callback threw at %s:%d: %s\n",
+                         __func__, __LINE__, error.what());
+        }
+        catch (...)
+        {
+            std::fprintf(stderr,
+                         "netfw: logger callback threw unknown exception at %s:%d\n",
+                         __func__, __LINE__);
+        }
+    }
+
+private:
+    std::shared_ptr<const LoggerCallback> callback_;
+};
 
 } // namespace detail
 
@@ -63,12 +148,20 @@ inline void SetLogger(LoggerCallback logger)
     {
         replacement = std::make_shared<const LoggerCallback>(std::move(logger));
     }
+#if NETFW_HAS_ATOMIC_SHARED_PTR
+    auto old = state.callback.exchange(std::move(replacement),
+                                       std::memory_order_acq_rel);
+    (void)old;
+#else
     std::shared_ptr<const LoggerCallback> old;
     {
         std::lock_guard<std::mutex> lock(state.mutex);
         old = std::move(state.callback);
         state.callback = std::move(replacement);
+        state.has_callback.store(state.callback != nullptr,
+                                 std::memory_order_release);
     }
+#endif
 }
 
 inline void SetLogLevel(LogLevel level)
@@ -87,6 +180,12 @@ inline LogLevel GetLogLevel() noexcept
 // 一旦设置（包括空回调），该实例不再使用全局回调。
 class LogSink
 {
+#if NETFW_HAS_ATOMIC_SHARED_PTR
+    struct LoggerOverride
+    {
+        std::shared_ptr<const LoggerCallback> callback;
+    };
+#endif
 public:
     void SetLogger(LoggerCallback logger)
     {
@@ -95,29 +194,50 @@ public:
         {
             replacement = std::make_shared<const LoggerCallback>(std::move(logger));
         }
+#if NETFW_HAS_ATOMIC_SHARED_PTR
+        // A non-null holder means "override set", including an empty callback
+        // (which explicitly disables instance logging). nullptr means fallback.
+        auto holder = std::make_shared<LoggerOverride>();
+        holder->callback = std::move(replacement);
+        auto old = override_.exchange(std::move(holder), std::memory_order_acq_rel);
+        (void)old;
+#else
         std::shared_ptr<const LoggerCallback> old;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             old = std::move(override_callback_);
             override_callback_ = std::move(replacement);
-            has_override_ = true;
+            // 1: override with callback, 2: override with empty callback.
+            override_state_.store(override_callback_ ? 1u : 2u,
+                                  std::memory_order_release);
         }
+#endif
     }
 
     void ClearLoggerOverride()
     {
+#if NETFW_HAS_ATOMIC_SHARED_PTR
+        std::shared_ptr<const LoggerOverride> empty;
+        auto old = override_.exchange(std::move(empty), std::memory_order_acq_rel);
+        (void)old;
+#else
         std::shared_ptr<const LoggerCallback> old;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             old = std::move(override_callback_);
-            has_override_ = false;
+            override_state_.store(0u, std::memory_order_release);
         }
+#endif
     }
 
     bool HasOverride() const
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return has_override_;
+#if NETFW_HAS_ATOMIC_SHARED_PTR
+        return override_.load(std::memory_order_acquire) != nullptr;
+#else
+        // 0: no override (fall back to the global logger).
+        return override_state_.load(std::memory_order_acquire) != 0u;
+#endif
     }
 
     bool IsEnabled(LogLevel level) const
@@ -127,21 +247,55 @@ public:
         {
             return false;
         }
-        std::shared_ptr<const LoggerCallback> callback;
-        bool override_set = false;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            callback = override_callback_;
-            override_set = has_override_;
-        }
-        if (override_set)
-        {
-            return callback && *callback;
-        }
-        const auto global = detail::GetGlobalLogger();
-        return global && *global;
+        return static_cast<bool>(CaptureSnapshot());
     }
 
+    // Internal fast-path snapshot: read the effective logger once.
+    // The returned snapshot owns its callback and can be invoked without
+    // holding any framework lock (so callbacks may call SetLogger safely).
+    detail::LoggerSnapshot CaptureSnapshot() const
+    {
+#if NETFW_HAS_ATOMIC_SHARED_PTR
+        auto holder = override_.load(std::memory_order_acquire);
+        if (holder)
+        {
+            return detail::LoggerSnapshot(holder->callback);
+        }
+        return detail::LoggerSnapshot(detail::GetGlobalLogger());
+#else
+        const unsigned char state = override_state_.load(std::memory_order_acquire);
+        if (state == 2u)
+        {
+            // Explicit empty instance logger: do not fall back to global.
+            return {};
+        }
+        if (state == 0u)
+        {
+            if (!detail::GlobalLoggerMayExist())
+            {
+                return {};
+            }
+            return detail::LoggerSnapshot(detail::GetGlobalLogger());
+        }
+
+        std::shared_ptr<const LoggerCallback> callback;
+        bool has_override = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            has_override = override_state_.load(std::memory_order_relaxed) != 0u;
+            callback = override_callback_;
+        }
+        if (has_override)
+        {
+            return detail::LoggerSnapshot(std::move(callback));
+        }
+        return detail::LoggerSnapshot(detail::GetGlobalLogger());
+#endif
+    }
+
+    // Compatibility entry point. The logging macro instead captures one
+    // snapshot, checks it and invokes it, so an enabled log takes at most one
+    // callback-snapshot lock (and zero lock when no logger can be active).
     void Write(LogLevel level, std::string message, const char* filename,
                const char* func, std::uint32_t line) const
     {
@@ -149,90 +303,63 @@ public:
         {
             return;
         }
-        std::shared_ptr<const LoggerCallback> callback;
-        bool override_set = false;
+        detail::LoggerSnapshot snapshot = CaptureSnapshot();
+        if (snapshot)
         {
-            std::lock_guard<std::mutex> lock(mutex_);
-            callback = override_callback_;
-            override_set = has_override_;
-        }
-        if (!override_set)
-        {
-            callback = detail::GetGlobalLogger();
-        }
-        if (!callback || !*callback)
-        {
-            return;
-        }
-        try
-        {
-            (*callback)(level, message, filename, func, line);
-        }
-        catch (const std::exception& error)
-        {
-            std::fprintf(stderr,
-                         "netfw: logger callback threw at %s:%d: %s\n",
-                         __func__, __LINE__, error.what());
-        }
-        catch (...)
-        {
-            std::fprintf(stderr,
-                         "netfw: logger callback threw unknown exception at %s:%d\n",
-                         __func__, __LINE__);
+            snapshot.Invoke(level, std::move(message), filename, func, line);
         }
     }
 
 private:
+#if NETFW_HAS_ATOMIC_SHARED_PTR
+    std::atomic<std::shared_ptr<const LoggerOverride>> override_{};
+#else
     mutable std::mutex mutex_;
     std::shared_ptr<const LoggerCallback> override_callback_;
-    bool has_override_ = false;
+    // 0 = fallback to global, 1 = override with callback, 2 = override disabled.
+    std::atomic<unsigned char> override_state_{0u};
+#endif
 };
 
-// 不再标 noexcept：内部取 mutex 可能抛 std::system_error，
-// 调用方在 noexcept 函数内使用时应意识到这一例外。
-inline bool ShouldLog(LogLevel level, const LogSink* sink = nullptr)
+namespace detail
+{
+
+// Single snapshot point for one log call: level filter, instance override and
+// global fallback are all resolved here. Never holds a lock while a callback runs.
+inline LoggerSnapshot CaptureLogger(LogLevel level, const LogSink* sink)
 {
     if (static_cast<int>(level) <
-        detail::GetGlobalLogState().minimum_level.load(std::memory_order_relaxed))
+        GetGlobalLogState().minimum_level.load(std::memory_order_relaxed))
     {
-        return false;
+        return {};
     }
     if (sink != nullptr)
     {
-        return sink->IsEnabled(level);
+        return sink->CaptureSnapshot();
     }
-    const auto global = detail::GetGlobalLogger();
-    return global && *global;
+    if (!GlobalLoggerMayExist())
+    {
+        return {};
+    }
+    return LoggerSnapshot(GetGlobalLogger());
+}
+
+} // namespace detail
+
+// 兼容入口：返回当前是否启用了达到该级别的 logger。热路径宏不再先用它做
+// bool 判断后再调用 WriteLog，而是直接持有一个 detail::LoggerSnapshot。
+inline bool ShouldLog(LogLevel level, const LogSink* sink = nullptr)
+{
+    return static_cast<bool>(detail::CaptureLogger(level, sink));
 }
 
 inline void WriteLog(LogLevel level, const LogSink* sink, std::string message,
                      const char* filename, const char* func, std::uint32_t line)
 {
-    if (sink != nullptr)
+    detail::LoggerSnapshot snapshot = detail::CaptureLogger(level, sink);
+    if (snapshot)
     {
-        sink->Write(level, std::move(message), filename, func, line);
-        return;
-    }
-    const auto callback = detail::GetGlobalLogger();
-    if (!callback || !*callback)
-    {
-        return;
-    }
-    try
-    {
-        (*callback)(level, message, filename, func, line);
-    }
-    catch (const std::exception& error)
-    {
-        std::fprintf(stderr,
-                     "netfw: global logger callback threw at %s:%d: %s\n",
-                     __func__, __LINE__, error.what());
-    }
-    catch (...)
-    {
-        std::fprintf(stderr,
-                     "netfw: global logger callback threw unknown exception at %s:%d\n",
-                     __func__, __LINE__);
+        snapshot.Invoke(level, std::move(message), filename, func, line);
     }
 }
 
@@ -250,19 +377,22 @@ inline std::string SanitizeForLog(std::string_view text)
     return out;
 }
 
+// The fast logging macro captures the effective logger exactly once. It still
+// evaluates the formatting expression only when a callback is available.
 #define NETFW_LOG(level, sink, expression)                                                  \
     do                                                                                      \
     {                                                                                       \
         const ::netfw::LogSink* netfw_log_sink_ = (sink);                                    \
-        if (::netfw::ShouldLog((level), netfw_log_sink_))                                   \
+        if (auto netfw_log_ = ::netfw::detail::CaptureLogger((level), netfw_log_sink_);     \
+            netfw_log_)                                                                     \
         {                                                                                   \
-            ::netfw::WriteLog((level), netfw_log_sink_, std::string(expression), __FILE__, __func__, \
+            netfw_log_.Invoke((level), std::string(expression), __FILE__, __func__,         \
                               static_cast<std::uint32_t>(__LINE__));                        \
         }                                                                                   \
     } while (false)
 
-// noexcept 上下文专用：ShouldLog 内部取 mutex、std::string(expression) 构造、
-// WriteLog 的 sink 访问都可能抛异常。在 noexcept 函数或 catch 块里必须把
+// noexcept 上下文专用：ShouldLog/CaptureLogger 内部取 mutex、std::string(expression)
+// 构造、WriteLog 的 sink 访问都可能抛异常。在 noexcept 函数或 catch 块里必须把
 // 整条日志路径吞掉，否则异常穿过 noexcept 边界会调用 std::terminate。
 #define NETFW_LOG_NOEXCEPT(level, sink, expression)                                  \
     do                                                                              \

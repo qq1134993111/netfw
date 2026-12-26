@@ -359,7 +359,7 @@ session->SetShrinkPolicy(64 * 1024, 3); // 阈值 64KiB，连续 3 次未达阈�
 
 - 流模式：每次 socket 读取完成后最多调用一次 `OnData`，由业务侧自行累积/解包；返回 `N>0` 消耗前 N 字节，未消费尾部留在 `recv_buf_`，等下一次 socket 读取后与新字节一起交付；返回 `0` 保留全部数据等更多字节；返回 `<0` 关闭（`fault`）。
 - 包模式：`async_read_until` 匹配完整包后只交付匹配部分；Handler 的 `bytes` 本身就是匹配条件消费到的长度（从当前 streambuf 输入序列开头算起），实现直接使用它作为首包长度，不再重新执行匹配条件；`recv_buf_->size()` 可能还包含本次读入的后续包，不能当作首包长度。每次交付的就是完整匹配包，`OnData` 必须返回正数消费；包模式返回 `0` 视为非法消费并按 `fault` 关闭（流模式返回 `0` 仍保留数据等待更多字节）。
-- `SetShrinkPolicy` 由 CRTP 基类 [ReadBufferShrinkPolicy\<Derived\>](<./netfw/include/netfw/detail/component_read_shrink.hpp>) 管理阈值、连续低水位计数和收缩计数，并负责重建 streambuf、保留尚未消费字节；`ReadComponent` 继承该策略，只在收缩成功后刷新缓冲字节快照。成功收缩会输出 `INFO` 日志，包含 `session_id`（客户端连接为 `0`）、`threshold_bytes`、`streak_count`、`old_capacity`、`new_size`、`new_capacity`；Boost 1.62 没有 `streambuf::capacity()`，其容量字段记录为 `n/a`。阈值或次数为 `0` 时关闭收缩；收缩在无挂起读且回调返回后进行；服务端可通过 `session->GetReadShrinkCount()` 观察收缩次数。
+- `SetShrinkPolicy` 由 CRTP 基类 [ReadBufferShrinkPolicy\<Derived\>](<./netfw/include/netfw/detail/component_read_shrink.hpp>) 管理阈值、连续低水位计数和收缩计数，并负责重建 streambuf、保留尚未消费字节；`ReadComponent` 继承该策略，只在收缩成功后刷新缓冲字节快照。成功收缩会输出 `DEBUG` 日志（高频，默认 `Info` 级别下不输出），包含 `session_id`（客户端连接为 `0`）、`threshold_bytes`、`streak_count`、`old_capacity`、`new_size`、`new_capacity`；Boost 1.62 没有 `streambuf::capacity()`，其容量字段记录为 `n/a`。阈值或次数为 `0` 时关闭收缩；收缩在无挂起读且回调返回后进行；服务端可通过 `session->GetReadShrinkCount()` 观察收缩次数。
 - `TcpClient`/`TcpsClient` 和 `TcpSession`/`TcpsSession` 提供 `SetReadChunk(bytes)`（`GetReadChunk()` 可读取当前值），设置流模式 `async_read_some` 每次 `streambuf::prepare` 的字节数，默认 `8192`；传 `0` 会被忽略。客户端门面的值走 staged 配置并在下一轮 `Start` 时快照到连接；Session 应在 `OnAccept`/`OnConnect` 中、启动读循环之前设置。
 
 ### 回调与配置快照（热路径无锁）
@@ -432,7 +432,11 @@ netfw::SetLogger([](netfw::LogLevel level, const std::string& msg,
 server.SetLogger(...);   // 实例级覆盖：空回调只关闭本实例，不回退全局
 ```
 
-- 日志宏先按全局最低级别短路，再检查实例 logger 是否启用，未启用时不求值格式化表达式。
+- 日志宏先按全局最低级别原子短路；达到级别后只捕获一次当前生效 logger 的 `LoggerSnapshot`，用同一次快照完成启用判断和调用，未启用时不求值格式化表达式。一次启用的日志在 C++17 下最多只有一次快照互斥锁；没有有效 logger（未设置、无 override 且无全局 logger、或实例 override 为空）时只走原子快速路径，不进入锁。
+- logger callback 在释放所有框架锁之后才调用，因此 callback 内再次 `SetLogger` 或递归写日志不会死锁；日志输出的串行化仍由 callback / 用户 logger 自己负责。
+- C++17 默认使用 mutex + atomic fast flag 的快照路径；如果以 C++20 编译且标准库提供 `__cpp_lib_atomic_shared_ptr`，全局和实例 logger 快照自动改用 `std::atomic<std::shared_ptr<...>>`，不提高 C++17 最低要求。使用 `-DCMAKE_CXX_STANDARD=20` 可启用该路径。
+- 高频的 streambuf 收缩诊断日志为 `Debug`，默认 `Info` 下不输出；生产可设 `SetLogLevel(Warn/Error)`，用原子级别短路避免无谓的格式化。
+- `ReadComponent` 在调用 `HandleReadError` 前先用 `Warn` 记录失败原因：传输读错误携带 `ec.message()`（`ReadComponent stream/packet read error: ...`），协议/消费错误在调用点以 `ReadComponent protocol error: ...` 输出具体原因（如缓冲区上限、匹配长度、OnData 消费值、零长度包）。读错误与协议错误统一经 `FailReadOnProtocolError(const ErrorCode& ec)` 出口停止读循环并调用 `HandleReadError(ec)`（协议错误默认 `fault`，异步读错误直接传 `ec`）；该函数自身不写日志。
 - `PoolAllocator<T>` 为小块提供线程局部缓存，支持跨线程释放，超对齐对象回退到对齐的全局 `operator new`。
 - `HandlerAllocator<T>` / `MakeAllocHandler` 已实际用于读、写、心跳、超时、接收入口等异步 handler；read view 也使用 `PoolAllocator`。
 
@@ -520,9 +524,9 @@ scripts/run_soak_wsl.sh --backend standalone --suite both --duration-seconds 180
 
 | 测试 | 覆盖 |
 |---|---|
-| `test_pool_and_compat` | IoContextPool 启停/异常隔离、日志短路与实例覆盖、分配器跨线程释放/超对齐、Handler 分配器识别 |
+| `test_pool_and_compat` | IoContextPool 启停/异常隔离、日志级别短路/实例覆盖/单次快照/并发切换与重入、分配器跨线程释放/超对齐、Handler 分配器识别 |
 | `test_tcp_echo` | Plain TCP 连接、二进制数据、会话 ID/键查询、正常停止回调、`SendResult` 参数边界、运行期 setter 仅更新 staged 配置并在下一轮 Start 生效、OnConnected 中设置 Session 级 OnData/OnClose 覆盖及未覆盖回退、Session 级 Socket 选项应用 |
-| `test_protocol_and_timers` | 分隔符分帧、半包保留、部分消费、超时重置/过期、心跳固定与动态载荷、会话广播/踢除、streambuf 收缩 |
+| `test_protocol_and_timers` | 分隔符分帧、半包保留、部分消费、超时重置/过期、心跳固定与动态载荷、会话广播/踢除、streambuf 收缩、读取错误/协议错误 HandleReadError 前的 WARN 原因与时序 |
 | `test_lifecycle_deadlock` | 同步启停、回调内 Stop/Start 降级、OnClose 至多一次、服务端重启后复用 |
 | `test_reconnect_and_concurrency` | 断线重连、首次失败后重连、BackoffDecision 动态等待与提前停止、退避重试耗尽、退避中 Stop、QueueFull 背压不断连、并发 Send 不交错、并发启停/发送压力 |
 | `test_tcps_mtls` | 单向 TLS、mTLS、SNI/主机名、ALPN、错误 CA/错误主机名/缺客户端证书失败路径、TLS 回调顺序 |
