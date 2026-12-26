@@ -454,6 +454,7 @@ private:
 
     void HandleHeaderRead(const ErrorCode& ec, std::size_t bytes)
     {
+        (void)bytes; // 只在 HandleBodyRead 成功收完整帧后重置读超时。
         Derived& derived = *static_cast<Derived*>(this);
         if (!read_active_.load(std::memory_order_acquire) || !derived.IsReadable())
         {
@@ -549,12 +550,6 @@ private:
     void DoLengthPrefixedBodyRead(std::size_t body_size)
     {
         Derived& derived = *static_cast<Derived*>(this);
-        if (!read_active_.load(std::memory_order_acquire) || !derived.IsReadable() ||
-            !length_prefixed_codec_)
-        {
-            return;
-        }
-
         auto self = derived.shared_from_this();
         IssueLengthPrefixedRead(
             body_size,

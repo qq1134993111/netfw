@@ -397,7 +397,7 @@ client.SetOnData([&client](const std::uint8_t* frame, std::size_t len) -> std::i
 - 固定头模式的 `SetReadTimeout` 只在 `HandleBodyRead` 成功收到完整一帧（完整 body）后重置一次，从该时刻起计时下一帧的 header + body；`HandleHeaderRead` 不重置。`asio::transfer_exactly` 只在整段完成后回调，分片到达不会逐块重置；首次完整帧完成前不会启动该计时，之后每帧需在 timeout 内完整到达。流/包模式仍按每次读到有效字节重置。`SetMaxReadBufferBytes` 同时作为整帧上限；`SetShrinkPolicy` 在流、包、固定头三种模式都生效。
 - 三种读模式互斥：`SetDelimiter` / `SetMatchCondition` / `ClearMatchCondition` 会退出固定头模式，`SetLengthPrefixed` 会清除 delimiter/match 条件；`ClearLengthPrefixed` 或 `header_size <= 0` 回退到流模式（要清除已配置的 parser 请调用 `ClearLengthPrefixed`）。
 - `ReadComponent` 内部用 `std::atomic<ReadMode>` 表示三种状态，`netfw::ReadMode { Stream, Packet, LengthPrefixed }`，不再使用 `packet_mode_` 布尔值。Session 可调用 `GetReadMode()`；`IsPacketMode()` 仅对 `Packet` 为真，`IsLengthPrefixedMode()` 仅对 `LengthPrefixed` 为真。
-- 跨模式示例 [length_prefixed_packet_demo.cpp](<./examples/length_prefixed_packet_demo.cpp>)：客户端使用固定头模式，服务端使用自定义 `SetMatchCondition` 的包模式，同一个 `[type:1][flags:1][body_size:2 BE] + body` 协议两端都能按完整帧交付。它覆盖头拆分、两帧粘包、body 内含换行/NUL 和回显验证；构建目标是 `netfw_length_prefixed_packet_demo`，也作为同名 CTest 运行。
+- 跨模式示例 [length_prefixed_packet_demo.cpp](<./examples/length_prefixed_packet_demo.cpp>)：客户端使用固定头模式，服务端使用自定义 `SetMatchCondition` 的包模式（match condition 在 `MatchDemoFrame` 内把 `BuffersConstIter` 转为 `const char* + size` 直接处理边界），同一个 `[type:1][flags:1][body_size:2 BE] + body` 协议两端都能按完整帧交付。它覆盖头拆分、两帧粘包、body 内含换行/NUL 和回显验证；构建目标是 `netfw_length_prefixed_packet_demo`，也作为同名 CTest 运行。
 
 ### 回调与配置快照（热路径无锁）
 

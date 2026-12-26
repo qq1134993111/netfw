@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -63,8 +64,9 @@ std::string MakeDemoFrame(std::uint8_t type, std::uint8_t flags,
 
 using PacketMatchResult = std::pair<netfw::BuffersConstIter, bool>;
 
-// 服务端包模式的 match condition：不需要等分隔符，直接从已经缓冲的数据里读长度。
-// 数据不够时返回 {begin, false} 保留整个前缀；凑齐则返回帧尾之后的位置。
+// 服务端包模式的 match condition：在当前函数内把迭代器转成 const char* + size，
+// 直接用指针读取协议头。数据不够时返回 {begin, false} 保留整个前缀；
+// 凑齐则返回帧尾之后的位置。
 PacketMatchResult MatchDemoFrame(netfw::BuffersConstIter begin,
                                  netfw::BuffersConstIter end)
 {
@@ -74,9 +76,9 @@ PacketMatchResult MatchDemoFrame(netfw::BuffersConstIter begin,
         return {begin, false};
     }
 
-    const std::size_t body_size =
-        (static_cast<std::size_t>(*(begin + 2)) << 8) |
-        static_cast<std::size_t>(*(begin + 3));
+    const char* data = std::addressof(*begin);
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(data);
+    const std::size_t body_size = ReadBigEndian16(bytes + 2);
     const std::size_t total = kDemoHeaderSize + body_size;
     if (available < total)
     {

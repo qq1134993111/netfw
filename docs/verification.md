@@ -260,7 +260,7 @@ ASan+LSan+UBSan 合计 829430 帧 / 3062079001 回显字节 / qfull 426863；TSa
   - `TestTlsLengthPrefixedFraming`：TLS 下 server 级配置 + `OnAccept` session 级覆盖，验证整帧与 client/session 的 HeaderT 指针。
   - `TestLengthPrefixedClientWithPacketServer`：客户端用固定头模式，服务端用 `SetMatchCondition`（包模式）按同一个 4 字节长度头算整帧边界；覆盖头/体拆分、两帧粘包、body 含换行/NUL、回显与双方读模式断言；
   - `TestLengthPrefixedReadTimeout`：先收完整一帧（HandleBodyRead 重置定时器），再发送下一帧 header + 2 字节 body 后停止，验证下一帧未在 timeout 内完整到达时以 `timed_out` 关闭且不再触发 OnData。
-- 跨模式 demo：`examples/length_prefixed_packet_demo.cpp`（可执行/CTest 名 `netfw_length_prefixed_packet_demo`）客户端 `SetLengthPrefixed<DemoHeader>`，服务端自定义 match condition 的包模式；协议为 `[type:1][flags:1][body_size:2 BE] + body`，展示不依赖换行分隔符、body 可含 `\n`/`\0` 的用法。独立运行也通过（3 帧回显验证）。
+- 跨模式 demo：`examples/length_prefixed_packet_demo.cpp`（可执行/CTest 名 `netfw_length_prefixed_packet_demo`）客户端 `SetLengthPrefixed<DemoHeader>`，服务端自定义 match condition 的包模式（在 `MatchDemoFrame` 内转成 `const char*` + size 后直接处理）；协议为 `[type:1][flags:1][body_size:2 BE] + body`，展示不依赖换行分隔符、body 可含 `\n`/`\0` 的用法。独立运行也通过（3 帧回显验证）。
 
 以下表格是移除 `std::function`、虚函数，做 HeaderParser 模板化，把访问器改为 `netfw::GetCurrentFrameHeader` 自由函数，换成三态 `std::atomic<ReadMode>`，把固定头读改为 `asio::async_read` + `asio::transfer_exactly` 精确长度读，完成 codec 单次分配 / HeaderT 状态 unique_ptr 优化，并把两阶段异步完成回调拆为 `HandleHeaderRead` / `HandleBodyRead`、直接以 `asio::transfer_exactly` 作为 async_read completion condition，并让流模式加入 shrink 后的最终复测结果。
 
