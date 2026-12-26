@@ -42,7 +42,7 @@ public:
         shrink_pending_ = false;
     }
 
-    // 包模式下每次 OnData 返回后调用，available_bytes 为本次交付前的缓冲区大小。
+    // 三种读模式下每次 OnData 返回后调用，available_bytes 为本次交付前的缓冲区大小。
     void Track(std::size_t available_bytes) noexcept
     {
         if (threshold_bytes_ == 0 || streak_count_ == 0)

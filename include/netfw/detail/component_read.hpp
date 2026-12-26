@@ -182,9 +182,9 @@ public:
         return GetReadMode() == ReadMode::LengthPrefixed;
     }
 
-    // 读缓冲收缩在包模式和固定长度头模式下生效：完整包交付后，若缓冲区大小曾达到阈值、
-    // 随后连续 streak 次交付前的缓冲量都低于阈值，则重建 streambuf。
-    // threshold 为 0 或 streak 为 0 时关闭收缩；流模式当前不做缓冲收缩。
+    // 读缓冲收缩在三种模式下都生效：每次 OnData 交付后，若缓冲区大小曾达到阈值、
+    // 随后连续 streak 次交付前的缓冲量都低于阈值，则重建 streambuf 并保留未消费字节。
+    // threshold 为 0 或 streak 为 0 时关闭收缩。
     void SetShrinkPolicy(std::size_t threshold_bytes, std::size_t streak_count)
     {
         this->SetPolicy(threshold_bytes, streak_count);
@@ -419,12 +419,34 @@ private:
     // asio::transfer_exactly(header_size) / asio::transfer_exactly(body_size)。
     void DoLengthPrefixedHeaderRead()
     {
+        Derived& derived = *static_cast<Derived*>(this);
+        if (!read_active_.load(std::memory_order_acquire) || !derived.IsReadable() ||
+            !length_prefixed_codec_)
+        {
+            return;
+        }
+        if (!recv_buf_)
+        {
+            recv_buf_ = std::make_unique<ReceiveBuffer>();
+        }
+
         const std::size_t header_size = length_prefixed_codec_->header_size;
         if (header_size >
             static_cast<std::size_t>((std::numeric_limits<std::int32_t>::max)()))
         {
             const std::string reason =
                 "fixed-header size exceeds int32 limit: header=" + std::to_string(header_size);
+            NETFW_LOG_WARN(derived.GetLogSink(),
+                           std::string("ReadComponent protocol error: ") + reason);
+            FailReadOnProtocolError();
+            return;
+        }
+        if (max_read_buffer_bytes_ != 0 && header_size > max_read_buffer_bytes_)
+        {
+            const std::string reason =
+                "fixed-header size exceeds max read buffer: header=" +
+                std::to_string(header_size) + ", limit=" +
+                std::to_string(max_read_buffer_bytes_);
             NETFW_LOG_WARN(derived.GetLogSink(),
                            std::string("ReadComponent protocol error: ") + reason);
             FailReadOnProtocolError();
@@ -456,6 +478,10 @@ private:
         }
         // asio::async_read 已把字节提交到 *recv_buf_，这里不能再次 commit。
         buffered_read_bytes_.store(recv_buf_->size(), std::memory_order_release);
+        if (bytes > 0)
+        {
+            derived.ResetReadTimeout();
+        }
 
         const std::size_t header_size = length_prefixed_codec_->header_size;
         if (recv_buf_->size() < header_size)
@@ -567,7 +593,7 @@ private:
             return;
         }
         // asio::async_read 已把 body 字节提交到 *recv_buf_，不能再次 commit。
-        buffered_read_bytes_.fetch_add(recv_buf_->size(), std::memory_order_release);
+        buffered_read_bytes_.store(recv_buf_->size(), std::memory_order_release);
         if (bytes > 0)
         {
             derived.ResetReadTimeout();
@@ -645,7 +671,7 @@ private:
 
     // 流模式：把当前缓冲中全部可用字节一次性交给 OnData；剩余字节留在
     // recv_buf_ 中，等下一次 socket 读取后再与新字节一起交付（业务侧自行解包）。
-    // 流模式不做读缓冲收缩。
+    // 与包模式一样，每次 OnData 返回后按收缩策略统计并在安全点重建缓冲。
     void ProcessBufferedStream()
     {
         Derived& derived = *static_cast<Derived*>(this);
@@ -661,6 +687,7 @@ private:
 
         const std::size_t available = recv_buf_->size();
         const std::int32_t consumed = DeliverBuffered(available);
+        this->Track(available);
         if (consumed < 0 || static_cast<std::size_t>(consumed) > available)
         {
             const std::string reason =
@@ -675,6 +702,11 @@ private:
         if (consumed == 0)
         {
             // 流模式保留数据，等下一次 socket 读取后与新数据一起交付。
+            if (this->ShrinkBufferIfNeeded(recv_buf_))
+            {
+                buffered_read_bytes_.store(recv_buf_->size(),
+                                           std::memory_order_release);
+            }
             ContinueReading();
             return;
         }
@@ -682,6 +714,11 @@ private:
         recv_buf_->consume(static_cast<std::size_t>(consumed));
         buffered_read_bytes_.store(recv_buf_->size(),
                                    std::memory_order_release);
+        if (this->ShrinkBufferIfNeeded(recv_buf_))
+        {
+            buffered_read_bytes_.store(recv_buf_->size(),
+                                       std::memory_order_release);
+        }
         ContinueReading();
     }
 
@@ -712,7 +749,7 @@ private:
         const std::size_t available = recv_buf_->size();
         const std::size_t deliver = (std::min)(ready_bytes, available);
         const std::int32_t consumed = DeliverBuffered(deliver);
-        // 只有包模式统计收缩水位：完整包交付后按策略重建缓冲区。
+        // 每次交付后按收缩策略统计水位：满足条件时在完整包消费后重建缓冲区。
         this->Track(available);
         // 包模式必须整包消费：返回 0 或部分消费会把同一包的尾部重新匹配为新包。
         if (consumed <= 0 || static_cast<std::size_t>(consumed) != deliver)
@@ -801,7 +838,7 @@ private:
     }
 
     // 当前已在 strand 上，直接发起下一次异步读；对象已关闭或停止读时退出。
-    // 流模式不做缓冲收缩；包模式的收缩在 ProcessBufferedPacket 中完成。
+    // 流模式在 ProcessBufferedStream 中消费后收缩；包模式在 ProcessBufferedPacket 中收缩。
     void ContinueReading()
     {
         Derived& derived = *static_cast<Derived*>(this);

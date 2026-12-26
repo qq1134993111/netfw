@@ -637,7 +637,7 @@ void TestStreambufShrink()
         }
     });
     server.SetOnAccept([](const netfw::TcpServer::SessionPtr& new_session) {
-        // 读缓冲收缩只在包模式下生效，这里用 '\n' 分隔符启用包模式。
+        // 这里用 '\n' 分隔符启用包模式来验证包的收缩路径；流模式由下一个测试覆盖。
         new_session->SetDelimiter("\n");
         new_session->SetShrinkPolicy(1024, 2);
     });
@@ -738,6 +738,79 @@ void TestStreambufShrink()
     pool.Stop();
     pool.Join();
     netfw::SetLogLevel(previous_log_level);
+}
+
+// 流模式也参与读缓冲收缩：高水位后连续低水位交付达到 streak 时重建 streambuf，
+// 之后继续收发不受影响。
+void TestStreamStreambufShrink()
+{
+    netfw::IoContextPool pool(4);
+    CHECK(pool.Start());
+
+    std::mutex session_mutex;
+    netfw::TcpServer::SessionPtr session;
+    netfw::TcpServer server(pool);
+    server.SetOnAccept([](const netfw::TcpServer::SessionPtr& new_session) {
+        // 不设置 delimiter -> 默认 Stream 模式。
+        new_session->SetShrinkPolicy(1024, 2);
+    });
+    server.SetOnConnect([&](const netfw::TcpServer::SessionPtr& new_session) {
+        std::lock_guard<std::mutex> lock(session_mutex);
+        session = new_session;
+    });
+    server.SetOnData([&](const netfw::TcpServer::SessionPtr& new_session,
+                         const std::uint8_t* data, std::size_t len) -> std::int32_t {
+        new_session->Send(data, len);
+        return static_cast<std::int32_t>(len);
+    });
+    CHECK(server.Start("127.0.0.1", 0, true) == netfw::LifecycleResult::Ok);
+
+    std::atomic<std::size_t> received{0};
+    netfw::TcpClient client(pool);
+    client.SetOnData([&](const std::uint8_t*, std::size_t len) -> std::int32_t {
+        received.fetch_add(len, std::memory_order_relaxed);
+        return static_cast<std::int32_t>(len);
+    });
+    CHECK(client.Start("127.0.0.1", server.GetPort(), true) ==
+          netfw::LifecycleResult::Ok);
+    CHECK(WAIT_FOR(server.GetSessionCount() == 1, 1000));
+    {
+        auto sessions = server.GetAllSessions();
+        CHECK(sessions.size() == 1);
+        CHECK(sessions.front()->GetReadMode() == netfw::ReadMode::Stream);
+        std::lock_guard<std::mutex> lock(session_mutex);
+        session = sessions.front();
+    }
+
+    auto shrink_count = [&]() -> std::size_t {
+        std::lock_guard<std::mutex> lock(session_mutex);
+        return session ? session->GetReadShrinkCount() : 0;
+    };
+
+    const std::string large(64 * 1024, 'S');
+    CHECK(client.Send(large) == static_cast<int>(netfw::SendResult::Ok));
+    CHECK(WAIT_FOR(received.load() >= large.size(), 3000));
+
+    // 每次交付低于阈值；连续达到 streak 后应在 OnData 返回后完成一次重建。
+    for (const std::string& small : {std::string("a"), std::string("b"),
+                                     std::string("c"), std::string("d")})
+    {
+        const std::size_t before = received.load();
+        CHECK(client.Send(small) == static_cast<int>(netfw::SendResult::Ok));
+        CHECK(WAIT_FOR(received.load() >= before + small.size(), 2000));
+    }
+    CHECK(WAIT_FOR(shrink_count() >= 1, 2000));
+
+    // 收缩后继续收发，确认替换 streambuf 没破坏流模式状态。
+    const std::size_t before = received.load();
+    CHECK(client.Send(large) == static_cast<int>(netfw::SendResult::Ok));
+    CHECK(WAIT_FOR(received.load() >= before + large.size(), 3000));
+    CHECK(client.IsConnected());
+
+    CHECK(client.Stop(true) == netfw::LifecycleResult::Ok);
+    CHECK(server.Stop(true) == netfw::LifecycleResult::Ok);
+    pool.Stop();
+    pool.Join();
 }
 
 // DOS-002 回归：流模式 OnData 一直返回 0（等更多数据）时，读缓冲必须受上界
@@ -1388,6 +1461,7 @@ int main()
         TestHeartbeats();
         TestSessionManagement();
         TestStreambufShrink();
+        TestStreamStreambufShrink();
         TestStreamReadBufferLimit();
         TestMaxSessions();
         TestReadErrorWarnLogging();
