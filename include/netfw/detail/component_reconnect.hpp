@@ -10,7 +10,6 @@
 #include <exception>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <utility>
 
 namespace netfw
@@ -41,10 +40,17 @@ public:
     void SetReconnect(int max_retries, std::uint32_t default_delay_ms,
                       BackoffFn fn = {})
     {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        max_retries_ = (std::max)(0, max_retries);
-        default_delay_ms_ = default_delay_ms;
-        backoff_fn_ = std::move(fn);
+        // dispatch 到所属 strand 写：ScheduleReconnect 已在 strand 上，
+        // 配置读写因此不再需要锁。已在 strand 上时立即执行。
+        auto self = static_cast<Derived*>(this)->shared_from_this();
+        DispatchToStrand(
+            static_cast<Derived*>(this)->Strand(),
+            [self, max_retries, default_delay_ms,
+             fn = std::move(fn)]() mutable {
+                self->max_retries_ = (std::max)(0, max_retries);
+                self->default_delay_ms_ = default_delay_ms;
+                self->backoff_fn_ = std::move(fn);
+            });
     }
 
     void ResetAttempts() noexcept
@@ -65,15 +71,10 @@ public:
         {
             return false;
         }
-        int max_retries = 0;
-        std::uint32_t default_delay_ms = 0;
-        BackoffFn backoff;
-        {
-            std::lock_guard<std::mutex> lock(config_mutex_);
-            max_retries = max_retries_;
-            default_delay_ms = default_delay_ms_;
-            backoff = backoff_fn_;
-        }
+        // 本函数只在 strand 上调用，配置的写也只在此 strand 上发生。
+        const int max_retries = max_retries_;
+        const std::uint32_t default_delay_ms = default_delay_ms_;
+        const BackoffFn backoff = backoff_fn_;
         if (max_retries <= 0 ||
             reconnect_attempts_ >= static_cast<std::size_t>(max_retries))
         {
@@ -170,7 +171,6 @@ protected:
     ~ReconnectComponent() = default;
 
 private:
-    mutable std::mutex config_mutex_;
     int max_retries_ = 0;
     std::uint32_t default_delay_ms_ = 0;
     BackoffFn backoff_fn_;

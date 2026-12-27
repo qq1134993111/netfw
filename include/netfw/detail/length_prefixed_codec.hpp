@@ -10,7 +10,8 @@ namespace netfw
 {
 
 // 固定长度消息头模式：解析器收到完整 header，填充 HeaderT，并返回“后续还需要
-// 接收的字节数”（不含已收到的 header）。返回值 <=0 按协议错误关闭连接。
+// 接收的字节数”（不含已收到的 header）。返回 <0 按协议错误关闭连接；
+// 返回 0 表示无 body，头部即完整帧。
 // SetLengthPrefixed<HeaderT>(header_size, header_parser) 直接保存调用方的具体
 // HeaderParser 类型，不要求 std::function；codec 不使用虚函数，只用静态 thunk
 // 函数指针完成运行时类型擦除。回调在连接 strand 上执行，必须快速返回；只解析

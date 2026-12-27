@@ -45,7 +45,7 @@ std::int32_t ParseDemoHeader(const char* raw, DemoHeader& header)
     header.type = bytes[0];
     header.flags = bytes[1];
     header.body_size = ReadBigEndian16(bytes + 2);
-    // HeadParser 返回“后续还需要接收的字节数”；<=0 会被框架按协议错误关闭。
+    // HeadParser 返回“后续还需要接收的字节数”；<0 会被框架按协议错误关闭，0 表示无 body。
     return static_cast<std::int32_t>(header.body_size);
 }
 

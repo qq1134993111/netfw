@@ -58,7 +58,7 @@ public:
         }
         // 锁顺序固定为 session key -> manager，与 Session::SetKey 内部
         // 持 key_mutex 再回调 UpdateSessionKey 的顺序一致。
-        std::unique_lock<std::mutex> key_lock(session->KeyMutex());
+        std::unique_lock<std::recursive_mutex> key_lock(session->KeyMutex());
         const std::string key = session->GetKeyLocked();
         std::lock_guard<std::mutex> lock(mutex_);
         bool removed = false;

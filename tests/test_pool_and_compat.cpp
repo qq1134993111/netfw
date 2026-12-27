@@ -19,6 +19,19 @@
 namespace
 {
 
+struct FakeLingerSocket
+{
+    bool enabled = false;
+    int timeout = -999;
+    template <typename Option>
+    void set_option(const Option& option, netfw::ErrorCode& ec)
+    {
+        enabled = option.enabled();
+        timeout = option.timeout();
+        ec.clear();
+    }
+};
+
 void TestLogging()
 {
     std::mutex mutex;
@@ -121,6 +134,42 @@ void TestLoggingSnapshotAndConcurrency()
     CHECK(live_hits.load() > 0);
     netfw::SetLogger(netfw::LoggerCallback{});
     netfw::SetLogLevel(netfw::LogLevel::Info);
+}
+
+// 实例 override 三态：有回调 -> 显式禁用（不回退全局）-> 清除后回退全局。
+// 覆盖 CaptureSnapshot 在 mutex_ 下按 0/1/2 精确分流的每条路径。
+void TestLoggingInstanceOverrideTransitions()
+{
+    std::mutex mutex;
+    std::vector<std::string> messages;
+    netfw::SetLogLevel(netfw::LogLevel::Info);
+    netfw::SetLogger([&](netfw::LogLevel, const std::string& message,
+                         const char*, const char*, std::uint32_t) {
+        std::lock_guard<std::mutex> lock(mutex);
+        messages.push_back("global:" + message);
+    });
+
+    netfw::LogSink instance;
+    instance.SetLogger([&](netfw::LogLevel, const std::string& message,
+                           const char*, const char*, std::uint32_t) {
+        std::lock_guard<std::mutex> lock(mutex);
+        messages.push_back("instance:" + message);
+    });
+    NETFW_LOG_WARN(&instance, "override-on");
+    CHECK(WAIT_FOR(messages.size() == 1, 1000));
+    CHECK(messages.back() == "instance:override-on");
+
+    instance.SetLogger(netfw::LoggerCallback{});
+    NETFW_LOG_WARN(&instance, "override-off-must-not-write");
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK(messages.size() == 1);
+
+    instance.ClearLoggerOverride();
+    NETFW_LOG_WARN(&instance, "override-cleared-fallback");
+    CHECK(WAIT_FOR(messages.size() == 2, 1000));
+    CHECK(messages.back() == "global:override-cleared-fallback");
+
+    netfw::SetLogger(netfw::LoggerCallback{});
 }
 
 void TestPool()
@@ -267,6 +316,26 @@ void TestHardeningHelpers()
     CHECK(netfw::detail::ClampKeepAliveSeconds(100u, 1000, 50000ull) == 50000ull);
     CHECK(netfw::detail::ClampKeepAliveSeconds(4000000000u, 1, 2147483647ull) ==
           2147483647ull);
+    // 乘积溢出 64 位时必须钳到上限，而不是回绕后得到小于上限的值。
+    CHECK(netfw::detail::ClampKeepAliveSeconds(
+              4000000000u, 10000000000ull, 999ull) == 999ull);
+    CHECK(netfw::detail::ClampKeepAliveSeconds(123u, 0, 42ull) == 0ull);
+
+    // 越界 LogLevel 按最近端钳制：低于 Trace 启用全部，高于 Error 禁用全部。
+    netfw::SetLogLevel(static_cast<netfw::LogLevel>(-1));
+    CHECK(netfw::GetLogLevel() == netfw::LogLevel::Trace);
+    netfw::SetLogLevel(static_cast<netfw::LogLevel>(99));
+    CHECK(netfw::GetLogLevel() == netfw::LogLevel::Error);
+    netfw::SetLogLevel(netfw::LogLevel::Info);
+
+    FakeLingerSocket fake;
+    CHECK(netfw::detail::SocketComponent<netfw::asio::ip::tcp::socket>::SetLinger(
+        fake, true, -5));
+    CHECK(fake.enabled);
+    CHECK(fake.timeout == 0);
+    CHECK(netfw::detail::SocketComponent<netfw::asio::ip::tcp::socket>::SetLinger(
+        fake, true, 7));
+    CHECK(fake.timeout == 7);
 
     CHECK(netfw::detail::kDefaultMaxSendBytes > 0);
     CHECK(netfw::SanitizeForLog("host\r\n\x1b[2mfoo") == "host???[2mfoo");
@@ -280,6 +349,7 @@ int main()
     return testfw::RunMain("pool_and_compat", [] {
         TestLogging();
         TestLoggingSnapshotAndConcurrency();
+        TestLoggingInstanceOverrideTransitions();
         TestPool();
         TestAllocator();
         TestLifecycleOutcomeGeneration();

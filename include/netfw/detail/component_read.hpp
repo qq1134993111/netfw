@@ -133,7 +133,8 @@ public:
 
     // 固定长度消息头模式：header_size 为固定头长度；parser 被调用时收到完整的
     // header 和连接私有的 HeaderT 对象，必须填充字段并返回“后续还需要接收的
-    // 字节数”（不含 header），返回值 <=0 按协议错误关闭连接。解析只做一次，
+    // 字节数”（不含 header）：返回 <0 按协议错误关闭连接，返回 0 表示无 body、
+    // 头部即完整帧，不再接收 body 部分。解析只做一次，
     // 成功收到完整帧后 OnData 仍收到整包地址和长度，可在回调内用
     // netfw::GetCurrentFrameHeader<HeaderT>() 取到解析好的同一份 HeaderT。
     template <typename HeaderT, typename HeaderParser>
@@ -413,7 +414,8 @@ private:
 
     // 固定长度头模式：参考 asio::async_read + asio::transfer_exactly 的两段读法。
     // DoLengthPrefixedHeaderRead 精确读 header_size 字节，完成回调 HandleHeaderRead
-    // 解析出 body_size 后调用 DoLengthPrefixedBodyRead；后者精确读 body_size 字节，
+    // 解析出 body_size：< 0 按协议错误关闭；== 0 时头部即完整帧，不读 body
+    // 直接交付；> 0 时调用 DoLengthPrefixedBodyRead 精确读 body_size 字节，
     // 完成回调 HandleBodyRead 交付整包并 ContinueReading 进入下一帧。
     // 不保存整帧长度状态：body_size 由函数参数与回调闭包传递。两段读取都直接用
     // asio::transfer_exactly(header_size) / asio::transfer_exactly(body_size)。
@@ -422,11 +424,12 @@ private:
         Derived& derived = *static_cast<Derived*>(this);
 
         const std::size_t header_size = length_prefixed_codec_->header_size;
-        if (header_size >
+        if (header_size == 0 ||
+            header_size >
             static_cast<std::size_t>((std::numeric_limits<std::int32_t>::max)()))
         {
             const std::string reason =
-                "fixed-header size exceeds int32 limit: header=" + std::to_string(header_size);
+                "fixed-header size invalid: header=" + std::to_string(header_size);
             NETFW_LOG_WARN(derived.GetLogSink(),
                            std::string("ReadComponent protocol error: ") + reason);
             FailReadOnProtocolError();
@@ -454,7 +457,8 @@ private:
 
     void HandleHeaderRead(const ErrorCode& ec, std::size_t bytes)
     {
-        (void)bytes; // 只在 HandleBodyRead 成功收完整帧后重置读超时。
+        // body > 0 时只在 HandleBodyRead 成功收完整帧后重置读超时；
+        // body == 0 时头部本身就是完整帧，在下方直接交付并重置。
         Derived& derived = *static_cast<Derived*>(this);
         if (!read_active_.load(std::memory_order_acquire) || !derived.IsReadable())
         {
@@ -472,6 +476,20 @@ private:
         buffered_read_bytes_.store(recv_buf_->size(), std::memory_order_release);
 
         const std::size_t header_size = length_prefixed_codec_->header_size;
+        if (header_size == 0 ||
+            header_size >
+                static_cast<std::size_t>((std::numeric_limits<std::int32_t>::max)()))
+        {
+            // 0 长度时 buffers_begin 的 end 迭代器会被解引用；> INT32_MAX
+            // 时下面 INT32_MAX - header_size 会下溢。codec 可被内部路径
+            // 直接替换，故这里不能只依赖 DoLengthPrefixedHeaderRead 的检查。
+            const std::string reason =
+                "fixed-header size invalid: header=" + std::to_string(header_size);
+            NETFW_LOG_WARN(derived.GetLogSink(),
+                           std::string("ReadComponent protocol error: ") + reason);
+            FailReadOnProtocolError();
+            return;
+        }
         if (recv_buf_->size() < header_size)
         {
             const std::string reason =
@@ -509,7 +527,7 @@ private:
             FailReadOnProtocolError();
             return;
         }
-        if (body_bytes <= 0)
+        if (body_bytes < 0)
         {
             const std::string reason =
                 "fixed-header parser returned invalid body length: " +
@@ -517,6 +535,15 @@ private:
             NETFW_LOG_WARN(derived.GetLogSink(),
                            std::string("ReadComponent protocol error: ") + reason);
             FailReadOnProtocolError();
+            return;
+        }
+        if (body_bytes == 0)
+        {
+            // 无 body：头部即完整帧，不再发起 body 读取，直接交付
+            // header_size 字节并继续读下一帧。头部已由
+            // transfer_exactly(header_size) 完整收齐，bytes > 0。
+            derived.ResetReadTimeout();
+            DeliverLengthPrefixedFrameAndContinue(header_size);
             return;
         }
 
@@ -595,6 +622,16 @@ private:
             return;
         }
 
+        DeliverLengthPrefixedFrameAndContinue(frame_bytes);
+    }
+
+    // 交付一整帧（调用前已确认 recv_buf_ 至少含 frame_bytes 字节）：
+    // OnData 必须整帧消费，否则按协议错误关闭；消费后回到头部阶段
+    // 继续读下一帧。HandleHeaderRead 的 body == 0 路径与 HandleBodyRead
+    // 共用本函数，避免两处交付/消费逻辑漂移。
+    void DeliverLengthPrefixedFrameAndContinue(std::size_t frame_bytes)
+    {
+        Derived& derived = *static_cast<Derived*>(this);
         const std::size_t available = recv_buf_->size();
         const std::int32_t consumed = DeliverLengthPrefixedFrame(
             frame_bytes, length_prefixed_header_state_.get(),
@@ -627,7 +664,8 @@ private:
     {
         Derived& derived = *static_cast<Derived*>(this);
         if (max_read_buffer_bytes_ != 0 &&
-            recv_buf_->size() + expected_bytes > max_read_buffer_bytes_)
+            (recv_buf_->size() > max_read_buffer_bytes_ ||
+             expected_bytes > max_read_buffer_bytes_ - recv_buf_->size()))
         {
             const std::string reason =
                 "fixed-header exact read exceeds max read buffer: buffered=" +

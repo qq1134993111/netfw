@@ -40,6 +40,14 @@ public:
                 ArmTimer();
             }
         }
+        else if (interval_ms_ != 0 &&
+                 static_cast<Derived*>(this)->IsConnected())
+        {
+            // 连接已建立后才配置心跳（例如 Session/客户端 setter 投递到
+            // strand 后的即时生效）：running 为 false 时也要自启动，
+            // 否则只存配置、等下一次重连才发心跳。
+            StartHeartbeat();
+        }
     }
 
     void StartHeartbeat()

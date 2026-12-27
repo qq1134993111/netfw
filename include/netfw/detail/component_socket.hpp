@@ -39,6 +39,12 @@ inline std::uint64_t ClampKeepAliveSeconds(std::uint32_t seconds,
                                             std::uint64_t multiplier,
                                             std::uint64_t max_value) noexcept
 {
+    if (multiplier != 0 &&
+        static_cast<std::uint64_t>(seconds) >
+            (std::numeric_limits<std::uint64_t>::max)() / multiplier)
+    {
+        return max_value;
+    }
     return (std::min)(static_cast<std::uint64_t>(seconds) * multiplier,
                       max_value);
 }
@@ -297,6 +303,12 @@ public:
     static bool SetLinger(SocketLike& socket, bool enabled,
                           int timeout_seconds) noexcept
     {
+        // SO_LINGER 的 l_linger 为无符号语义，负值在平台间含义不一；
+        // 钳到 0（与 CloseWithRst 的 RST 用法一致）。
+        if (timeout_seconds < 0)
+        {
+            timeout_seconds = 0;
+        }
         ErrorCode ec;
         socket.set_option(
             netfw::asio::socket_base::linger(enabled, timeout_seconds), ec);

@@ -128,34 +128,41 @@ public:
 
     void SetOnConnected(OnConnectedCallback callback)
     {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        callbacks_.on_connected = std::move(callback);
+        DispatchConfigToCoreStrand(
+            [callback = std::move(callback)](ClientCore& self) mutable {
+                self.callbacks_.on_connected = std::move(callback);
+            });
     }
 
     void SetOnConnectFailed(OnConnectFailedCallback callback)
     {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        callbacks_.on_connect_failed = std::move(callback);
+        DispatchConfigToCoreStrand(
+            [callback = std::move(callback)](ClientCore& self) mutable {
+                self.callbacks_.on_connect_failed = std::move(callback);
+            });
     }
 
     void SetOnDisconnected(OnDisconnectedCallback callback)
     {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        callbacks_.on_disconnected = std::move(callback);
+        DispatchConfigToCoreStrand(
+            [callback = std::move(callback)](ClientCore& self) mutable {
+                self.callbacks_.on_disconnected = std::move(callback);
+            });
     }
 
     void SetOnData(OnDataCallback callback)
     {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        callbacks_.on_data = std::move(callback);
+        DispatchConfigToCoreStrand(
+            [callback = std::move(callback)](ClientCore& self) mutable {
+                self.callbacks_.on_data = std::move(callback);
+            });
     }
 
     void SetSocketOptions(const SocketOptions& options)
     {
-        {
-            std::lock_guard<std::mutex> lock(config_mutex_);
-            config_.socket_options = options;
-        }
+        DispatchConfigToCoreStrand([options](ClientCore& self) {
+            self.config_.socket_options = options;
+        });
         // 连接已建好后，setter 同步更新的 staged 配置必须立即应用到当前连接，
         // 否则只有后续重连尝试才会生效。投递到连接 strand 串行执行。
         // 仅在连接存在时投递；连接建立中的 OnConnected 前会另有一次应用
@@ -168,19 +175,38 @@ public:
         }
     }
 
+    // 客户端配置 setter 的双写语义（与 Session 级 dispatch 投递对应）：
+    // 先把配置 dispatch 到 core strand 写 staged config_（任意线程可调用，
+    // 下次建连/重连时一次性套用），再把同一份配置投递到当前连接的 strand
+    // 即时生效；没有当前连接时只剩 staged 效果。SetSocketOptions 已有同款
+    // 即时投递；SetMaxSendBytes 走连接的原子 setter，无需投递；TLS 配置
+    // 在 BeginStart 时才构建 SSL_CTX，当前连接无法热更新，仍为纯 staged。
     void SetHeartbeat(std::uint32_t interval_ms, std::string content,
                       HeartbeatContentFn fn = {})
     {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        config_.heartbeat_interval_ms = interval_ms;
-        config_.heartbeat_content = std::move(content);
-        config_.heartbeat_fn = std::move(fn);
+        DispatchConfigToCoreStrand(
+            [interval_ms, content, fn](ClientCore& self) {
+                self.config_.heartbeat_interval_ms = interval_ms;
+                self.config_.heartbeat_content = content;
+                self.config_.heartbeat_fn = fn;
+            });
+        PostToCurrentConnection(
+            [interval_ms, content = std::move(content), fn = std::move(fn)](
+                Connection& connection) mutable {
+                connection.SetHeartbeat(interval_ms, std::move(content),
+                                        std::move(fn));
+            });
     }
 
     void SetReadTimeout(std::uint32_t timeout_ms)
     {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        config_.read_timeout_ms = timeout_ms;
+        DispatchConfigToCoreStrand([timeout_ms](ClientCore& self) {
+            self.config_.read_timeout_ms = timeout_ms;
+        });
+        PostToCurrentConnection(
+            [timeout_ms](Connection& connection) {
+                connection.SetReadTimeout(timeout_ms);
+            });
     }
 
     void SetReadChunk(std::size_t bytes)
@@ -189,39 +215,62 @@ public:
         {
             return;
         }
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        config_.read_chunk_bytes = bytes;
+        DispatchConfigToCoreStrand([bytes](ClientCore& self) {
+            self.config_.read_chunk_bytes = bytes;
+        });
+        PostToCurrentConnection([bytes](Connection& connection) {
+            connection.SetReadChunk(bytes);
+        });
     }
 
     void SetMaxSendBytes(std::size_t bytes)
     {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        config_.max_send_bytes = bytes;
+        DispatchConfigToCoreStrand([bytes](ClientCore& self) {
+            self.config_.max_send_bytes = bytes;
+        });
+        // WriteComponent 的预占字节数是原子量，任意线程直接更新即可，
+        // 无需投递到 strand。
+        if (const auto current = GetCurrentConnection())
+        {
+            current->SetMaxSendBytes(bytes);
+        }
     }
 
     void SetMaxReadBufferBytes(std::size_t bytes)
     {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        config_.max_read_buffer_bytes = bytes;
+        DispatchConfigToCoreStrand([bytes](ClientCore& self) {
+            self.config_.max_read_buffer_bytes = bytes;
+        });
+        PostToCurrentConnection([bytes](Connection& connection) {
+            connection.SetMaxReadBufferBytes(bytes);
+        });
     }
 
     void SetMatchCondition(BuffersMatchCondition condition)
     {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        config_.match_condition = std::move(condition);
-        config_.length_prefixed_codec.reset();
+        DispatchConfigToCoreStrand([condition](ClientCore& self) {
+            self.config_.match_condition = condition;
+            self.config_.length_prefixed_codec.reset();
+        });
+        PostToCurrentConnection(
+            [condition = std::move(condition)](Connection& connection) mutable {
+                connection.SetMatchCondition(std::move(condition));
+            });
     }
 
     void ClearMatchCondition()
     {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        config_.match_condition = nullptr;
-        config_.length_prefixed_codec.reset();
+        DispatchConfigToCoreStrand([](ClientCore& self) {
+            self.config_.match_condition = nullptr;
+            self.config_.length_prefixed_codec.reset();
+        });
+        PostToCurrentConnection(
+            [](Connection& connection) { connection.ClearMatchCondition(); });
     }
 
     // 固定长度头模式（与 delimiter/match 互斥）。传入非法 header_size
     // 等价于 ClearLengthPrefixed，回退流模式；真正的解析/长度校验在连接收到完整
-    // header 后由 parser 执行，返回值 <=0 按协议错误关闭连接。
+    // header 后由 parser 执行，返回 <0 按协议错误关闭连接，返回 0 表示无 body。
     template <typename HeaderT, typename HeaderParser>
     void SetLengthPrefixed(std::int32_t header_size, HeaderParser&& header_parser)
     {
@@ -232,16 +281,23 @@ public:
         }
         auto codec = detail::MakeLengthPrefixedCodec<HeaderT>(
             static_cast<std::size_t>(header_size), std::forward<HeaderParser>(header_parser));
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        config_.match_condition = nullptr;
-        config_.length_prefixed_codec = std::move(codec);
+        DispatchConfigToCoreStrand([codec](ClientCore& self) {
+            self.config_.match_condition = nullptr;
+            self.config_.length_prefixed_codec = codec;
+        });
+        PostToCurrentConnection([codec](Connection& connection) {
+            connection.SetLengthPrefixedCodec(codec);
+        });
     }
 
     void ClearLengthPrefixed()
     {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        config_.match_condition = nullptr;
-        config_.length_prefixed_codec.reset();
+        DispatchConfigToCoreStrand([](ClientCore& self) {
+            self.config_.match_condition = nullptr;
+            self.config_.length_prefixed_codec.reset();
+        });
+        PostToCurrentConnection(
+            [](Connection& connection) { connection.ClearLengthPrefixed(); });
     }
 
     void SetDelimiter(std::string delimiter)
@@ -256,21 +312,31 @@ public:
 
     void SetShrinkPolicy(std::size_t threshold, std::size_t streak)
     {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        config_.shrink_threshold = threshold;
-        config_.shrink_streak = streak;
+        DispatchConfigToCoreStrand([threshold, streak](ClientCore& self) {
+            self.config_.shrink_threshold = threshold;
+            self.config_.shrink_streak = streak;
+        });
+        PostToCurrentConnection([threshold, streak](Connection& connection) {
+            connection.SetShrinkPolicy(threshold, streak);
+        });
     }
 
     void SetTlsConfig(const TlsConfig& config)
     {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        config_.tls_config = config;
+        DispatchConfigToCoreStrand([config](ClientCore& self) {
+            self.config_.tls_config = config;
+        });
     }
 
-    TlsConfig GetTlsConfig() const
+    // 在 core strand 上对 TLS 配置做一次读改写，避免门面层 Get -> 改 -> Set
+    // 拆成两次投递时被其它线程的修改覆盖。fn 签名 void(TlsConfig&)。
+    template <typename Fn>
+    void UpdateTlsConfig(Fn&& fn)
     {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        return config_.tls_config;
+        DispatchConfigToCoreStrand(
+            [fn = std::forward<Fn>(fn)](ClientCore& self) mutable {
+                fn(self.config_.tls_config);
+            });
     }
 
     LifecycleResult Start(const std::string& host, std::uint16_t port, bool wait)
@@ -566,12 +632,9 @@ public:
         // OnConnected 内可以通过 TcpClient/TcpsClient 的 Socket 选项 setter
         // 更新 staged 配置；这里在启动读循环前把最新快照应用到当前连接，
         // 同时更新 reconnect 使用的 active 配置。
-        SocketOptions latest_socket_options;
-        {
-            std::lock_guard<std::mutex> lock(config_mutex_);
-            latest_socket_options = config_.socket_options;
-            active_connection_config_.socket_options = latest_socket_options;
-        }
+        // 本函数运行在 core strand 上，与 staged 配置的写同一串行上下文。
+        const SocketOptions latest_socket_options = config_.socket_options;
+        active_connection_config_.socket_options = latest_socket_options;
         connection->ApplySocketOptionsOnStrand(latest_socket_options);
         MarkStartFinished(connection->RunGeneration(), LifecycleResult::Ok);
         return true;
@@ -751,6 +814,35 @@ private:
         return current_;
     }
 
+    // 配置 setter 的统一写入口：已在 core strand 上时立即执行，否则入队。
+    // staged 配置（config_ 与 callbacks_）的写只在此 strand 上发生，
+    // BeginStart 等 strand 上的读不再需要锁。捕获 shared_ptr 保证 Core
+    // 在任务执行前不被销毁。
+    template <typename Fn>
+    void DispatchConfigToCoreStrand(Fn&& fn)
+    {
+        auto self = this->shared_from_this();
+        DispatchToStrand(strand_,
+                         [self, fn = std::forward<Fn>(fn)]() mutable {
+                             fn(*self);
+                         });
+    }
+
+    // 配置 setter 的即时生效入口：把同一份配置投递到当前连接的 strand，
+    // 任意线程可调用；没有当前连接时不做任何事（staged 配置已保存）。
+    // fn 只在连接 strand 上运行，连接的非原子状态因此不跨线程访问。
+    template <typename Fn>
+    void PostToCurrentConnection(Fn&& fn)
+    {
+        if (const auto current = GetCurrentConnection())
+        {
+            PostToStrand(current->Strand(),
+                         [current, fn = std::forward<Fn>(fn)]() mutable {
+                             fn(*current);
+                         });
+        }
+    }
+
     void ClearCurrent(const ConnectionPtr& connection)
     {
         std::lock_guard<std::mutex> lock(current_mutex_);
@@ -760,8 +852,8 @@ private:
         }
     }
 
-    // 调用方必须已持有 config_mutex_。
-    ClientConnectionConfig BuildConnectionConfigLocked() const
+    // 仅在 core strand 上调用：staged 配置的写也只在此 strand 上发生。
+    ClientConnectionConfig BuildConnectionConfig() const
     {
         ClientConnectionConfig snapshot;
         snapshot.socket_options = config_.socket_options;
@@ -886,13 +978,10 @@ private:
         // 只释放 core 持有的引用：旧连接通过 InitializeTlsContext 保存自己的
         // shared_ptr 副本，bundle(含 SSL_CTX) 与 ALPN 回调参数在旧连接存活期间有效。
         tls_bundle_.reset();
-        TlsConfig tls_config;
-        {
-            std::lock_guard<std::mutex> lock(config_mutex_);
-            active_callbacks_ = callbacks_;
-            active_connection_config_ = BuildConnectionConfigLocked();
-            tls_config = config_.tls_config;
-        }
+        // 本函数运行在 core strand 上，staged 配置的写也只在此 strand 上发生。
+        active_callbacks_ = callbacks_;
+        active_connection_config_ = BuildConnectionConfig();
+        TlsConfig tls_config = config_.tls_config;
         if constexpr (Connection::kHasTls)
         {
             try
@@ -943,11 +1032,9 @@ private:
         try
         {
             auto hooks = MakeConnectionHooks();
-            ClientConnectionConfig connection_config;
-            {
-                std::lock_guard<std::mutex> lock(config_mutex_);
-                connection_config = active_connection_config_;
-            }
+            // 本函数运行在 core strand 上，active 配置只在此 strand 上写。
+            const ClientConnectionConfig connection_config =
+                active_connection_config_;
             connection = std::make_shared<Connection>(
                 io_, strand_, log_sink_, std::move(hooks), generation, host_,
                 port_, connection_config, tls_bundle_);
@@ -1080,7 +1167,6 @@ private:
     StrandType strand_;
     std::shared_ptr<LogSink> log_sink_;
 
-    mutable std::mutex config_mutex_;
     struct ConfigState
     {
         SocketOptions socket_options;

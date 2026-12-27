@@ -11,7 +11,6 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -395,71 +394,72 @@ public:
 
     void LoadCerts(std::string cert_file, std::string key_file)
     {
-        std::lock_guard<std::mutex> lock(tls_config_mutex_);
-        auto config = core_->GetTlsConfig();
-        config.cert_file = std::move(cert_file);
-        config.key_file = std::move(key_file);
-        config.ca_files.clear();
-        core_->SetTlsConfig(config);
+        core_->UpdateTlsConfig(
+            [cert_file = std::move(cert_file), key_file = std::move(key_file)](
+                TlsConfig& config) mutable {
+                config.cert_file = std::move(cert_file);
+                config.key_file = std::move(key_file);
+                config.ca_files.clear();
+            });
     }
 
     void LoadCerts(std::string cert_file, std::string key_file,
                    std::string ca_file)
     {
-        std::lock_guard<std::mutex> lock(tls_config_mutex_);
-        auto config = core_->GetTlsConfig();
-        config.cert_file = std::move(cert_file);
-        config.key_file = std::move(key_file);
-        config.ca_files.clear();
-        if (!ca_file.empty())
-        {
-            config.ca_files.push_back(std::move(ca_file));
-        }
-        core_->SetTlsConfig(config);
+        core_->UpdateTlsConfig(
+            [cert_file = std::move(cert_file), key_file = std::move(key_file),
+             ca_file = std::move(ca_file)](TlsConfig& config) mutable {
+                config.cert_file = std::move(cert_file);
+                config.key_file = std::move(key_file);
+                config.ca_files.clear();
+                if (!ca_file.empty())
+                {
+                    config.ca_files.push_back(std::move(ca_file));
+                }
+            });
     }
 
     void LoadCerts(std::string cert_file, std::string key_file,
                    std::vector<std::string> ca_files)
     {
-        std::lock_guard<std::mutex> lock(tls_config_mutex_);
-        auto config = core_->GetTlsConfig();
-        config.cert_file = std::move(cert_file);
-        config.key_file = std::move(key_file);
-        config.ca_files = std::move(ca_files);
-        core_->SetTlsConfig(config);
+        core_->UpdateTlsConfig(
+            [cert_file = std::move(cert_file), key_file = std::move(key_file),
+             ca_files = std::move(ca_files)](TlsConfig& config) mutable {
+                config.cert_file = std::move(cert_file);
+                config.key_file = std::move(key_file);
+                config.ca_files = std::move(ca_files);
+            });
     }
 
     void SetVerifyMode(TlsVerifyMode mode)
     {
-        std::lock_guard<std::mutex> lock(tls_config_mutex_);
-        auto config = core_->GetTlsConfig();
-        config.verify_mode = mode;
-        core_->SetTlsConfig(config);
+        core_->UpdateTlsConfig([mode](TlsConfig& config) {
+            config.verify_mode = mode;
+        });
     }
 
     void SetServerName(std::string server_name)
     {
-        std::lock_guard<std::mutex> lock(tls_config_mutex_);
-        auto config = core_->GetTlsConfig();
-        config.server_name = std::move(server_name);
-        core_->SetTlsConfig(config);
+        core_->UpdateTlsConfig(
+            [server_name = std::move(server_name)](TlsConfig& config) mutable {
+                config.server_name = std::move(server_name);
+            });
     }
 
     void SetAlpnProtocols(std::vector<std::string> protocols)
     {
-        std::lock_guard<std::mutex> lock(tls_config_mutex_);
-        auto config = core_->GetTlsConfig();
-        config.alpn_protocols = std::move(protocols);
-        core_->SetTlsConfig(config);
+        core_->UpdateTlsConfig(
+            [protocols = std::move(protocols)](TlsConfig& config) mutable {
+                config.alpn_protocols = std::move(protocols);
+            });
     }
 
     // TLS 握手超时（毫秒），0 表示不设超时；默认 kDefaultTlsHandshakeTimeoutMs。
     void SetTlsHandshakeTimeout(std::uint32_t timeout_ms)
     {
-        std::lock_guard<std::mutex> lock(tls_config_mutex_);
-        auto config = core_->GetTlsConfig();
-        config.handshake_timeout_ms = timeout_ms;
-        core_->SetTlsConfig(config);
+        core_->UpdateTlsConfig([timeout_ms](TlsConfig& config) {
+            config.handshake_timeout_ms = timeout_ms;
+        });
     }
 
     void SetOnConnected(OnConnectedCallback callback)
@@ -532,7 +532,7 @@ public:
     }
 
     // 固定长度消息头模式（与 delimiter/match 条件互斥）。具体类型的 parser 收到
-    // 完整 header 并填充 HeaderT、返回还需接收的 body 字节数（<=0 按协议错误）；
+    // 完整 header 并填充 HeaderT、返回还需接收的 body 字节数（<0 按协议错误，0 表示无 body）；
     // 整帧收齐后 OnData 仍收到整包 frame/len；回调内可用
     // netfw::GetCurrentFrameHeader<HeaderT>() 取到同一份已解析 HeaderT。
     template <typename HeaderT, typename HeaderParser>
@@ -607,7 +607,6 @@ public:
 
 private:
     std::shared_ptr<Core> core_;
-    mutable std::mutex tls_config_mutex_;
 };
 
 } // namespace netfw

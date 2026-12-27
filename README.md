@@ -376,7 +376,7 @@ struct MyHeader
 auto parse_header = [](const char* raw, MyHeader& h) -> std::int32_t {
     // raw 指向已收齐的 header_size 字节；这里解析一次并填 h
     h.body_size = ...;
-    return h.body_size; // 还需要接收的字节数（不含 header）；<=0 按协议错误关闭
+    return h.body_size; // 还需要接收的字节数（不含 header）；<0 按协议错误关闭，0 表示无 body
 };
 
 client.SetLengthPrefixed<MyHeader>(4, parse_header); // staged，下一次 Start 生效
@@ -391,10 +391,10 @@ client.SetOnData([&client](const std::uint8_t* frame, std::size_t len) -> std::i
 });
 ```
 
-- `SetLengthPrefixed<HeaderT>(header_size, parser)` 直接保存具体 `HeaderParser` 模板类型（lambda、函数指针或 `std::function` 均可），不要求 `std::function`；codec 不使用虚函数，只用静态 thunk 函数指针做类型擦除。`LengthPrefixedCodec`、`MakeLengthPrefixedCodec`、HeaderT 类型令牌与回调上下文已拆到独立的 `detail/length_prefixed_codec.hpp`。codec 描述符与具体 `HeaderParser` 存储合并为同一次 shared 分配（alias `shared_ptr`，不再嵌套 `shared_ptr<const void>`）；每条连接的 `HeaderT` 状态由 codec 的 make/delete thunk 配合 `std::unique_ptr<void, void(*)(void*)>` 独占管理，省去逐连接的控制块。外层 `LengthPrefixedCodecPtr` 仍为 `shared_ptr`，因为配置快照和多个 Session 确实共享同一个不可变 codec；每帧热路径只读普通字段，不做引用计数操作。parser 必须是 const 可调用且结果可转换为 `std::int32_t`，签名为 `(const char*, HeaderT&)`。框架只在完整 header 到齐时调用它一次：parser 填连接私有的 `HeaderT` 并返回“后续还需要接收的字节数”。该值必须 `>0`；`<=0`、抛异常、`header_size + 返回值 > INT32_MAX` 或超过 `SetMaxReadBufferBytes` 都以 `fault` 关闭连接，且不调用 `OnData`。
-- header 和 body 分别通过 `asio::async_read(..., asio::transfer_exactly(header_size))` 和 `asio::async_read(..., asio::transfer_exactly(body_size))` 精确读取，支持分片到达且不会越过帧边界多读；body 收齐后才调用一次 `OnData(frame, len)`，`frame` 从 header 起、`len = header_size + 返回值`，并须返回等长的消费计数。读流程为 `DoLengthPrefixedHeaderRead()` → `HandleHeaderRead` 解析 header 得到 body_size → `DoLengthPrefixedBodyRead(body_size)` → `HandleBodyRead` → 整帧 `OnData` → `ContinueReading()`；不额外保存整帧长度状态。
+- `SetLengthPrefixed<HeaderT>(header_size, parser)` 直接保存具体 `HeaderParser` 模板类型（lambda、函数指针或 `std::function` 均可），不要求 `std::function`；codec 不使用虚函数，只用静态 thunk 函数指针做类型擦除。`LengthPrefixedCodec`、`MakeLengthPrefixedCodec`、HeaderT 类型令牌与回调上下文已拆到独立的 `detail/length_prefixed_codec.hpp`。codec 描述符与具体 `HeaderParser` 存储合并为同一次 shared 分配（alias `shared_ptr`，不再嵌套 `shared_ptr<const void>`）；每条连接的 `HeaderT` 状态由 codec 的 make/delete thunk 配合 `std::unique_ptr<void, void(*)(void*)>` 独占管理，省去逐连接的控制块。外层 `LengthPrefixedCodecPtr` 仍为 `shared_ptr`，因为配置快照和多个 Session 确实共享同一个不可变 codec；每帧热路径只读普通字段，不做引用计数操作。parser 必须是 const 可调用且结果可转换为 `std::int32_t`，签名为 `(const char*, HeaderT&)`。框架只在完整 header 到齐时调用它一次：parser 填连接私有的 `HeaderT` 并返回“后续还需要接收的字节数”。返回 `<0`、抛异常、`header_size + 返回值 > INT32_MAX` 或超过 `SetMaxReadBufferBytes` 都以 `fault` 关闭连接，且不调用 `OnData`；返回 `0` 表示无 body，头部即完整帧，不再接收 body 部分，直接以 `header_size` 字节交付 `OnData`。
+- header 和 body 分别通过 `asio::async_read(..., asio::transfer_exactly(header_size))` 和 `asio::async_read(..., asio::transfer_exactly(body_size))` 精确读取，支持分片到达且不会越过帧边界多读；body 收齐后才调用一次 `OnData(frame, len)`，`frame` 从 header 起、`len = header_size + 返回值`，并须返回等长的消费计数。读流程为 `DoLengthPrefixedHeaderRead()` → `HandleHeaderRead` 解析 header 得到 body_size（`== 0` 时不读 body，直接交付头部并 `ContinueReading()`）→ `DoLengthPrefixedBodyRead(body_size)` → `HandleBodyRead` → 整帧 `OnData` → `ContinueReading()`；不额外保存整帧长度状态。
 - 在 `OnData` 回调内通过 `netfw::GetCurrentFrameHeader<HeaderT>()` 取得解析好的连接私有 `HeaderT`，不依赖 session/client 对象：它读取当前线程正在执行的 `OnData` 回调上下文。只有固定头模式、处于 `OnData` 回调期间且模板类型与 `SetLengthPrefixed<HeaderT>` 一致时返回指针（同一份解析结果，没有二次解析）；流模式、包模式、回调外或类型不匹配一律返回 `nullptr`。指针是借用，仅本次回调有效；嵌套回调时返回最内层当前帧的 HeaderT。 流/包模式不使用该上下文：`DeliverBuffered` 保持原签名，回调投递时不构造 Header 作用域、不写线程局部。
-- 固定头模式的 `SetReadTimeout` 只在 `HandleBodyRead` 成功收到完整一帧（完整 body）后重置一次，从该时刻起计时下一帧的 header + body；`HandleHeaderRead` 不重置。`asio::transfer_exactly` 只在整段完成后回调，分片到达不会逐块重置；首次完整帧完成前不会启动该计时，之后每帧需在 timeout 内完整到达。流/包模式仍按每次读到有效字节重置。`SetMaxReadBufferBytes` 同时作为整帧上限；`SetShrinkPolicy` 在流、包、固定头三种模式都生效。
+- 固定头模式的 `SetReadTimeout` 只在完整一帧交付后重置一次：有 body 时在 `HandleBodyRead` 成功收到完整 body 后重置，无 body（返回 `0`）时头部本身即完整帧，在 `HandleHeaderRead` 交付后重置；从该时刻起计时下一帧的 header + body。`asio::transfer_exactly` 只在整段完成后回调，分片到达不会逐块重置；首次完整帧完成前不会启动该计时，之后每帧需在 timeout 内完整到达。流/包模式仍按每次读到有效字节重置。`SetMaxReadBufferBytes` 同时作为整帧上限；`SetShrinkPolicy` 在流、包、固定头三种模式都生效。
 - 三种读模式互斥：`SetDelimiter` / `SetMatchCondition` / `ClearMatchCondition` 会退出固定头模式，`SetLengthPrefixed` 会清除 delimiter/match 条件；`ClearLengthPrefixed` 或 `header_size <= 0` 回退到流模式（要清除已配置的 parser 请调用 `ClearLengthPrefixed`）。
 - `ReadComponent` 内部用 `std::atomic<ReadMode>` 表示三种状态，`netfw::ReadMode { Stream, Packet, LengthPrefixed }`，不再使用 `packet_mode_` 布尔值。Session 可调用 `GetReadMode()`；`IsPacketMode()` 仅对 `Packet` 为真，`IsLengthPrefixedMode()` 仅对 `LengthPrefixed` 为真。
 - 跨模式示例 [length_prefixed_packet_demo.cpp](<./examples/length_prefixed_packet_demo.cpp>)：客户端使用固定头模式，服务端使用自定义 `SetMatchCondition` 的包模式（match condition 在 `MatchDemoFrame` 内把 `BuffersConstIter` 转为 `const char* + size` 直接处理边界），同一个 `[type:1][flags:1][body_size:2 BE] + body` 协议两端都能按完整帧交付。它覆盖头拆分、两帧粘包、body 内含换行/NUL 和回显验证；构建目标是 `netfw_length_prefixed_packet_demo`，也作为同名 CTest 运行。
@@ -453,7 +453,7 @@ std::string negotiated = client.GetNegotiatedProtocol();
 
 - `TlsVerifyMode::None / Peer / PeerFailIfNoCert`；`PeerFailIfNoCert` 在服务端会同时设置 `verify_fail_if_no_peer_cert`，用于强制 mTLS。
 - 客户端默认 `Peer`，必须提供可信 CA（测试中为 `ca.crt`）才能连接自签证书测试服务；不要在生产使用 `None`。
-- 服务端默认 `None`；未调用 `LoadCerts` 直接 `Start` 会失败并返回 `Failed`。
+- 服务端默认 `PeerFailIfNoCert`（强制 mTLS：对端必须出示经 CA 校验的证书）；单向 TLS 时显式 `SetVerifyMode(TlsVerifyMode::None)`。未调用 `LoadCerts` 直接 `Start` 会失败并返回 `Failed`。
 - `LoadCerts(cert, key, ca_files)` 支持传入 `std::vector<std::string>` 加载多个 CA 文件（例如 `{"ca-a.crt", "ca-b.crt"}`）；服务端会把所有 CA 加入信任库并合并到 CertificateRequest 的 CA 名单。原有单个 `std::string` 和两参数用法保持兼容。
 - SNI 与主机名校验使用 `SetServerName`（为空时使用连接 host）；ALPN 由服务端偏好优先选择，没有交集时按 OpenSSL `NOACK` 完成握手，`GetNegotiatedProtocol()` 为空。协商结果在握手成功时于 strand 上缓存，getter 可跨线程安全调用。
 - `TLS 1.3` 注意：若服务端因缺少客户端证书拒绝 mTLS，客户端可能在发送完自己的 Finished 后就回调 `OnConnected`，随后收到 alert 并回调 `OnDisconnected`；服务端绝不会对该连接触发 `OnTlsHandshake(成功)` 或 `OnConnect`。要求客户端在服务端拒绝后绝不能先报告成功时，应在应用协议层增加服务端确认。

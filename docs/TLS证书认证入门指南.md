@@ -222,10 +222,11 @@ pool.Start();
 
 netfw::TcpsServer server(pool);
 
-// cert_file 与 key_file 必须同时提供；ca_file 留空，因为服务端不验证客户端
+// cert_file 与 key_file 必须同时提供；ca_file 留空，因为服务端不验证客户端。
+// 服务端默认是 PeerFailIfNoCert（强制 mTLS），单向 TLS 必须显式改回 None。
 server.LoadCerts("netfw/tests/certs/server.crt",
                  "netfw/tests/certs/server.key");
-server.SetVerifyMode(netfw::TlsVerifyMode::None); // 服务端默认值，可显式写出
+server.SetVerifyMode(netfw::TlsVerifyMode::None); // 显式关闭客户端证书校验
 
 // 示例：简单回显
 server.SetOnData([](const netfw::TcpsServer::SessionPtr& session,

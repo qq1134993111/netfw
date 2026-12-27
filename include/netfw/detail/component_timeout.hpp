@@ -17,12 +17,19 @@ class TimeoutComponent
 {
 public:
     // 0 表示关闭接收空闲超时。
-    void SetReadTimeout(std::uint32_t timeout_ms) noexcept
+    // 运行中设置时立即重新计时：连接已可读则从此刻起算新的空闲窗口，
+    // 而不是等下一次读到数据才生效。
+    void SetReadTimeout(std::uint32_t timeout_ms)
     {
         timeout_ms_ = timeout_ms;
         if (timeout_ms_ == 0)
         {
             CancelReadTimeout();
+            return;
+        }
+        if (static_cast<Derived*>(this)->IsReadable())
+        {
+            ResetReadTimeout();
         }
     }
 

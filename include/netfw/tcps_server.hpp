@@ -12,7 +12,6 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -58,6 +57,17 @@ public:
     TcpsServer(const TcpsServer&) = delete;
     TcpsServer& operator=(const TcpsServer&) = delete;
 
+    // SocketConfigComponent setter hook：运行中改选项时同步到 Core 的
+    // active 快照，后续接受的会话无需重启即可使用新选项；已接受会话
+    // 由其 Session 级 setter 单独管理，不受 Server 级变更影响。
+    void OnSocketOptionsChanged()
+    {
+        if (core_)
+        {
+            core_->SetSocketOptions(this->SnapshotSocketOptions());
+        }
+    }
+
     void SetLogger(LoggerCallback logger)
     {
         core_->SetLogger(std::move(logger));
@@ -76,57 +86,72 @@ public:
 
     void LoadCerts(std::string cert_file, std::string key_file)
     {
-        std::lock_guard<std::mutex> lock(tls_config_mutex_);
-        tls_config_.cert_file = std::move(cert_file);
-        tls_config_.key_file = std::move(key_file);
-        tls_config_.ca_files.clear();
+        core_->UpdateTlsConfig(
+            [cert_file = std::move(cert_file), key_file = std::move(key_file)](
+                TlsConfig& config) mutable {
+                config.cert_file = std::move(cert_file);
+                config.key_file = std::move(key_file);
+                config.ca_files.clear();
+            });
     }
 
     void LoadCerts(std::string cert_file, std::string key_file,
                    std::string ca_file)
     {
-        std::lock_guard<std::mutex> lock(tls_config_mutex_);
-        tls_config_.cert_file = std::move(cert_file);
-        tls_config_.key_file = std::move(key_file);
-        tls_config_.ca_files.clear();
-        if (!ca_file.empty())
-        {
-            tls_config_.ca_files.push_back(std::move(ca_file));
-        }
+        core_->UpdateTlsConfig(
+            [cert_file = std::move(cert_file), key_file = std::move(key_file),
+             ca_file = std::move(ca_file)](TlsConfig& config) mutable {
+                config.cert_file = std::move(cert_file);
+                config.key_file = std::move(key_file);
+                config.ca_files.clear();
+                if (!ca_file.empty())
+                {
+                    config.ca_files.push_back(std::move(ca_file));
+                }
+            });
     }
 
     void LoadCerts(std::string cert_file, std::string key_file,
                    std::vector<std::string> ca_files)
     {
-        std::lock_guard<std::mutex> lock(tls_config_mutex_);
-        tls_config_.cert_file = std::move(cert_file);
-        tls_config_.key_file = std::move(key_file);
-        tls_config_.ca_files = std::move(ca_files);
+        core_->UpdateTlsConfig(
+            [cert_file = std::move(cert_file), key_file = std::move(key_file),
+             ca_files = std::move(ca_files)](TlsConfig& config) mutable {
+                config.cert_file = std::move(cert_file);
+                config.key_file = std::move(key_file);
+                config.ca_files = std::move(ca_files);
+            });
     }
 
     void SetVerifyMode(TlsVerifyMode mode)
     {
-        std::lock_guard<std::mutex> lock(tls_config_mutex_);
-        tls_config_.verify_mode = mode;
+        core_->UpdateTlsConfig([mode](TlsConfig& config) {
+            config.verify_mode = mode;
+        });
     }
 
     void SetServerName(std::string server_name)
     {
-        std::lock_guard<std::mutex> lock(tls_config_mutex_);
-        tls_config_.server_name = std::move(server_name);
+        core_->UpdateTlsConfig(
+            [server_name = std::move(server_name)](TlsConfig& config) mutable {
+                config.server_name = std::move(server_name);
+            });
     }
 
     void SetAlpnProtocols(std::vector<std::string> protocols)
     {
-        std::lock_guard<std::mutex> lock(tls_config_mutex_);
-        tls_config_.alpn_protocols = std::move(protocols);
+        core_->UpdateTlsConfig(
+            [protocols = std::move(protocols)](TlsConfig& config) mutable {
+                config.alpn_protocols = std::move(protocols);
+            });
     }
 
     // TLS 握手超时（毫秒），0 表示不设超时；默认 kDefaultTlsHandshakeTimeoutMs。
     void SetTlsHandshakeTimeout(std::uint32_t timeout_ms)
     {
-        std::lock_guard<std::mutex> lock(tls_config_mutex_);
-        tls_config_.handshake_timeout_ms = timeout_ms;
+        core_->UpdateTlsConfig([timeout_ms](TlsConfig& config) {
+            config.handshake_timeout_ms = timeout_ms;
+        });
     }
 
     void SetOnAccept(OnAcceptCallback callback)
@@ -175,7 +200,7 @@ public:
     }
 
     // 固定长度消息头模式（与 delimiter/match 条件互斥），对所有新会话生效。
-    // 具体类型的 parser 填入 header 并返回还需接收的 body 字节数（<=0 为协议错误）；
+    // 具体类型的 parser 填入 header 并返回还需接收的 body 字节数（<0 为协议错误，0 表示无 body）；
     // 完整帧交付的 OnData 仍收整包，回调内可用 netfw::GetCurrentFrameHeader<HeaderT>() 取 HeaderT。
     template <typename HeaderT, typename HeaderParser>
     void SetLengthPrefixed(std::int32_t header_size, HeaderParser&& header_parser)
@@ -190,11 +215,9 @@ public:
 
     LifecycleResult Start(const std::string& host, std::uint16_t port, bool wait = true)
     {
+        // TLS 配置已由各 setter 直接 dispatch 到 Core 的 accept strand，
+        // 与 socket 选项一样投递顺序即生效顺序，无需再做一次拷贝同步。
         core_->SetSocketOptions(this->SnapshotSocketOptions());
-        {
-            std::lock_guard<std::mutex> lock(tls_config_mutex_);
-            core_->SetTlsConfig(tls_config_);
-        }
         return core_->Start(host, port, wait);
     }
 
@@ -283,8 +306,6 @@ public:
 
 private:
     std::shared_ptr<detail::ServerCore<Session>> core_;
-    mutable std::mutex tls_config_mutex_;
-    TlsConfig tls_config_;
 };
 
 } // namespace netfw

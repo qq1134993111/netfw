@@ -51,6 +51,17 @@ public:
     TcpServer(const TcpServer&) = delete;
     TcpServer& operator=(const TcpServer&) = delete;
 
+    // SocketConfigComponent setter hook：运行中改选项时同步到 Core 的
+    // active 快照，后续接受的会话无需重启即可使用新选项；已接受会话
+    // 由其 Session 级 setter 单独管理，不受 Server 级变更影响。
+    void OnSocketOptionsChanged()
+    {
+        if (core_)
+        {
+            core_->SetSocketOptions(this->SnapshotSocketOptions());
+        }
+    }
+
     void SetLogger(LoggerCallback logger)
     {
         core_->SetLogger(std::move(logger));
@@ -115,7 +126,7 @@ public:
     }
 
     // 固定长度消息头模式（与 delimiter/match 条件互斥），对所有新会话生效。
-    // 具体类型的 parser 填入 header 并返回还需接收的 body 字节数（<=0 为协议错误）；
+    // 具体类型的 parser 填入 header 并返回还需接收的 body 字节数（<0 为协议错误，0 表示无 body）；
     // 完整帧交付的 OnData 仍收整包，回调内可用 netfw::GetCurrentFrameHeader<HeaderT>() 取 HeaderT。
     template <typename HeaderT, typename HeaderParser>
     void SetLengthPrefixed(std::int32_t header_size, HeaderParser&& header_parser)

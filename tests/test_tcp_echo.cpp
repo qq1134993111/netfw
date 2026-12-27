@@ -348,8 +348,10 @@ void TestSessionSocketOptions()
         {
             connected_no_delay.store(option.value());
         }
-        // 在 OnConnected 中再次修改，读循环开始前应再次应用。
-        session->SetSocketNoDelay(false);
+        // Session 选项只在 OnConnect 返回后统一应用一次：此处读到的是
+        // OnAccept 设置 true 之前的值（默认 false），改回 true 后读循环
+        // 启动前应生效，OnData 时应读到 true。
+        session->SetSocketNoDelay(true);
     });
     server.SetOnData([&](const netfw::TcpServer::SessionPtr& session,
                          const std::uint8_t* data, std::size_t len) -> std::int32_t {
@@ -384,9 +386,140 @@ void TestSessionSocketOptions()
               return received == "opts";
           })(), 2000));
     CHECK(option_errors == 0);
-    CHECK(connected_no_delay.load());
-    CHECK(!data_no_delay.load());
+    CHECK(!connected_no_delay.load());
+    CHECK(data_no_delay.load());
     CHECK(session_read_chunk.load() == 16384);
+
+    CHECK(client.Stop(true) == netfw::LifecycleResult::Ok);
+    CHECK(server.Stop(true) == netfw::LifecycleResult::Ok);
+    pool.Stop();
+    pool.Join();
+}
+
+// 服务端运行中调用 SetSocketNoDelay：OnSocketOptionsChanged 应把最新快照
+// 同步到 Core 的 active 配置，后续新会话无需重启即可读到新值（OnData 时
+// 已过 OnConnect 后的统一应用）。先验证启动前默认值，再改一次验证新会话。
+void TestServerRuntimeSocketOptions()
+{
+    netfw::IoContextPool pool(3);
+    CHECK(pool.Start());
+
+    std::atomic<int> option_errors{0};
+    std::atomic<bool> data_no_delay{true};
+    std::mutex recv_mutex;
+    std::string received;
+
+    netfw::TcpServer server(pool);
+    server.SetOnData([&](const netfw::TcpServer::SessionPtr& session,
+                         const std::uint8_t* data, std::size_t len) -> std::int32_t {
+        netfw::ErrorCode ec;
+        netfw::asio::ip::tcp::no_delay option(true);
+        session->Stream().lowest_layer().get_option(option, ec);
+        if (ec)
+        {
+            ++option_errors;
+        }
+        else
+        {
+            data_no_delay.store(option.value());
+        }
+        session->Send(data, len);
+        return static_cast<std::int32_t>(len);
+    });
+    CHECK(server.Start("127.0.0.1", 0, true) == netfw::LifecycleResult::Ok);
+
+    auto echo_once = [&](const std::string& payload) {
+        netfw::TcpClient client(pool);
+        client.SetOnData([&](const std::uint8_t* data, std::size_t len) -> std::int32_t {
+            std::lock_guard<std::mutex> lock(recv_mutex);
+            received.append(reinterpret_cast<const char*>(data), len);
+            return static_cast<std::int32_t>(len);
+        });
+        CHECK(client.Start("127.0.0.1", server.GetPort(), true) ==
+              netfw::LifecycleResult::Ok);
+        CHECK(client.Send(payload) == static_cast<int>(netfw::SendResult::Ok));
+        CHECK(WAIT_FOR(([&] {
+                    std::lock_guard<std::mutex> lock(recv_mutex);
+                    return received.find(payload) != std::string::npos;
+                })(), 2000));
+        CHECK(client.Stop(true) == netfw::LifecycleResult::Ok);
+    };
+
+    echo_once("before");
+    CHECK(option_errors == 0);
+    CHECK(!data_no_delay.load());
+
+    // 运行中改选项：不重启，后续新会话应读到 true。
+    server.SetSocketNoDelay(true);
+    {
+        std::lock_guard<std::mutex> lock(recv_mutex);
+        received.clear();
+    }
+    data_no_delay.store(false);
+    echo_once("after");
+    CHECK(option_errors == 0);
+    CHECK(data_no_delay.load());
+
+    CHECK(server.Stop(true) == netfw::LifecycleResult::Ok);
+    pool.Stop();
+    pool.Join();
+}
+
+// SocketConfigComponent 去锁后：多个线程并发写不同字段，快照应同时保留
+// 全部字段（CAS 循环一次写完，不丢更新）。最后再定一次 no_delay 后 Start，
+// OnData 应读到 true。
+void TestSocketOptionsConcurrentSetters()
+{
+    netfw::IoContextPool pool(2);
+    CHECK(pool.Start());
+
+    netfw::TcpServer server(pool);
+    std::vector<std::thread> writers;
+    writers.emplace_back([&] {
+        for (int i = 0; i < 200; ++i)
+        {
+            server.SetSocketNoDelay(i % 2 == 0);
+        }
+    });
+    writers.emplace_back([&] {
+        for (int i = 0; i < 200; ++i)
+        {
+            server.SetSocketKeepAlive(true, 5, 2, 3);
+        }
+    });
+    writers.emplace_back([&] {
+        for (int i = 0; i < 200; ++i)
+        {
+            server.SetSocketRecvBufSize(16384);
+            server.SetSocketReuseAddr(true);
+        }
+    });
+    for (auto& thread : writers)
+    {
+        thread.join();
+    }
+    server.SetSocketNoDelay(true);
+
+    std::atomic<int> data_no_delay{-1};
+    server.SetOnData([&](const netfw::TcpServer::SessionPtr& session,
+                         const std::uint8_t*, std::size_t len) -> std::int32_t {
+        netfw::ErrorCode ec;
+        netfw::asio::ip::tcp::no_delay option(false);
+        session->Stream().lowest_layer().get_option(option, ec);
+        if (!ec)
+        {
+            data_no_delay.store(option.value() ? 1 : 0);
+        }
+        return static_cast<std::int32_t>(len);
+    });
+    CHECK(server.Start("127.0.0.1", 0, true) == netfw::LifecycleResult::Ok);
+
+    netfw::TcpClient client(pool);
+    CHECK(client.Start("127.0.0.1", server.GetPort(), true) ==
+          netfw::LifecycleResult::Ok);
+    CHECK(client.Send("x") == static_cast<int>(netfw::SendResult::Ok));
+    CHECK(WAIT_FOR(data_no_delay.load() != -1, 3000));
+    CHECK(data_no_delay.load() == 1);
 
     CHECK(client.Stop(true) == netfw::LifecycleResult::Ok);
     CHECK(server.Stop(true) == netfw::LifecycleResult::Ok);
@@ -403,5 +536,7 @@ int main()
         TestCallbackSnapshotSemantics();
         TestSessionCallbackOverrides();
         TestSessionSocketOptions();
+        TestServerRuntimeSocketOptions();
+        TestSocketOptionsConcurrentSetters();
     });
 }

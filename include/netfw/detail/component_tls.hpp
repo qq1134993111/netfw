@@ -28,6 +28,8 @@ struct TlsConfig
     std::string key_file;
     std::vector<std::string> ca_files;
     std::string server_name;
+    // 结构体默认值；ClientCore 构造时覆盖为 Peer，ServerCore 构造时
+    // 覆盖为 PeerFailIfNoCert，门面 SetVerifyMode 可再显式改写。
     TlsVerifyMode verify_mode = TlsVerifyMode::None;
     std::vector<std::string> alpn_protocols;
     std::uint32_t handshake_timeout_ms = kDefaultTlsHandshakeTimeoutMs;
@@ -150,7 +152,12 @@ inline std::shared_ptr<TlsContextBundle> BuildTlsContext(const TlsConfig& config
         {
             // 让服务端在 CertificateRequest 中提供可接受的 CA 名称，
             // 便于持有对应客户端证书的对端自动选择证书。
+            // 所有权：SSL_CTX_set_client_CA_list 是 set0 语义（别名
+            // SSL_CTX_set0_CA_list），调用后 STACK 的所有权转移给 SSL_CTX，
+            // 由 SSL_CTX_free 释放，调用者不要再 pop_free，否则 double-free；
+            // 只有未传给 SSL_CTX 的空 STACK 才需要在这里释放。
             STACK_OF(X509_NAME)* names = sk_X509_NAME_new_null();
+            bool names_owned_by_ctx = false;
             if (names != nullptr)
             {
                 for (const auto& ca_file : config.ca_files)
@@ -164,11 +171,12 @@ inline std::shared_ptr<TlsContextBundle> BuildTlsContext(const TlsConfig& config
                 if (sk_X509_NAME_num(names) > 0)
                 {
                     SSL_CTX_set_client_CA_list(context.native_handle(), names);
+                    names_owned_by_ctx = true;
                 }
-                else
-                {
-                    sk_X509_NAME_pop_free(names, X509_NAME_free);
-                }
+            }
+            if (names != nullptr && !names_owned_by_ctx)
+            {
+                sk_X509_NAME_pop_free(names, X509_NAME_free);
             }
         }
     }

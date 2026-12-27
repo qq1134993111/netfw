@@ -55,6 +55,10 @@ public:
           pool_(pool),
           log_sink_(std::make_shared<LogSink>())
     {
+        // 服务端默认强制 mTLS：对端必须出示证书且通过 CA 校验。
+        // 与 ClientCore 构造时把默认设为 Peer 对称；需要单向 TLS 时
+        // 显式 SetVerifyMode(TlsVerifyMode::None) 即可。
+        tls_config_.verify_mode = TlsVerifyMode::PeerFailIfNoCert;
     }
 
     ~ServerCore()
@@ -76,42 +80,53 @@ public:
 
     void SetOnAccept(OnAcceptCallback callback)
     {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        callbacks_.on_accept = std::move(callback);
+        DispatchConfigToAcceptStrand(
+            [callback = std::move(callback)](ServerCore& self) mutable {
+                self.callbacks_.on_accept = std::move(callback);
+            });
     }
 
     void SetOnTlsHandshake(OnTlsHandshakeCallback callback)
     {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        callbacks_.on_tls_handshake = std::move(callback);
+        DispatchConfigToAcceptStrand(
+            [callback = std::move(callback)](ServerCore& self) mutable {
+                self.callbacks_.on_tls_handshake = std::move(callback);
+            });
     }
 
     void SetOnConnect(OnConnectCallback callback)
     {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        callbacks_.on_connect = std::move(callback);
+        DispatchConfigToAcceptStrand(
+            [callback = std::move(callback)](ServerCore& self) mutable {
+                self.callbacks_.on_connect = std::move(callback);
+            });
     }
 
     void SetOnClose(OnCloseCallback callback)
     {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        callbacks_.on_close = std::move(callback);
+        DispatchConfigToAcceptStrand(
+            [callback = std::move(callback)](ServerCore& self) mutable {
+                self.callbacks_.on_close = std::move(callback);
+            });
     }
 
     void SetOnData(OnDataCallback callback)
     {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        callbacks_.on_data = std::move(callback);
+        DispatchConfigToAcceptStrand(
+            [callback = std::move(callback)](ServerCore& self) mutable {
+                self.callbacks_.on_data = std::move(callback);
+            });
     }
 
     void SetSocketOptions(const SocketOptions& options)
     {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        socket_options_ = options;
-        // 运行期更新后立即同步 active 快照，使后续接受的会话无需重启即可
-        // 使用最新 Server 级 Socket 选项。已接受的会话由其 Session 级 setter
-        // 单独管理，不受 Server 级变更影响。
-        active_socket_options_ = options;
+        // dispatch 到 accept strand 写 staged 与 active 快照：运行期更新后
+        // 后续接受的会话无需重启即可使用最新 Server 级 Socket 选项。
+        // 已接受的会话由其 Session 级 setter 单独管理，不受 Server 级变更影响。
+        DispatchConfigToAcceptStrand([options](ServerCore& self) {
+            self.socket_options_ = options;
+            self.active_socket_options_ = options;
+        });
     }
 
     // 并发会话上限；0 表示不限制，默认 kDefaultMaxSessions。
@@ -128,24 +143,39 @@ public:
 
     void SetTlsConfig(const TlsConfig& config)
     {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        tls_config_ = config;
+        DispatchConfigToAcceptStrand([config](ServerCore& self) {
+            self.tls_config_ = config;
+        });
+    }
+
+    // 在 accept strand 上对 TLS 配置做一次读改写，避免门面层拆成多次投递
+    // 时被其它线程的修改覆盖。fn 签名 void(TlsConfig&)。
+    template <typename Fn>
+    void UpdateTlsConfig(Fn&& fn)
+    {
+        DispatchConfigToAcceptStrand(
+            [fn = std::forward<Fn>(fn)](ServerCore& self) mutable {
+                fn(self.tls_config_);
+            });
     }
 
     // 服务端级包模式配置（staged）：Start 时快照，新接受的会话在 OnAccept
     // 之前套用；OnAccept/OnConnect 中仍可按会话覆盖。
     void SetMatchCondition(BuffersMatchCondition condition)
     {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        match_condition_ = std::move(condition);
-        length_prefixed_codec_.reset();
+        DispatchConfigToAcceptStrand(
+            [condition = std::move(condition)](ServerCore& self) mutable {
+                self.match_condition_ = std::move(condition);
+                self.length_prefixed_codec_.reset();
+            });
     }
 
     void ClearMatchCondition()
     {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        match_condition_ = nullptr;
-        length_prefixed_codec_.reset();
+        DispatchConfigToAcceptStrand([](ServerCore& self) {
+            self.match_condition_ = nullptr;
+            self.length_prefixed_codec_.reset();
+        });
     }
 
     // 固定长度头模式的服务端级默认配置（staged）：Start 时快照，新接受的
@@ -160,16 +190,18 @@ public:
         }
         auto codec = MakeLengthPrefixedCodec<HeaderT>(
             static_cast<std::size_t>(header_size), std::forward<HeaderParser>(header_parser));
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        match_condition_ = nullptr;
-        length_prefixed_codec_ = std::move(codec);
+        DispatchConfigToAcceptStrand([codec](ServerCore& self) {
+            self.match_condition_ = nullptr;
+            self.length_prefixed_codec_ = codec;
+        });
     }
 
     void ClearLengthPrefixed()
     {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        match_condition_ = nullptr;
-        length_prefixed_codec_.reset();
+        DispatchConfigToAcceptStrand([](ServerCore& self) {
+            self.match_condition_ = nullptr;
+            self.length_prefixed_codec_.reset();
+        });
     }
 
     void SetDelimiter(std::string delimiter)
@@ -589,6 +621,18 @@ private:
         return hooks;
     }
 
+    // 配置 setter 的统一写入口：已在 accept strand 上时立即执行，否则入队。
+    // staged 配置（socket_options_/tls_config_/callbacks_/match_condition_
+    // 与 length_prefixed_codec_）的写只在此 strand 上发生，BeginStart 等
+    // strand 上的读不再需要锁。捕获 shared_ptr 保证 Core 在任务执行前不被销毁。
+    template <typename Fn>
+    void DispatchConfigToAcceptStrand(Fn&& fn)
+    {
+        auto self = this->shared_from_this();
+        DispatchToStrand(this->AcceptStrand(),
+                         [self, fn = std::forward<Fn>(fn)]() mutable { fn(*self); });
+    }
+
     void BeginStart(std::uint64_t generation, std::string host, std::uint16_t port)
     {
         if (generation != lifecycle_.GetGeneration() ||
@@ -596,17 +640,13 @@ private:
         {
             return;
         }
-        SocketOptions socket_options;
-        TlsConfig tls_config;
-        {
-            std::lock_guard<std::mutex> lock(config_mutex_);
-            socket_options = socket_options_;
-            tls_config = tls_config_;
-            active_socket_options_ = socket_options_;
-            active_callbacks_ = callbacks_;
-            active_match_condition_ = match_condition_;
-            active_length_prefixed_codec_ = length_prefixed_codec_;
-        }
+        // 本函数运行在 accept strand 上，staged 配置的写也只在此 strand 上发生。
+        const SocketOptions socket_options = socket_options_;
+        const TlsConfig tls_config = tls_config_;
+        active_socket_options_ = socket_options_;
+        active_callbacks_ = callbacks_;
+        active_match_condition_ = match_condition_;
+        active_length_prefixed_codec_ = length_prefixed_codec_;
 
         std::shared_ptr<TlsContextBundle> tls_bundle;
         try
@@ -898,7 +938,6 @@ private:
     IoContextPool& pool_;
     std::shared_ptr<LogSink> log_sink_;
 
-    mutable std::mutex config_mutex_;
     SocketOptions socket_options_;
     TlsConfig tls_config_;
     struct RuntimeCallbacks

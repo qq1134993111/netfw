@@ -166,6 +166,16 @@ inline void SetLogger(LoggerCallback logger)
 
 inline void SetLogLevel(LogLevel level)
 {
+    // 钳到枚举范围：低于 Trace 的值会启用所有级别，高于 Error 的值
+    // 会禁用全部级别；越界转换按最近端处理。
+    if (static_cast<int>(level) < static_cast<int>(LogLevel::Trace))
+    {
+        level = LogLevel::Trace;
+    }
+    else if (static_cast<int>(level) > static_cast<int>(LogLevel::Error))
+    {
+        level = LogLevel::Error;
+    }
     detail::GetGlobalLogState().minimum_level.store(
         static_cast<int>(level), std::memory_order_relaxed);
 }
@@ -278,14 +288,27 @@ public:
             return detail::LoggerSnapshot(detail::GetGlobalLogger());
         }
 
+        // 初始读到 1 时必须在 mutex_ 下重新判定：SetLogger/ClearLoggerOverride
+        // 与 override_callback_ 的修改都在同一把锁内完成，锁外读到的 state
+        // 可能已过期。锁内按确切状态分流，不用 != 0 之类的布尔近似把
+        // “有回调（1）”与“显式禁用（2）”混在一起，再靠 callback 是否为空兜底。
         std::shared_ptr<const LoggerCallback> callback;
-        bool has_override = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            has_override = override_state_.load(std::memory_order_relaxed) != 0u;
-            callback = override_callback_;
+            const unsigned char current =
+                override_state_.load(std::memory_order_relaxed);
+            if (current == 2u)
+            {
+                // 锁内已切换为显式禁用：不回退全局。
+                return {};
+            }
+            if (current == 1u)
+            {
+                callback = override_callback_;
+            }
+            // current == 0：override 已清除，落到下面的全局回退。
         }
-        if (has_override)
+        if (callback)
         {
             return detail::LoggerSnapshot(std::move(callback));
         }

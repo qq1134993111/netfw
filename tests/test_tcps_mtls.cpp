@@ -434,6 +434,112 @@ void TestTlsLengthPrefixedFraming()
     pool.Join();
 }
 
+// ACCESS-001 回归：服务端不调用 SetVerifyMode 时，默认应为
+// PeerFailIfNoCert——无客户端证书的对端握手失败且服务端不触发
+// OnConnect；持有 CA 签发证书的对端则正常连通。
+void TestServerDefaultVerifyRequiresClientCert()
+{
+    netfw::IoContextPool pool(4);
+    CHECK(pool.Start());
+
+    std::atomic<int> handshake_ok{0};
+    std::atomic<int> handshake_failed{0};
+    std::atomic<int> server_connect_calls{0};
+    netfw::TcpsServer server(pool);
+    server.LoadCerts(CertPath("server.crt"), CertPath("server.key"),
+                     CertPath("ca.crt"));
+    // 故意不调用 SetVerifyMode：验证构造默认值。
+    server.SetOnTlsHandshake([&](const netfw::TcpsServer::SessionPtr&,
+                                 const netfw::ErrorCode& ec) {
+        if (ec)
+        {
+            ++handshake_failed;
+        }
+        else
+        {
+            ++handshake_ok;
+        }
+    });
+    server.SetOnConnect([&](const netfw::TcpsServer::SessionPtr&) {
+        ++server_connect_calls;
+    });
+    server.SetOnData([&](const netfw::TcpsServer::SessionPtr& session,
+                         const std::uint8_t* data, std::size_t len) -> std::int32_t {
+        session->Send(data, len);
+        return static_cast<std::int32_t>(len);
+    });
+    CHECK(server.Start("127.0.0.1", 0, true) == netfw::LifecycleResult::Ok);
+    const auto port = server.GetPort();
+
+    // 1) 无客户端证书：默认模式必须拒绝握手。
+    {
+        std::atomic<int> failed{0};
+        std::atomic<int> connected{0};
+        std::atomic<int> disconnected{0};
+        std::atomic<int> disconnected_error{0};
+        netfw::TcpsClient client(pool);
+        client.LoadCerts("", "", CertPath("ca.crt"));
+        client.SetVerifyMode(netfw::TlsVerifyMode::Peer);
+        client.SetServerName("localhost");
+        client.SetOnConnectFailed([&](const netfw::ErrorCode&, bool) { ++failed; });
+        client.SetOnConnected([&] { ++connected; });
+        client.SetOnDisconnected([&](const netfw::ErrorCode& ec, bool) {
+            disconnected_error.store(ec.value());
+            ++disconnected;
+        });
+        const auto start_result = client.Start("127.0.0.1", port, true);
+        CHECK(start_result == netfw::LifecycleResult::Failed ||
+              start_result == netfw::LifecycleResult::Ok);
+        if (start_result == netfw::LifecycleResult::Ok)
+        {
+            // TLS 1.3 下客户端可能先报告成功，随后收到 alert。
+            CHECK(WAIT_FOR(disconnected == 1, 2000));
+            CHECK(disconnected_error.load() != 0);
+        }
+        else
+        {
+            CHECK(connected == 0 && failed == 1);
+        }
+        CHECK(WAIT_FOR(client.GetState() == netfw::LifecycleState::Stopped, 1000));
+        CHECK(client.Stop(true) == netfw::LifecycleResult::Ok);
+    }
+    CHECK(WAIT_FOR(handshake_failed.load() == 1, 2000));
+    CHECK(server_connect_calls.load() == 0);
+    CHECK(WAIT_FOR(server.GetSessionCount() == 0, 2000));
+
+    // 2) 有 CA 签发的客户端证书：默认模式下正常连通并回显。
+    {
+        std::mutex recv_mutex;
+        std::string received;
+        std::atomic<int> connected{0};
+        netfw::TcpsClient client(pool);
+        client.LoadCerts(CertPath("client.crt"), CertPath("client.key"),
+                         CertPath("ca.crt"));
+        client.SetVerifyMode(netfw::TlsVerifyMode::Peer);
+        client.SetServerName("localhost");
+        client.SetOnConnected([&] { ++connected; });
+        client.SetOnData([&](const std::uint8_t* data, std::size_t len) -> std::int32_t {
+            std::lock_guard<std::mutex> lock(recv_mutex);
+            received.append(reinterpret_cast<const char*>(data), len);
+            return static_cast<std::int32_t>(len);
+        });
+        CHECK(client.Start("127.0.0.1", port, true) ==
+              netfw::LifecycleResult::Ok);
+        CHECK(WAIT_FOR(connected.load() == 1 && handshake_ok.load() == 1, 2000));
+        CHECK(client.Send("default-mtls") == static_cast<int>(netfw::SendResult::Ok));
+        CHECK(WAIT_FOR(([&] {
+                  std::lock_guard<std::mutex> lock(recv_mutex);
+                  return received == "default-mtls";
+              })(), 3000));
+        CHECK(client.Stop(true) == netfw::LifecycleResult::Ok);
+        CHECK(WAIT_FOR(server.GetSessionCount() == 0, 2000));
+    }
+
+    CHECK(server.Stop(true) == netfw::LifecycleResult::Ok);
+    pool.Stop();
+    pool.Join();
+}
+
 } // namespace
 
 int main()
@@ -441,6 +547,7 @@ int main()
     return testfw::RunMain("tcps_mtls", [] {
         TestOneWayTlsAndAlpn();
         TestMutualTlsAndVerificationFailures();
+        TestServerDefaultVerifyRequiresClientCert();
         TestTlsPeerVerificationRequiresName();
         TestTlsHandshakeTimeout();
         TestTlsLengthPrefixedFraming();

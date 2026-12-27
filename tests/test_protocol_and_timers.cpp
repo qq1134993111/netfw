@@ -467,6 +467,125 @@ void TestReadTimeoutResetAndExpiry()
     pool.Join();
 }
 
+// Session 级配置 setter 从非 strand 线程（主线程）调用：应投递到连接 strand
+// 执行并生效，调用线程不直接访问组件的非原子状态。验证切包与心跳均在
+// 异步投递后正常工作。
+void TestSessionSettersFromNonStrandThread()
+{
+    netfw::IoContextPool pool(4);
+    CHECK(pool.Start());
+
+    std::mutex session_mutex;
+    netfw::TcpServer::SessionPtr session;
+    std::atomic<int> data_calls{0};
+    netfw::TcpServer server(pool);
+    server.SetOnConnect([&](const netfw::TcpServer::SessionPtr& connected) {
+        std::lock_guard<std::mutex> lock(session_mutex);
+        session = connected;
+    });
+    server.SetOnData([&](const netfw::TcpServer::SessionPtr& session,
+                         const std::uint8_t* data, std::size_t len) -> std::int32_t {
+        ++data_calls;
+        session->Send(data, len);
+        return static_cast<std::int32_t>(len);
+    });
+    CHECK(server.Start("127.0.0.1", 0, true) == netfw::LifecycleResult::Ok);
+
+    std::mutex recv_mutex;
+    std::string received;
+    netfw::TcpClient client(pool);
+    client.SetOnData([&](const std::uint8_t* data, std::size_t len) -> std::int32_t {
+        std::lock_guard<std::mutex> lock(recv_mutex);
+        received.append(reinterpret_cast<const char*>(data), len);
+        return static_cast<std::int32_t>(len);
+    });
+    CHECK(client.Start("127.0.0.1", server.GetPort(), true) ==
+          netfw::LifecycleResult::Ok);
+
+    // 客户端 Start 返回时服务端 OnConnect 尚未必执行完，轮询等待捕获。
+    CHECK(WAIT_FOR(([&] {
+              std::lock_guard<std::mutex> lock(session_mutex);
+              return session != nullptr;
+          })(),
+          3000));
+    netfw::TcpServer::SessionPtr target;
+    {
+        std::lock_guard<std::mutex> lock(session_mutex);
+        target = session;
+    }
+    CHECK(target != nullptr);
+    // 主线程（非 strand）调用：应入队到连接 strand，异步生效。
+    target->SetDelimiter("\n");
+    target->SetHeartbeat(30, "PING");
+    target->SetMaxReadBufferBytes(4096);
+    target->SetReadTimeout(0);
+    // 等 strand 上的投递任务真正把读模式切到包模式再发数据：改模式时
+    // 在途的流模式读仍按旧模式整段交付，必须先确认模式已切换。
+    CHECK(WAIT_FOR(target->GetReadMode() == netfw::ReadMode::Packet, 3000));
+    // 两段顺序发送、每段等回显再发下一段：无论模式切换落在哪个读周期，
+    // 每个包都是独立一次交付。
+    CHECK(client.Send("hello\n") == static_cast<int>(netfw::SendResult::Ok));
+    CHECK(WAIT_FOR(([&] {
+              std::lock_guard<std::mutex> lock(recv_mutex);
+              return CountOccurrences(received, "hello\n") >= 1;
+          })(),
+          3000));
+    CHECK(client.Send("world\n") == static_cast<int>(netfw::SendResult::Ok));
+    CHECK(WAIT_FOR(([&] {
+              std::lock_guard<std::mutex> lock(recv_mutex);
+              return CountOccurrences(received, "world\n") >= 1;
+          })(),
+          3000));
+    CHECK(WAIT_FOR(([&] {
+              std::lock_guard<std::mutex> lock(recv_mutex);
+              return CountOccurrences(received, "PING") >= 1;
+          })(),
+          3000));
+    // 切包模式下 "hello\n" 与 "world\n" 应是两次独立的 OnData 交付。
+    CHECK(WAIT_FOR(data_calls.load() >= 2, 3000));
+
+    CHECK(client.Stop(true) == netfw::LifecycleResult::Ok);
+    CHECK(server.Stop(true) == netfw::LifecycleResult::Ok);
+    pool.Stop();
+    pool.Join();
+}
+
+// 客户端配置 setter 的即时生效：连接已建立后从主线程调 SetHeartbeat，
+// 应同时投递到当前连接的 strand，当前连接立即开始发心跳，无需重连。
+void TestClientHeartbeatLiveUpdate()
+{
+    netfw::IoContextPool pool(4);
+    CHECK(pool.Start());
+
+    std::mutex recv_mutex;
+    std::string received;
+    netfw::TcpServer server(pool);
+    server.SetOnData([&](const netfw::TcpServer::SessionPtr&,
+                         const std::uint8_t* data, std::size_t len) -> std::int32_t {
+        std::lock_guard<std::mutex> lock(recv_mutex);
+        received.append(reinterpret_cast<const char*>(data), len);
+        return static_cast<std::int32_t>(len);
+    });
+    CHECK(server.Start("127.0.0.1", 0, true) == netfw::LifecycleResult::Ok);
+
+    netfw::TcpClient client(pool);
+    CHECK(client.Start("127.0.0.1", server.GetPort(), true) ==
+          netfw::LifecycleResult::Ok);
+    CHECK(client.IsConnected());
+    // 连接建立后才配置心跳：staged + 当前连接 strand 投递，立即生效。
+    client.SetHeartbeat(30, "PING");
+    CHECK(WAIT_FOR(([&] {
+              std::lock_guard<std::mutex> lock(recv_mutex);
+              return CountOccurrences(received, "PING") >= 2;
+          })(),
+          3000));
+
+    CHECK(client.Stop(true) == netfw::LifecycleResult::Ok);
+    CHECK(server.Stop(true) == netfw::LifecycleResult::Ok);
+    pool.Stop();
+    pool.Join();
+}
+
 void TestHeartbeats()
 {
     netfw::IoContextPool pool(4);
@@ -575,6 +694,20 @@ void TestSessionManagement()
         CHECK(sessions[0]->GetKey() == original_key);
         CHECK(server.FindSession(original_key) == sessions[0]);
         CHECK(server.FindSession(sessions[1]->GetKey()) == sessions[1]);
+    }
+    {
+        // 并发 SetKey：最终 key 必须是两个候选之一，且索引里只能有该键，
+        // 不能残留另一个候选的条目。
+        std::thread first([&] { sessions[0]->SetKey("concurrent-a"); });
+        std::thread second([&] { sessions[0]->SetKey("concurrent-b"); });
+        first.join();
+        second.join();
+        const std::string final_key = sessions[0]->GetKey();
+        CHECK(final_key == "concurrent-a" || final_key == "concurrent-b");
+        CHECK(server.FindSession(final_key) == sessions[0]);
+        CHECK(server.FindSession(final_key == "concurrent-a" ? "concurrent-b"
+                                                              : "concurrent-a") ==
+              nullptr);
     }
     std::atomic<int> visited{0};
     server.ForEachSession([&](const netfw::TcpServer::SessionPtr& session) {
@@ -1128,11 +1261,127 @@ void TestLengthPrefixedFraming()
     pool.Join();
 }
 
-// 解析器返回 <=0 必须是协议错误：不调用 OnData、以 fault 关闭。
+// 解析器返回 <0 必须是协议错误：不调用 OnData、以 fault 关闭。
+// 返回 0 表示无 body 的用例见 TestLengthPrefixedZeroBody。
 // 另外验证 header 返回的总长度超过读缓冲上限时在收 body 前就失败。
+// 解析器返回 0 表示无 body：头部即完整帧，不读 body，直接以
+// header_size 字节交付 OnData，并继续读下一帧；随后带 body 的帧仍正常处理。
+void TestLengthPrefixedZeroBody()
+{
+    netfw::IoContextPool pool(2);
+    CHECK(pool.Start());
+
+    std::mutex server_mutex;
+    std::vector<std::string> server_frames;
+    std::atomic<int> server_data_calls{0};
+    netfw::TcpServer server(pool);
+    server.SetLengthPrefixed<TestLengthHeader>(4, &ParseTestLengthHeader);
+    server.SetOnData([&](const netfw::TcpServer::SessionPtr& session,
+                         const std::uint8_t* data, std::size_t len) -> std::int32_t {
+        {
+            std::lock_guard<std::mutex> lock(server_mutex);
+            server_frames.emplace_back(reinterpret_cast<const char*>(data), len);
+        }
+        ++server_data_calls;
+        session->Send(data, len);
+        return static_cast<std::int32_t>(len);
+    });
+    CHECK(server.Start("127.0.0.1", 0, true) == netfw::LifecycleResult::Ok);
+
+    std::mutex client_mutex;
+    std::string received;
+    netfw::TcpClient client(pool);
+    client.SetOnData([&](const std::uint8_t* data, std::size_t len) -> std::int32_t {
+        std::lock_guard<std::mutex> lock(client_mutex);
+        received.append(reinterpret_cast<const char*>(data), len);
+        return static_cast<std::int32_t>(len);
+    });
+    CHECK(client.Start("127.0.0.1", server.GetPort(), true) ==
+          netfw::LifecycleResult::Ok);
+    CHECK(WAIT_FOR(server.GetSessionCount() == 1, 2000));
+
+    const std::string zero_frame = MakeTestLengthFrame(0x11, 0, "");
+    CHECK(zero_frame.size() == 4);
+    CHECK(client.Send(zero_frame) == static_cast<int>(netfw::SendResult::Ok));
+    CHECK(WAIT_FOR(server_data_calls.load() == 1, 2000));
+    CHECK(WAIT_FOR(([&] {
+        std::lock_guard<std::mutex> lock(client_mutex);
+        return received == zero_frame;
+    })(), 2000));
+    CHECK(server.GetSessionCount() == 1);
+    {
+        std::lock_guard<std::mutex> lock(server_mutex);
+        CHECK(server_frames.size() == 1);
+        CHECK(server_frames.front() == zero_frame);
+    }
+
+    const std::string full_frame = MakeTestLengthFrame(0x22, 0, "hello");
+    CHECK(client.Send(full_frame) == static_cast<int>(netfw::SendResult::Ok));
+    CHECK(WAIT_FOR(server_data_calls.load() == 2, 2000));
+    CHECK(WAIT_FOR(([&] {
+        std::lock_guard<std::mutex> lock(client_mutex);
+        return received == zero_frame + full_frame;
+    })(), 2000));
+    {
+        std::lock_guard<std::mutex> lock(server_mutex);
+        CHECK(server_frames.size() == 2);
+        CHECK(server_frames.back() == full_frame);
+    }
+
+    CHECK(client.Stop(true) == netfw::LifecycleResult::Ok);
+    CHECK(server.Stop(true) == netfw::LifecycleResult::Ok);
+    pool.Stop();
+    pool.Join();
+}
+
+// header_size==0 经 codec 直接注入（绕过 SetLengthPrefixed 的 <=0 清除）：
+// 读循环入口必须按协议错误关闭连接，不能解引用空缓冲或下溢。
+void TestLengthPrefixedZeroHeaderSize()
+{
+    netfw::IoContextPool pool(2);
+    CHECK(pool.Start());
+
+    std::atomic<int> data_calls{0};
+    std::atomic<int> closes{0};
+    std::atomic<int> close_value{0};
+    netfw::TcpServer server(pool);
+    server.SetOnConnect([](const netfw::TcpServer::SessionPtr& session) {
+        session->SetLengthPrefixedCodec(
+            netfw::detail::MakeLengthPrefixedCodec<TestLengthHeader>(
+                0, [](const char*, TestLengthHeader&) -> std::int32_t { return 1; }));
+    });
+    server.SetOnData([&](const netfw::TcpServer::SessionPtr&,
+                         const std::uint8_t*, std::size_t len) -> std::int32_t {
+        ++data_calls;
+        return static_cast<std::int32_t>(len);
+    });
+    server.SetOnClose([&](const netfw::TcpServer::SessionPtr&,
+                          const netfw::ErrorCode& ec) {
+        close_value.store(ec.value());
+        ++closes;
+    });
+    CHECK(server.Start("127.0.0.1", 0, true) == netfw::LifecycleResult::Ok);
+
+    std::atomic<int> disconnected{0};
+    netfw::TcpClient client(pool);
+    client.SetOnDisconnected([&](const netfw::ErrorCode&, bool) { ++disconnected; });
+    CHECK(client.Start("127.0.0.1", server.GetPort(), true) ==
+          netfw::LifecycleResult::Ok);
+    CHECK(client.Send("x") == static_cast<int>(netfw::SendResult::Ok));
+    CHECK(WAIT_FOR(closes.load() == 1, 2000));
+    CHECK(WAIT_FOR(disconnected.load() == 1, 2000));
+    CHECK(close_value.load() == static_cast<int>(netfw::asio::error::fault));
+    CHECK(data_calls.load() == 0);
+
+    CHECK(client.Stop(true) == netfw::LifecycleResult::Ok);
+    CHECK(server.Stop(true) == netfw::LifecycleResult::Ok);
+    pool.Stop();
+    pool.Join();
+}
+
 void TestLengthPrefixedInvalidHeaders()
 {
-    for (const std::int32_t invalid : {0, -1})
+    for (const std::int32_t invalid : {-1})
     {
         netfw::IoContextPool pool(2);
         CHECK(pool.Start());
@@ -1463,6 +1712,8 @@ int main()
         TestServerPacketModeConfig();
         TestZeroLengthMatchFaults();
         TestReadTimeoutResetAndExpiry();
+        TestSessionSettersFromNonStrandThread();
+        TestClientHeartbeatLiveUpdate();
         TestHeartbeats();
         TestSessionManagement();
         TestStreambufShrink();
@@ -1471,6 +1722,8 @@ int main()
         TestMaxSessions();
         TestReadErrorWarnLogging();
         TestLengthPrefixedFraming();
+        TestLengthPrefixedZeroBody();
+        TestLengthPrefixedZeroHeaderSize();
         TestLengthPrefixedInvalidHeaders();
         TestLengthPrefixedAccessorOnlyInFixedHeaderMode();
         TestLengthPrefixedClientWithPacketServer();

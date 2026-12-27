@@ -82,6 +82,11 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(netfw INTERFACE
         -Wall -Wextra -Wpedantic
         $<$<CXX_COMPILER_ID:GNU>:-fcoroutines>)
+    # SocketConfigComponent 用 std::atomic<SocketOptions> 存整份配置，
+    # 该类型超过机器字长时需要 libatomic 提供的 __atomic_* 内建。
+    if(NOT APPLE)
+        target_link_libraries(netfw INTERFACE atomic)
+    endif()
 endif()
 
 if(MSVC)
