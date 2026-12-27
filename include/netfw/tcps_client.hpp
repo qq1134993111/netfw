@@ -90,7 +90,8 @@ public:
         connect_started_ = true;
         try
         {
-            this->ApplyOptions(this->SnapshotSocketOptions(), GetLogSink());
+            // Socket 选项统一在 OnConnected 之后应用（见 OnConnectionConnected）；
+            // reuse_addr/reuse_port 对已建连接无意义，其余选项在连接后应用。
             detail::ConfigureClientTlsStream(this->Stream(), tls_bundle_->config, host_);
             auto self = shared_from_this();
             this->ResolveAsync(host_, port_,

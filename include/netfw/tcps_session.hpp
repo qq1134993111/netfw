@@ -262,6 +262,8 @@ public:
     }
 
 private:
+    // 统一应用 Session 快照。TLS 握手在 OnConnect 前完成，reuse_addr 等
+    // 连接前项已无意义，因此只需在 OnConnect 回调之后应用一次。
     void ApplySessionSocketOptions()
     {
         this->ApplyOptions(this->SnapshotSocketOptions(), GetLogSink());
@@ -296,8 +298,6 @@ private:
             return;
         }
         started_ = true;
-        // 应用 OnAccept 中设置的 Session 级 Socket 选项，使其在 TLS 握手前生效。
-        ApplySessionSocketOptions();
         auto self = shared_from_this();
         this->AsyncHandshake(true, [self](const ErrorCode& ec) {
             self->HandleHandshake(ec);
@@ -332,7 +332,8 @@ private:
         {
             return;
         }
-        // OnConnect(OnConnected) 内可能再次修改 Session 选项；读循环启动前再应用一次。
+        // TLS 握手与 OnConnect 已完成；统一应用 Session 快照一次，
+        // 包含 OnAccept/OnConnect 期间修改的全部选项。
         ApplySessionSocketOptions();
         this->ResetReadTimeout();
         this->StartHeartbeat();

@@ -108,6 +108,10 @@ public:
     {
         std::lock_guard<std::mutex> lock(config_mutex_);
         socket_options_ = options;
+        // 运行期更新后立即同步 active 快照，使后续接受的会话无需重启即可
+        // 使用最新 Server 级 Socket 选项。已接受的会话由其 Session 级 setter
+        // 单独管理，不受 Server 级变更影响。
+        active_socket_options_ = options;
     }
 
     // 并发会话上限；0 表示不限制，默认 kDefaultMaxSessions。
@@ -757,8 +761,6 @@ private:
             }
             return;
         }
-        SocketComponent<netfw::asio::ip::tcp::socket>::ApplyOptions(
-            *socket, active_socket_options_, log_sink_.get());
         auto owned_socket =
             std::make_unique<netfw::asio::ip::tcp::socket>(std::move(*socket));
 
@@ -779,6 +781,10 @@ private:
                     *target_io, std::move(owned_socket), id, std::move(hooks));
             }
             session->SetLogSink(log_sink_);
+            // 注入 Server 级默认 Socket 选项快照，让后续 StartOnStrand /
+            // HandleHandshake 在 OnConnect 之后统一应用一次，不再在 accept
+            // 成功后立即应用。
+            session->SetSocketOptionsSnapshot(active_socket_options_);
         }
         catch (const std::exception& error)
         {

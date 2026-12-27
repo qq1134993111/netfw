@@ -81,7 +81,8 @@ public:
         {
             // 与 TLS 版保持一致：setup 与 shared_from_this 也必须在 try 内，
             // 否则异常被 WorkerLoop 吞掉后 connect_started_ 永远为 true。
-            this->ApplyOptions(this->SnapshotSocketOptions(), GetLogSink());
+            // Socket 选项统一在 OnConnected 之后应用（见 OnConnectionConnected）；
+            // reuse_addr/reuse_port 对已建连接无意义，其余选项在连接后应用。
             auto self = shared_from_this();
             this->ResolveAsync(host_, port_,
                                [self](const ErrorCode& ec, auto results) {

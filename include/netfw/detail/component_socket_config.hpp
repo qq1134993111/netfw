@@ -143,6 +143,14 @@ public:
         return static_cast<Derived&>(*this);
     }
 
+    // 公开：供 ServerCore 在创建 Session 后注入服务端级默认快照；
+    // 不触发 OnSocketOptionsChanged（Session 尚未接入启动流程）。
+    void SetSocketOptionsSnapshot(const SocketOptions& options)
+    {
+        std::lock_guard<std::mutex> lock(options_mutex_);
+        options_ = options;
+    }
+
 protected:
     // CRTP hook：大多数派生类不关心即时同步，继承此空实现。
     void OnSocketOptionsChanged()
@@ -153,12 +161,6 @@ protected:
     {
         std::lock_guard<std::mutex> lock(options_mutex_);
         return options_;
-    }
-
-    void SetSocketOptionsSnapshot(const SocketOptions& options)
-    {
-        std::lock_guard<std::mutex> lock(options_mutex_);
-        options_ = options;
     }
 
 private:

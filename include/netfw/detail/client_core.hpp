@@ -152,8 +152,20 @@ public:
 
     void SetSocketOptions(const SocketOptions& options)
     {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        config_.socket_options = options;
+        {
+            std::lock_guard<std::mutex> lock(config_mutex_);
+            config_.socket_options = options;
+        }
+        // 连接已建好后，setter 同步更新的 staged 配置必须立即应用到当前连接，
+        // 否则只有后续重连尝试才会生效。投递到连接 strand 串行执行。
+        // 仅在连接存在时投递；连接建立中的 OnConnected 前会另有一次应用
+        // （见 OnConnectionConnected），重复应用只重设相同选项。
+        if (const auto current = GetCurrentConnection())
+        {
+            PostToStrand(current->Strand(), [current, options] {
+                current->ApplySocketOptionsOnStrand(options);
+            });
+        }
     }
 
     void SetHeartbeat(std::uint32_t interval_ms, std::string content,
