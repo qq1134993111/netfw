@@ -161,13 +161,23 @@ public:
 
     // 服务端级包模式配置（staged）：Start 时快照，新接受的会话在 OnAccept
     // 之前套用；OnAccept/OnConnect 中仍可按会话覆盖。
-    void SetMatchCondition(BuffersMatchCondition condition)
+    template <typename MatchFn>
+    void SetMatchCondition(MatchFn&& match_fn)
     {
-        DispatchConfigToAcceptStrand(
-            [condition = std::move(condition)](ServerCore& self) mutable {
-                self.match_condition_ = std::move(condition);
-                self.length_prefixed_codec_.reset();
-            });
+        SetMatchCondition(MakeMatchCondition(std::forward<MatchFn>(match_fn)));
+    }
+
+    void SetMatchCondition(std::nullptr_t)
+    {
+        ClearMatchCondition();
+    }
+
+    void SetMatchCondition(MatchConditionPtr condition)
+    {
+        DispatchConfigToAcceptStrand([condition](ServerCore& self) {
+            self.match_condition_ = condition;
+            self.length_prefixed_codec_.reset();
+        });
     }
 
     void ClearMatchCondition()
@@ -952,8 +962,8 @@ private:
     // 每次成功启动时从受锁保护的配置复制一次；运行期热路径只读。
     RuntimeCallbacks active_callbacks_;
     SocketOptions active_socket_options_;
-    BuffersMatchCondition match_condition_;
-    BuffersMatchCondition active_match_condition_;
+    MatchConditionPtr match_condition_;
+    MatchConditionPtr active_match_condition_;
     LengthPrefixedCodecPtr length_prefixed_codec_;
     LengthPrefixedCodecPtr active_length_prefixed_codec_;
 

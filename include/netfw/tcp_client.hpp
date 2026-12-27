@@ -306,7 +306,7 @@ class TcpClient : public SocketConfigComponent<TcpClient>
 {
 public:
     using Core = detail::ClientCore<detail::TcpClientConnection>;
-    using MatchCondition = detail::BuffersMatchCondition;
+    using MatchCondition = detail::MatchConditionPtr;
     using BackoffDecision = netfw::BackoffDecision;
     using BackoffFn = Core::BackoffFn;
     using HeartbeatContentFn = detail::HeartbeatContentFn;
@@ -403,10 +403,21 @@ public:
         core_->SetMaxReadBufferBytes(bytes);
     }
 
-    // 设置包模式匹配条件；参数与返回值语义见 detail::BuffersMatchCondition 注释。
+    // 设置包模式匹配条件；参数与返回值语义见 detail::BuffersMatchResult 注释。
+    template <typename MatchFn>
+    void SetMatchCondition(MatchFn&& match_fn)
+    {
+        core_->SetMatchCondition(std::forward<MatchFn>(match_fn));
+    }
+
+    void SetMatchCondition(std::nullptr_t)
+    {
+        ClearMatchCondition();
+    }
+
     void SetMatchCondition(MatchCondition condition)
     {
-        core_->SetMatchCondition(std::move(condition));
+        core_->SetMatchCondition(condition);
     }
 
     void ClearMatchCondition()

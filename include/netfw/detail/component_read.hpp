@@ -3,6 +3,7 @@
 #include "asio_compat.hpp"
 #include "component_read_shrink.hpp"
 #include "length_prefixed_codec.hpp"
+#include "match_condition.hpp"
 #include "allocator.hpp"
 #include "../error.hpp"
 #include "../log.hpp"
@@ -61,14 +62,15 @@ inline std::int32_t DeliveredLengthToConsumed(std::size_t len) noexcept
 
 // 按完整分隔符（例如 "\r\n\r\n"）切包的 match condition，供读组件与客户端复用。
 // 空分隔符返回空条件，表示回退到流模式。
-inline BuffersMatchCondition MakeDelimiterMatchCondition(std::string delimiter)
+inline MatchConditionPtr MakeDelimiterMatchCondition(std::string delimiter)
 {
     if (delimiter.empty())
     {
         return nullptr;
     }
-    return [delimiter = std::move(delimiter)](BuffersConstIter begin,
-                                              BuffersConstIter end) -> BuffersMatchResult {
+    return MakeMatchCondition([delimiter = std::move(delimiter)](
+                                  BuffersConstIter begin,
+                                  BuffersConstIter end) -> BuffersMatchResult {
         auto found = std::search(begin, end, delimiter.begin(), delimiter.end());
         if (found != end)
         {
@@ -87,7 +89,7 @@ inline BuffersMatchCondition MakeDelimiterMatchCondition(std::string delimiter)
             }
         }
         return {end, false};
-    };
+    });
 }
 
 // CRTP 读组件：
@@ -101,10 +103,21 @@ class ReadComponent : public ReadBufferShrinkPolicy<Derived>
 {
 public:
     using MatchResult = BuffersMatchResult;
-    using MatchCondition = BuffersMatchCondition;
+    using MatchCondition = MatchConditionPtr;
 
     // 设置包模式匹配条件；参数与返回值语义见 detail::BuffersMatchCondition 注释。
     // 传入空条件等价于 ClearMatchCondition（回退到流模式）。
+    template <typename MatchFn>
+    void SetMatchCondition(MatchFn&& match_fn)
+    {
+        SetMatchCondition(MakeMatchCondition(std::forward<MatchFn>(match_fn)));
+    }
+
+    void SetMatchCondition(std::nullptr_t)
+    {
+        ClearMatchCondition();
+    }
+
     void SetMatchCondition(MatchCondition condition)
     {
         match_condition_ = std::move(condition);
@@ -128,7 +141,7 @@ public:
 
     void ClearMatchCondition()
     {
-        SetMatchCondition(MatchCondition{});
+        SetMatchCondition(MatchConditionPtr{});
     }
 
     // 固定长度消息头模式：header_size 为固定头长度；parser 被调用时收到完整的
@@ -302,7 +315,8 @@ private:
         else if (mode == ReadMode::Packet)
         {
             AsyncReadUntilMatch(
-                derived.Stream(), *recv_buf_, match_condition_,
+                derived.Stream(), *recv_buf_,
+                MatchConditionAdapter{match_condition_},
                 BindToStrand(
                     derived.Strand(),
                     MakeAllocHandler(

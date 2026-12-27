@@ -149,11 +149,23 @@ public:
         });
     }
 
-    void SetMatchCondition(detail::BuffersMatchCondition condition)
+    template <typename MatchFn>
+    void SetMatchCondition(MatchFn&& match_fn)
     {
-        DispatchConfigToStrand([condition = std::move(condition)](TcpSession& self) mutable {
+        SetMatchCondition(detail::MakeMatchCondition(
+            std::forward<MatchFn>(match_fn)));
+    }
+
+    void SetMatchCondition(std::nullptr_t)
+    {
+        ClearMatchCondition();
+    }
+
+    void SetMatchCondition(detail::MatchConditionPtr condition)
+    {
+        DispatchConfigToStrand([condition](TcpSession& self) {
             self.detail::ReadComponent<TcpSession>::SetMatchCondition(
-                std::move(condition));
+                condition);
         });
     }
 

@@ -283,13 +283,13 @@ using BuffersMatchResult = std::pair<BuffersConstIter, bool>;
 //                    的半个分隔符被漏检。
 //
 // 约定：
-//   - 必须可拷贝（Asio 会按值复制进异步操作对象）；
+//   - 必须可拷贝（Asio 会按值复制进异步操作对象，见 detail::MatchConditionAdapter）；
 //   - 不得阻塞、不得修改缓冲区或调用网络接口，只做区间查找；
-//   - 为空（nullptr / 空 std::function）表示关闭包模式，回退到流模式；
+//   - 为空（nullptr MatchConditionPtr）表示关闭包模式，回退到流模式；
 //   - 返回 {begin, true}（first == begin 且 second == true）表示零长度包，包模式
 //     收到 0 字节时按解包失败处理，直接以 fault 关闭连接；
 //   - 包模式要求 OnData 整包消费（返回值必须等于交付长度），否则连接按 fault 关闭。
-using BuffersMatchCondition =
-    std::function<BuffersMatchResult(BuffersConstIter, BuffersConstIter)>;
+// 具体类型（函数指针、lambda、std::function）由 MakeMatchCondition 做类型擦除，
+// 见 detail/match_condition.hpp。
 } // namespace detail
 } // namespace netfw

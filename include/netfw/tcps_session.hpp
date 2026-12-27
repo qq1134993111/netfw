@@ -158,13 +158,23 @@ public:
         });
     }
 
-    void SetMatchCondition(detail::BuffersMatchCondition condition)
+    template <typename MatchFn>
+    void SetMatchCondition(MatchFn&& match_fn)
     {
-        DispatchConfigToStrand(
-            [condition = std::move(condition)](TcpsSession& self) mutable {
-                self.detail::ReadComponent<TcpsSession>::SetMatchCondition(
-                    std::move(condition));
-            });
+        SetMatchCondition(detail::MakeMatchCondition(
+            std::forward<MatchFn>(match_fn)));
+    }
+
+    void SetMatchCondition(std::nullptr_t)
+    {
+        ClearMatchCondition();
+    }
+
+    void SetMatchCondition(detail::MatchConditionPtr condition)
+    {
+        DispatchConfigToStrand([condition](TcpsSession& self) {
+            self.detail::ReadComponent<TcpsSession>::SetMatchCondition(condition);
+        });
     }
 
     void SetDelimiter(std::string delimiter)

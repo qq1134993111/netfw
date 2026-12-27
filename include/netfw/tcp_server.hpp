@@ -28,7 +28,7 @@ public:
     using OnCloseCallback = std::function<void(const SessionPtr&, const ErrorCode&)>;
     using OnDataCallback =
         std::function<std::int32_t(const SessionPtr&, const std::uint8_t*, std::size_t)>;
-    using MatchCondition = detail::BuffersMatchCondition;
+    using MatchCondition = detail::MatchConditionPtr;
 
     explicit TcpServer(IoContextPool& pool)
         : core_(std::make_shared<detail::ServerCore<Session>>(pool))
@@ -107,10 +107,21 @@ public:
 
     // 包模式匹配条件：对所有新接受的会话生效（Start 时快照），
     // OnAccept/OnConnect 中仍可按会话覆盖；参数与返回值语义见
-    // detail::BuffersMatchCondition 注释。传空条件等价于 ClearMatchCondition。
+    // detail::BuffersMatchResult 注释。传空条件等价于 ClearMatchCondition。
+    template <typename MatchFn>
+    void SetMatchCondition(MatchFn&& match_fn)
+    {
+        core_->SetMatchCondition(std::forward<MatchFn>(match_fn));
+    }
+
+    void SetMatchCondition(std::nullptr_t)
+    {
+        ClearMatchCondition();
+    }
+
     void SetMatchCondition(MatchCondition condition)
     {
-        core_->SetMatchCondition(std::move(condition));
+        core_->SetMatchCondition(condition);
     }
 
     void ClearMatchCondition()

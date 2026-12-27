@@ -44,7 +44,7 @@ struct ClientConnectionConfig
     std::uint32_t read_timeout_ms = 0;
     std::size_t read_chunk_bytes = kDefaultReadChunkBytes;
     std::size_t max_read_buffer_bytes = kDefaultMaxReadBufferBytes;
-    BuffersMatchCondition match_condition;
+    MatchConditionPtr match_condition;
     LengthPrefixedCodecPtr length_prefixed_codec;
     std::size_t shrink_threshold = 0;
     std::size_t shrink_streak = 0;
@@ -246,16 +246,26 @@ public:
         });
     }
 
-    void SetMatchCondition(BuffersMatchCondition condition)
+    template <typename MatchFn>
+    void SetMatchCondition(MatchFn&& match_fn)
+    {
+        SetMatchCondition(MakeMatchCondition(std::forward<MatchFn>(match_fn)));
+    }
+
+    void SetMatchCondition(std::nullptr_t)
+    {
+        ClearMatchCondition();
+    }
+
+    void SetMatchCondition(MatchConditionPtr condition)
     {
         DispatchConfigToCoreStrand([condition](ClientCore& self) {
             self.config_.match_condition = condition;
             self.config_.length_prefixed_codec.reset();
         });
-        PostToCurrentConnection(
-            [condition = std::move(condition)](Connection& connection) mutable {
-                connection.SetMatchCondition(std::move(condition));
-            });
+        PostToCurrentConnection([condition](Connection& connection) {
+            connection.SetMatchCondition(condition);
+        });
     }
 
     void ClearMatchCondition()
@@ -1177,7 +1187,7 @@ private:
         std::uint32_t read_timeout_ms = 0;
         std::size_t read_chunk_bytes = kDefaultReadChunkBytes;
         std::size_t max_read_buffer_bytes = kDefaultMaxReadBufferBytes;
-        BuffersMatchCondition match_condition;
+        MatchConditionPtr match_condition;
         LengthPrefixedCodecPtr length_prefixed_codec;
         std::size_t shrink_threshold = 0;
         std::size_t shrink_streak = 0;
