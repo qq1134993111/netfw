@@ -29,3 +29,15 @@
 #else
 #define NETFW_USE_ASIO_STANDALONE 0
 #endif
+
+// 分支预测提示：读写热路径上的错误/异常分支用 NETFW_UNLIKELY 包裹，帮助
+// 编译器把冷路径移出主流程（GCC/Clang 用 __builtin_expect 并影响代码布局）。
+// MSVC 在 C++17 下没有等价内建（__builtin_expect 不可用，[[unlikely]] 需要
+// C++20），退化为普通条件，布局由 PGO 负责。提示只影响优化，不改变语义。
+#if defined(__GNUC__) || defined(__clang__)
+#define NETFW_LIKELY(expr) (__builtin_expect(!!(expr), 1))
+#define NETFW_UNLIKELY(expr) (__builtin_expect(!!(expr), 0))
+#else
+#define NETFW_LIKELY(expr) (expr)
+#define NETFW_UNLIKELY(expr) (expr)
+#endif

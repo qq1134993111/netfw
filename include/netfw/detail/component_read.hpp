@@ -325,7 +325,8 @@ private:
         if (mode == ReadMode::Stream)
         {
             const std::size_t buffered = recv_buf_->size();
-            if (max_read_buffer_bytes_ != 0 && buffered >= max_read_buffer_bytes_)
+            if (NETFW_UNLIKELY(max_read_buffer_bytes_ != 0 &&
+                                buffered >= max_read_buffer_bytes_))
             {
                 // OnData 一直不消费：不再预留缓冲，直接终止读循环并关闭连接。
                 const std::string reason =
@@ -382,7 +383,7 @@ private:
         {
             return;
         }
-        if (ec)
+        if (NETFW_UNLIKELY(ec))
         {
             NETFW_LOG_WARN(derived.GetLogSink(),
                            std::string("ReadComponent stream read error: ") + ec.message());
@@ -393,8 +394,8 @@ private:
         recv_buf_->commit(bytes);
         buffered_read_bytes_.store(recv_buf_->size(),
                                    std::memory_order_release);
-        if (max_read_buffer_bytes_ != 0 &&
-            recv_buf_->size() > max_read_buffer_bytes_)
+        if (NETFW_UNLIKELY(max_read_buffer_bytes_ != 0 &&
+                           recv_buf_->size() > max_read_buffer_bytes_))
         {
             const std::string reason =
                 "stream read buffer limit exceeded after read: buffered=" +
@@ -419,7 +420,7 @@ private:
         {
             return;
         }
-        if (ec)
+        if (NETFW_UNLIKELY(ec))
         {
             NETFW_LOG_WARN(derived.GetLogSink(),
                            std::string("ReadComponent packet read error: ") + ec.message());
@@ -430,15 +431,15 @@ private:
         {
             derived.ResetReadTimeout();
         }
-        if (!recv_buf_ || !match_condition_)
+        if (NETFW_UNLIKELY(!recv_buf_ || !match_condition_))
         {
             NETFW_LOG_WARN(derived.GetLogSink(),
                            "ReadComponent protocol error: packet read state missing receive buffer or match condition");
             FailReadOnProtocolError();
             return;
         }
-        if (max_read_buffer_bytes_ != 0 &&
-            recv_buf_->size() > max_read_buffer_bytes_)
+        if (NETFW_UNLIKELY(max_read_buffer_bytes_ != 0 &&
+                           recv_buf_->size() > max_read_buffer_bytes_))
         {
             // 自定义 match_condition 可以长时间不匹配，交付前先兜住缓冲上界。
             const std::string reason =
@@ -455,7 +456,7 @@ private:
         // （从 streambuf 当前输入序列开头算起），即首个完整包的字节数；
         // recv_buf_->size() 可能还包含本次读完但属于后续包的数据。
         const std::size_t matched = bytes;
-        if (matched == 0 || matched > recv_buf_->size())
+        if (NETFW_UNLIKELY(matched == 0 || matched > recv_buf_->size()))
         {
             // 零长度包（如匹配条件返回 {begin, true} 且 begin 为缓冲区开头）
             // 或非法长度：按解包失败关闭连接。
@@ -483,9 +484,9 @@ private:
         Derived& derived = *static_cast<Derived*>(this);
 
         const std::size_t header_size = length_prefixed_codec_->header_size;
-        if (header_size == 0 ||
-            header_size >
-            static_cast<std::size_t>((std::numeric_limits<std::int32_t>::max)()))
+        if (NETFW_UNLIKELY(header_size == 0 ||
+                           header_size >
+                               static_cast<std::size_t>((std::numeric_limits<std::int32_t>::max)())))
         {
             const std::string reason =
                 "fixed-header size invalid: header=" + std::to_string(header_size);
@@ -494,7 +495,8 @@ private:
             FailReadOnProtocolError();
             return;
         }
-        if (max_read_buffer_bytes_ != 0 && header_size > max_read_buffer_bytes_)
+        if (NETFW_UNLIKELY(max_read_buffer_bytes_ != 0 &&
+                           header_size > max_read_buffer_bytes_))
         {
             const std::string reason =
                 "fixed-header size exceeds max read buffer: header=" +
@@ -523,7 +525,7 @@ private:
         {
             return;
         }
-        if (ec)
+        if (NETFW_UNLIKELY(ec))
         {
             NETFW_LOG_WARN(derived.GetLogSink(),
                            std::string("ReadComponent length-prefixed read error: ") +
@@ -535,9 +537,9 @@ private:
         buffered_read_bytes_.store(recv_buf_->size(), std::memory_order_release);
 
         const std::size_t header_size = length_prefixed_codec_->header_size;
-        if (header_size == 0 ||
-            header_size >
-                static_cast<std::size_t>((std::numeric_limits<std::int32_t>::max)()))
+        if (NETFW_UNLIKELY(header_size == 0 ||
+                           header_size >
+                               static_cast<std::size_t>((std::numeric_limits<std::int32_t>::max)())))
         {
             // 0 长度时 buffers_begin 的 end 迭代器会被解引用；> INT32_MAX
             // 时下面 INT32_MAX - header_size 会下溢。codec 可被内部路径
@@ -549,7 +551,7 @@ private:
             FailReadOnProtocolError();
             return;
         }
-        if (recv_buf_->size() < header_size)
+        if (NETFW_UNLIKELY(recv_buf_->size() < header_size))
         {
             const std::string reason =
                 "fixed-header exact read incomplete: buffered=" +
@@ -586,7 +588,7 @@ private:
             FailReadOnProtocolError();
             return;
         }
-        if (body_bytes < 0)
+        if (NETFW_UNLIKELY(body_bytes < 0))
         {
             const std::string reason =
                 "fixed-header parser returned invalid body length: " +
@@ -607,8 +609,10 @@ private:
         }
 
         const std::size_t body_size = static_cast<std::size_t>(body_bytes);
-        if (body_size >
-            static_cast<std::size_t>((std::numeric_limits<std::int32_t>::max)()) - header_size)
+        if (NETFW_UNLIKELY(body_size >
+                           static_cast<std::size_t>(
+                               (std::numeric_limits<std::int32_t>::max)()) -
+                               header_size))
         {
             const std::string reason =
                 "fixed-header total frame length exceeds int32 limit: header=" +
@@ -619,7 +623,8 @@ private:
             return;
         }
         const std::size_t total = header_size + body_size;
-        if (max_read_buffer_bytes_ != 0 && total > max_read_buffer_bytes_)
+        if (NETFW_UNLIKELY(max_read_buffer_bytes_ != 0 &&
+                           total > max_read_buffer_bytes_))
         {
             const std::string reason =
                 "fixed-header total frame exceeds max read buffer: total=" +
@@ -652,7 +657,7 @@ private:
         {
             return;
         }
-        if (ec)
+        if (NETFW_UNLIKELY(ec))
         {
             NETFW_LOG_WARN(derived.GetLogSink(),
                            std::string("ReadComponent length-prefixed read error: ") +
@@ -669,7 +674,7 @@ private:
 
         const std::size_t header_size = length_prefixed_codec_->header_size;
         const std::size_t frame_bytes = header_size + body_size;
-        if (recv_buf_->size() < frame_bytes)
+        if (NETFW_UNLIKELY(recv_buf_->size() < frame_bytes))
         {
             const std::string reason =
                 "fixed-header body read incomplete: buffered=" +
@@ -696,7 +701,8 @@ private:
             frame_bytes, length_prefixed_header_state_.get(),
             length_prefixed_codec_->type_token);
         this->Track(available);
-        if (consumed <= 0 || static_cast<std::size_t>(consumed) != frame_bytes)
+        if (NETFW_UNLIKELY(consumed <= 0 ||
+                           static_cast<std::size_t>(consumed) != frame_bytes))
         {
             const std::string reason =
                 "fixed-header OnData must consume the whole frame: consumed=" +
@@ -722,9 +728,9 @@ private:
     void IssueLengthPrefixedRead(std::size_t expected_bytes, Handler handler)
     {
         Derived& derived = *static_cast<Derived*>(this);
-        if (max_read_buffer_bytes_ != 0 &&
-            (recv_buf_->size() > max_read_buffer_bytes_ ||
-             expected_bytes > max_read_buffer_bytes_ - recv_buf_->size()))
+        if (NETFW_UNLIKELY(max_read_buffer_bytes_ != 0 &&
+                           (recv_buf_->size() > max_read_buffer_bytes_ ||
+                            expected_bytes > max_read_buffer_bytes_ - recv_buf_->size())))
         {
             const std::string reason =
                 "fixed-header exact read exceeds max read buffer: buffered=" +
@@ -757,7 +763,7 @@ private:
         {
             return;
         }
-        if (!recv_buf_ || recv_buf_->size() == 0)
+        if (NETFW_UNLIKELY(!recv_buf_ || recv_buf_->size() == 0))
         {
             ContinueReading();
             return;
@@ -766,7 +772,8 @@ private:
         const std::size_t available = recv_buf_->size();
         const std::int32_t consumed = DeliverBuffered(available);
         this->Track(available);
-        if (consumed < 0 || static_cast<std::size_t>(consumed) > available)
+        if (NETFW_UNLIKELY(consumed < 0 ||
+                           static_cast<std::size_t>(consumed) > available))
         {
             const std::string reason =
                 "stream OnData returned invalid consumption: consumed=" +
@@ -810,7 +817,7 @@ private:
         {
             return;
         }
-        if (ready_bytes == 0)
+        if (NETFW_UNLIKELY(ready_bytes == 0))
         {
             // 零长度包没有可交付的数据，直接按解包失败关闭，不调用 OnData。
             NETFW_LOG_WARN(derived.GetLogSink(),
@@ -818,7 +825,7 @@ private:
             FailReadOnProtocolError();
             return;
         }
-        if (!recv_buf_ || recv_buf_->size() == 0)
+        if (NETFW_UNLIKELY(!recv_buf_ || recv_buf_->size() == 0))
         {
             ContinueReading();
             return;
@@ -830,7 +837,8 @@ private:
         // 每次交付后按收缩策略统计水位：满足条件时在完整包消费后重建缓冲区。
         this->Track(available);
         // 包模式必须整包消费：返回 0 或部分消费会把同一包的尾部重新匹配为新包。
-        if (consumed <= 0 || static_cast<std::size_t>(consumed) != deliver)
+        if (NETFW_UNLIKELY(consumed <= 0 ||
+                           static_cast<std::size_t>(consumed) != deliver))
         {
             const std::string reason =
                 "packet OnData must consume the whole packet: consumed=" +

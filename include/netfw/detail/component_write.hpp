@@ -45,10 +45,6 @@ namespace netfw
 
 			int Send(std::string data)
 			{
-				if (data.empty())
-				{
-					return static_cast<int>(SendResult::InvalidArg);
-				}
 				return Enqueue(std::move(data));
 			}
 
@@ -87,7 +83,7 @@ namespace netfw
 					return static_cast<int>(SendResult::InvalidArg);
 				}
 				Derived& derived = *static_cast<Derived*>(this);
-				if (!derived.IsConnected())
+				if (NETFW_UNLIKELY(!derived.IsConnected()))
 				{
 					return static_cast<int>(SendResult::NotConnected);
 				}
@@ -95,8 +91,8 @@ namespace netfw
 				// 避免它导致 pending 字节数无法回滚。
 				auto self = derived.shared_from_this();
 				const std::size_t length = payload.size();
-				if (!ReservePending(length,
-					max_send_bytes_.load(std::memory_order_acquire)))
+				if (NETFW_UNLIKELY(!ReservePending(
+					length, max_send_bytes_.load(std::memory_order_acquire))))
 				{
 					return static_cast<int>(SendResult::QueueFull);
 				}
@@ -147,7 +143,7 @@ namespace netfw
 			{
 				Derived& derived = *static_cast<Derived*>(this);
 				const std::size_t length = payload.size();
-				if (!derived.IsConnected())
+				if (NETFW_UNLIKELY(!derived.IsConnected()))
 				{
 					ReleasePending(length);
 					return;
@@ -180,7 +176,7 @@ namespace netfw
 			void HandleWriteCompletion(const ErrorCode& ec)
 			{
 				Derived& derived = *static_cast<Derived*>(this);
-				if (queue_.empty())
+				if (NETFW_UNLIKELY(queue_.empty()))
 				{
 					return;
 				}
@@ -188,7 +184,7 @@ namespace netfw
 				queue_.pop_front();
 				ReleasePending(written_size);
 
-				if (ec || !derived.IsConnected())
+				if (NETFW_UNLIKELY(ec || !derived.IsConnected()))
 				{
 					ClearQueuedWritesOnStrand();
 					if (ec)
