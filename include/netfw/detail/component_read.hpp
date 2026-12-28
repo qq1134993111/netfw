@@ -110,6 +110,10 @@ public:
     template <typename MatchFn>
     void SetMatchCondition(MatchFn&& match_fn)
     {
+        if (RejectReadConfigChangeIfReading("SetMatchCondition"))
+        {
+            return;
+        }
         SetMatchCondition(MakeMatchCondition(std::forward<MatchFn>(match_fn)));
     }
 
@@ -118,9 +122,18 @@ public:
         ClearMatchCondition();
     }
 
+    // 读循环一旦启动（StartRead），读模式配置即冻结：在途异步读可能正引用
+    // 当前匹配条件/codec，运行期替换会造成悬空或状态错乱。此后的设置调用
+    // 一律拒绝并记录 WARN 日志，保持原有读模式不变。
     void SetMatchCondition(MatchCondition condition)
     {
+        if (RejectReadConfigChangeIfReading("SetMatchCondition"))
+        {
+            return;
+        }
         match_condition_ = std::move(condition);
+        match_adapter_.descriptor =
+            match_condition_ ? match_condition_.get() : nullptr;
         // 三种读模式互斥：设置 delimiter/match 条件即退出固定头模式。
         length_prefixed_codec_.reset();
         length_prefixed_header_state_.reset();
@@ -170,17 +183,29 @@ public:
             ClearLengthPrefixed();
             return;
         }
+        if (RejectReadConfigChangeIfReading("SetLengthPrefixed"))
+        {
+            return;
+        }
+        // 先准备好新 codec 与专属 HeaderT 状态，再做成员替换：make_header_state
+        // 抛异常时不会留下“旧条件已清空、新 codec 未生效”的中间状态。
+        LengthPrefixedHeaderStatePtr new_state(
+            codec->make_header_state(), codec->delete_header_state);
         match_condition_ = nullptr;
+        match_adapter_.descriptor = nullptr;
         length_prefixed_codec_ = std::move(codec);
-        length_prefixed_header_state_ = LengthPrefixedHeaderStatePtr(
-            length_prefixed_codec_->make_header_state(),
-            length_prefixed_codec_->delete_header_state);
+        length_prefixed_header_state_ = std::move(new_state);
         read_mode_.store(ReadMode::LengthPrefixed, std::memory_order_release);
     }
 
     void ClearLengthPrefixed() noexcept
     {
+        if (RejectReadConfigChangeIfReading("ClearLengthPrefixed"))
+        {
+            return;
+        }
         match_condition_ = nullptr;
+        match_adapter_.descriptor = nullptr;
         length_prefixed_codec_.reset();
         length_prefixed_header_state_.reset();
         read_mode_.store(ReadMode::Stream, std::memory_order_release);
@@ -265,6 +290,23 @@ protected:
     ~ReadComponent() = default;
 
 private:
+    // 读循环已启动时拒绝修改读模式配置，并记录 WARN 日志。
+    // 返回 true 表示调用方应直接放弃本次设置。noexcept：日志路径异常被吞掉，
+    // 避免穿过 ClearLengthPrefixed 的 noexcept 边界触发 terminate。
+    bool RejectReadConfigChangeIfReading(const char* operation) noexcept
+    {
+        if (!read_active_.load(std::memory_order_acquire))
+        {
+            return false;
+        }
+        Derived& derived = *static_cast<Derived*>(this);
+        NETFW_LOG_NOEXCEPT(netfw::LogLevel::Warn, derived.GetLogSink(),
+                           std::string("ReadComponent: ") + operation +
+                               " ignored: reading has already started, read mode "
+                               "cannot be changed after StartRead");
+        return true;
+    }
+
     void DoRead()
     {
         Derived& derived = *static_cast<Derived*>(this);
@@ -314,9 +356,12 @@ private:
         }
         else if (mode == ReadMode::Packet)
         {
+            // 适配器在 SetMatchCondition 时已按描述符裸指针提前构造好，
+            // 发起读时只按值拷贝这个成员（一次指针拷贝，不触碰 shared_ptr
+            // 引用计数）。读循环启动后读模式配置被冻结，match_condition_
+            // 在整个读期间不变，描述符始终有效。
             AsyncReadUntilMatch(
-                derived.Stream(), *recv_buf_,
-                MatchConditionAdapter{match_condition_},
+                derived.Stream(), *recv_buf_, match_adapter_,
                 BindToStrand(
                     derived.Strand(),
                     MakeAllocHandler(
@@ -889,6 +934,10 @@ private:
 
     std::atomic<ReadMode> read_mode_{ReadMode::Stream};
     MatchCondition match_condition_;
+    // 包模式适配器：在 SetMatchCondition 时按描述符裸指针提前构造一次，
+    // 发起读时只按值拷贝（所有权仍归 match_condition_）。读循环启动后读模式
+    // 配置被冻结（设置入口拒绝修改），因此描述符在读期间始终有效。
+    MatchConditionAdapter match_adapter_;
     std::size_t read_chunk_bytes_ = kDefaultReadChunkBytes;
     std::size_t max_read_buffer_bytes_ = kDefaultMaxReadBufferBytes;
 

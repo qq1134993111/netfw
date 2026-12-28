@@ -468,8 +468,9 @@ void TestReadTimeoutResetAndExpiry()
 }
 
 // Session 级配置 setter 从非 strand 线程（主线程）调用：应投递到连接 strand
-// 执行并生效，调用线程不直接访问组件的非原子状态。验证切包与心跳均在
-// 异步投递后正常工作。
+// 执行，调用线程不直接访问组件的非原子状态。读循环已启动后读模式配置被冻结：
+// SetDelimiter 被拒绝并记录 WARN 日志，连接保持原流模式继续工作；心跳/
+// 超时/读缓冲等运行期 setter 仍正常生效。
 void TestSessionSettersFromNonStrandThread()
 {
     netfw::IoContextPool pool(4);
@@ -478,7 +479,17 @@ void TestSessionSettersFromNonStrandThread()
     std::mutex session_mutex;
     netfw::TcpServer::SessionPtr session;
     std::atomic<int> data_calls{0};
+    std::mutex log_mutex;
+    std::vector<std::string> warn_logs;
     netfw::TcpServer server(pool);
+    server.SetLogger([&](netfw::LogLevel level, const std::string& message,
+                         const char*, const char*, std::uint32_t) {
+        if (level == netfw::LogLevel::Warn)
+        {
+            std::lock_guard<std::mutex> lock(log_mutex);
+            warn_logs.push_back(message);
+        }
+    });
     server.SetOnConnect([&](const netfw::TcpServer::SessionPtr& connected) {
         std::lock_guard<std::mutex> lock(session_mutex);
         session = connected;
@@ -514,16 +525,27 @@ void TestSessionSettersFromNonStrandThread()
         target = session;
     }
     CHECK(target != nullptr);
-    // 主线程（非 strand）调用：应入队到连接 strand，异步生效。
+    // 主线程（非 strand）调用：应入队到连接 strand。此时读循环已启动，
+    // SetDelimiter 必须被拒绝并记录 WARN 日志，读模式保持 Stream；
+    // 其余运行期 setter 照常生效。
     target->SetDelimiter("\n");
     target->SetHeartbeat(30, "PING");
     target->SetMaxReadBufferBytes(4096);
     target->SetReadTimeout(0);
-    // 等 strand 上的投递任务真正把读模式切到包模式再发数据：改模式时
-    // 在途的流模式读仍按旧模式整段交付，必须先确认模式已切换。
-    CHECK(WAIT_FOR(target->GetReadMode() == netfw::ReadMode::Packet, 3000));
-    // 两段顺序发送、每段等回显再发下一段：无论模式切换落在哪个读周期，
-    // 每个包都是独立一次交付。
+    CHECK(WAIT_FOR(([&] {
+              std::lock_guard<std::mutex> lock(log_mutex);
+              for (const std::string& message : warn_logs)
+              {
+                  if (message.find("SetMatchCondition ignored") !=
+                      std::string::npos)
+                  {
+                      return true;
+                  }
+              }
+              return false;
+          })(),
+          3000));
+    CHECK(target->GetReadMode() == netfw::ReadMode::Stream);
     CHECK(client.Send("hello\n") == static_cast<int>(netfw::SendResult::Ok));
     CHECK(WAIT_FOR(([&] {
               std::lock_guard<std::mutex> lock(recv_mutex);
@@ -541,7 +563,7 @@ void TestSessionSettersFromNonStrandThread()
               return CountOccurrences(received, "PING") >= 1;
           })(),
           3000));
-    // 切包模式下 "hello\n" 与 "world\n" 应是两次独立的 OnData 交付。
+    // 流模式下数据整段交付并回显，两段数据均被处理。
     CHECK(WAIT_FOR(data_calls.load() >= 2, 3000));
 
     CHECK(client.Stop(true) == netfw::LifecycleResult::Ok);
