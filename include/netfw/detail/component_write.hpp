@@ -78,7 +78,7 @@ namespace netfw
 		private:
 			int Enqueue(std::string payload)
 			{
-				if (payload.empty())
+				if (NETFW_UNLIKELY(payload.empty()))
 				{
 					return static_cast<int>(SendResult::InvalidArg);
 				}
@@ -97,11 +97,12 @@ namespace netfw
 					return static_cast<int>(SendResult::QueueFull);
 				}
 
+
 				PostToStrand(
 					derived.Strand(),
-					[self, payload = std::move(payload)]() mutable {
+					MakeAllocHandler([self, payload = std::move(payload)]() mutable {
 						self->EnqueueOnStrand(std::move(payload));
-					});
+					}));
 
 				return static_cast<int>(SendResult::Ok);
 			}
